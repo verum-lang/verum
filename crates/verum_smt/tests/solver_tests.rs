@@ -29,12 +29,12 @@ use verum_common::Heap;
 
 use verum_ast::{
     expr::{BinOp, Expr, ExprKind, UnOp},
-    literal::Literal,
+    literal::{Literal, LiteralKind},
     span::Span,
     ty::{Ident, Path},
 };
 use verum_common::Map;
-use verum_smt::solver::{SmtBackend, SmtContext, SmtResult, Z3Backend};
+use verum_smt::solver::{SmtBackend, SmtContext, SmtError, SmtResult, Z3Backend};
 use verum_smt::z3_backend::Z3Config;
 
 fn dummy_span() -> Span {
@@ -75,6 +75,78 @@ fn make_unary(op: UnOp, expr: Expr) -> Expr {
         },
         dummy_span(),
     )
+}
+
+fn assert_no_model(backend: &Z3Backend, expr: &Expr, context: &SmtContext) {
+    assert!(matches!(backend.check_sat(expr, context), SmtResult::Unsat(_)));
+    assert!(matches!(backend.get_model(expr, context), Err(SmtError::SolverError(_))));
+}
+
+#[test]
+fn context_bindings_constrain_assumptions_even_for_a_constant_query() {
+    let backend = Z3Backend::new(Z3Config::default());
+    let mut context = SmtContext::default();
+    let query = make_bool_literal(true);
+    context.assumptions.push(make_binary(BinOp::Lt, make_var("x"), make_int_literal(0)));
+    context.bindings.insert("x".into(), Literal::int(1, dummy_span()));
+    assert_no_model(&backend, &query, &context);
+    context.bindings.insert("x".into(), Literal::int(-1, dummy_span()));
+    assert!(matches!(backend.check_sat(&query, &context), SmtResult::Sat));
+    let model = backend.get_model(&query, &context).unwrap();
+    assert!(matches!(&model.assignments.get(&"x".into()).unwrap().kind,
+        LiteralKind::Int(i) if i.value == -1));
+}
+
+#[test]
+fn context_bindings_keep_the_full_integer_and_its_signedness() {
+    use verum_ast::{IntLit, literal::IntSuffix};
+    let backend = Z3Backend::new(Z3Config::default());
+    let mut context = SmtContext::default();
+    let negative = make_binary(BinOp::Lt, make_var("n"), make_int_literal(0));
+    let positive = make_binary(BinOp::Gt, make_var("n"), make_int_literal(0));
+    context.bindings.insert("n".into(), Literal::int(i128::MIN, dummy_span()));
+    assert_no_model(&backend, &positive, &context);
+    assert!(matches!(backend.check_sat(&negative, &context), SmtResult::Sat));
+    let model = backend.get_model(&negative, &context).unwrap();
+    assert!(matches!(&model.assignments.get(&"n".into()).unwrap().kind,
+        LiteralKind::Int(i) if i.value == i128::MIN));
+
+    // Identical payload, but the unsigned suffix denotes +2^127.
+    let high = LiteralKind::Int(IntLit::with_suffix(i128::MIN, IntSuffix::U128));
+    context.bindings.insert("n".into(), Literal::new(high, dummy_span()));
+    assert_no_model(&backend, &negative, &context);
+    assert!(matches!(backend.check_sat(&positive, &context), SmtResult::Sat));
+    assert!(matches!(backend.get_model(&positive, &context), Err(SmtError::Unsupported(_))));
+}
+
+#[test]
+fn context_bindings_preserve_both_boolean_values_in_the_model() {
+    let backend = Z3Backend::new(Z3Config::default());
+    let mut context = SmtContext::default();
+    for value in [true, false] {
+        context.bindings.insert("flag".into(), Literal::bool(value, dummy_span()));
+        let denied = if value { make_unary(UnOp::Not, make_var("flag")) } else { make_var("flag") };
+        assert_no_model(&backend, &denied, &context);
+        let query = make_bool_literal(true);
+        assert!(matches!(backend.check_sat(&query, &context), SmtResult::Sat));
+        let model = backend.get_model(&query, &context).unwrap();
+        assert!(matches!(&model.assignments.get(&"flag".into()).unwrap().kind,
+            LiteralKind::Bool(b) if *b == value));
+    }
+}
+
+#[test]
+fn context_bindings_reject_unknown_and_conflicting_sorts() {
+    let backend = Z3Backend::new(Z3Config::default());
+    let mut context = SmtContext::default();
+    let query = make_bool_literal(true);
+    context.bindings.insert("x".into(), Literal::float(1.0, dummy_span()));
+    assert!(matches!(backend.check_sat(&query, &context), SmtResult::Unknown(_)));
+    assert!(matches!(backend.get_model(&query, &context), Err(SmtError::Unsupported(_))));
+    context.bindings.insert("x".into(), Literal::bool(true, dummy_span()));
+    let int_use = make_binary(BinOp::Gt, make_var("x"), make_int_literal(0));
+    assert!(matches!(backend.check_sat(&int_use, &context), SmtResult::Unknown(_)));
+    assert!(matches!(backend.get_model(&int_use, &context), Err(SmtError::TranslationError(_))));
 }
 
 // ==================== Basic SAT/UNSAT Tests ====================

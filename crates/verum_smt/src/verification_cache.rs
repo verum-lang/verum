@@ -59,7 +59,9 @@ fn structural_hash_expr(expr: &Expr) -> Text {
     match &expr.kind {
         ExprKind::Literal(lit) => match &lit.kind {
             LiteralKind::Bool(b) => Text::from(format!("bool:{}", b)),
-            LiteralKind::Int(i) => Text::from(format!("int:{}", i.value)),
+            // Preserve the suffix. U128's upper half shares the raw bits of
+            // negative i128 literals and can reverse predicate satisfiability.
+            LiteralKind::Int(i) => Text::from(format!("int:{:?}:{}", i.suffix, i.value)),
             LiteralKind::Float(f) => Text::from(format!("float:{}", f.value)),
             _ => Text::from(format!("lit:{:?}", lit.kind)),
         },

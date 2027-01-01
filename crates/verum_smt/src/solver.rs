@@ -24,6 +24,7 @@ use verum_common::ToText;
 use verum_common::{List, Map, Maybe, Text};
 
 use crate::option_to_maybe;
+use crate::translate::{exact_integer, integer_radix};
 use crate::z3_backend::{AdvancedResult, Z3Config, Z3ContextManager, Z3Solver};
 
 // ==================== Core SMT Interface ====================
@@ -83,11 +84,65 @@ pub struct SmtContext {
     pub bindings: Map<Text, Literal>,
 }
 
+impl SmtContext {
+    /// Bindings constrain both the assumptions and the query. Keeping each
+    /// name symbolic also gives the model a slot for a context-only binding.
+    fn binding_constraints(&self) -> Result<List<Expr>, SmtError> {
+        use verum_ast::ty::Ident;
+        use verum_common::Heap;
+
+        let mut constraints = List::with_capacity(self.bindings.len());
+        for (name, value) in self.bindings.iter() {
+            let var = Expr::ident(Ident::new(name.clone(), value.span));
+            constraints.push(match &value.kind {
+                // Route the original suffix and both limbs through exact_integer.
+                LiteralKind::Int(_) => Expr::new(
+                    ExprKind::Binary {
+                        op: BinOp::Eq,
+                        left: Heap::new(var),
+                        right: Heap::new(Expr::literal(value.clone())),
+                    },
+                    value.span,
+                ),
+                LiteralKind::Bool(true) => var,
+                LiteralKind::Bool(false) => Expr::new(
+                    ExprKind::Unary {
+                        op: UnOp::Not,
+                        expr: Heap::new(var),
+                    },
+                    value.span,
+                ),
+                _ => {
+                    return Err(SmtError::Unsupported(
+                        format!("binding {name} requires Int or Bool").to_text(),
+                    ));
+                }
+            });
+        }
+        Ok(constraints)
+    }
+}
+
 /// SMT model (satisfying assignment)
 #[derive(Debug, Clone)]
 pub struct Model {
     /// Variable assignments
     pub assignments: Map<Text, Literal>,
+}
+
+/// Recover a signed AST integer from a model of an unbounded Int variable.
+/// Division with a positive radix leaves a nonnegative remainder, including
+/// for negative inputs. The quotient must fit in a signed high limb.
+fn model_integer(value: &z3::ast::Int) -> Maybe<i128> {
+    use z3::ast::Ast;
+
+    if let Some(small) = value.as_i64() {
+        return Some(i128::from(small));
+    }
+    let radix = integer_radix();
+    let high = (value / &radix).simplify().as_i64()?;
+    let low = value.modulo(&radix).simplify().as_u64()?;
+    Some((i128::from(high) << 64) | i128::from(low))
 }
 
 /// SMT errors that can occur during verification.
@@ -242,7 +297,7 @@ impl Z3Backend {
             LiteralKind::Bool(b) => Ok(z3::ast::Bool::from_bool(*b)),
             LiteralKind::Int(i) => {
                 // For integer literals in boolean context, treat as comparison with 0
-                let int_val = z3::ast::Int::from_i64(i.value as i64);
+                let int_val = exact_integer(i);
                 let zero = z3::ast::Int::from_i64(0);
                 Ok(int_val.eq(&zero).not())
             }
@@ -316,7 +371,7 @@ impl Z3Backend {
     ) -> Result<z3::ast::Int, SmtError> {
         match &expr.kind {
             ExprKind::Literal(lit) => match &lit.kind {
-                LiteralKind::Int(i) => Ok(z3::ast::Int::from_i64(i.value as i64)),
+                LiteralKind::Int(i) => Ok(exact_integer(i)),
                 _ => Err(SmtError::TranslationError(
                     "Expected integer literal".to_text(),
                 )),
@@ -421,7 +476,7 @@ impl Z3Backend {
             // Literals can be directly converted
             ExprKind::Literal(lit) => match &lit.kind {
                 LiteralKind::Int(i) => {
-                    let int_val = z3::ast::Int::from_i64(i.value as i64);
+                    let int_val = exact_integer(i);
                     Ok(z3::ast::Dynamic::from(int_val))
                 }
                 LiteralKind::Bool(b) => {
@@ -682,10 +737,15 @@ impl SmtBackend for Z3Backend {
     }
 
     fn check_sat(&self, expr: &Expr, context: &SmtContext) -> SmtResult {
+        let mut constraints = match context.binding_constraints() {
+            Ok(constraints) => constraints,
+            Err(error) => return SmtResult::Unknown(error.to_string().into()),
+        };
+        constraints.extend(context.assumptions.iter().cloned());
         let vc = VerificationCondition {
             predicate: expr.clone(),
             substitutions: List::new(),
-            context: context.assumptions.iter().cloned().collect(),
+            context: constraints,
             span: expr.span,
         };
 
@@ -697,20 +757,14 @@ impl SmtBackend for Z3Backend {
         let mut solver = Z3Solver::new(Maybe::Some("QF_LIA"));
         let mut var_map = Map::new();
 
-        // Add context constraints
-        for constraint in &context.assumptions {
-            match self.translate_expr(ctx.as_ref(), constraint, &mut var_map) {
-                Ok(z3_constraint) => {
-                    solver.assert(&z3_constraint);
-                }
-                Err(_) => continue,
-            }
+        // A model must satisfy every requested constraint.
+        let bindings = context.binding_constraints()?;
+        for constraint in bindings.iter().chain(context.assumptions.iter()) {
+            let z3_constraint = self.translate_expr(ctx.as_ref(), constraint, &mut var_map)?;
+            solver.assert(&z3_constraint);
         }
-
-        // Add the expression as constraint
-        if let Ok(z3_expr) = self.translate_expr(ctx.as_ref(), expr, &mut var_map) {
-            solver.assert(&z3_expr);
-        }
+        let z3_expr = self.translate_expr(ctx.as_ref(), expr, &mut var_map)?;
+        solver.assert(&z3_expr);
 
         // Check and extract model
         let result = solver.check_sat();
@@ -725,21 +779,15 @@ impl SmtBackend for Z3Backend {
                 for (var_name, z3_var) in var_map.iter() {
                     // Evaluate variable in model
                     if let Maybe::Some(z3_int) = option_to_maybe(z3_var.as_int()) {
-                        if let Maybe::Some(value) = option_to_maybe(z3_model.eval(&z3_int, true))
-                            && let Maybe::Some(i64_value) = option_to_maybe(value.as_i64())
-                        {
-                            use verum_ast::literal::{IntLit, Literal, LiteralKind};
-                            use verum_ast::span::Span;
-
-                            let lit = Literal::new(
-                                LiteralKind::Int(IntLit {
-                                    value: i64_value as i128,
-                                    suffix: None,
-                                }),
-                                Span::dummy(),
-                            );
-                            assignments.insert(var_name.clone(), lit);
-                        }
+                        let value = z3_model.eval(&z3_int, true).ok_or_else(|| {
+                            SmtError::SolverError(format!("missing integer {var_name}").to_text())
+                        })?;
+                        let integer = model_integer(&value).ok_or_else(|| {
+                            SmtError::Unsupported(
+                                format!("model value for {var_name} is outside i128").to_text(),
+                            )
+                        })?;
+                        assignments.insert(var_name.clone(), Literal::int(integer, Span::dummy()));
                     } else if let Maybe::Some(z3_bool) = option_to_maybe(z3_var.as_bool())
                         && let Maybe::Some(value) = option_to_maybe(z3_model.eval(&z3_bool, true))
                         && let Maybe::Some(bool_value) = option_to_maybe(value.as_bool())
@@ -770,7 +818,7 @@ impl SmtBackend for Z3Backend {
         for (name, lit) in bindings.iter() {
             match &lit.kind {
                 LiteralKind::Int(i) => {
-                    let int_val = z3::ast::Int::from_i64(i.value as i64);
+                    let int_val = exact_integer(i);
                     var_map.insert(name.clone(), z3::ast::Dynamic::from(int_val));
                 }
                 LiteralKind::Bool(b) => {

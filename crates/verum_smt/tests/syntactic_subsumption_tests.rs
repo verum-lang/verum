@@ -84,6 +84,179 @@ fn make_method_call(receiver: Expr, method: &str) -> Expr {
     )
 }
 
+fn orient(subject: Expr, op: BinOp, value: Expr, reversed: bool) -> Expr {
+    if !reversed {
+        return make_binary(op, subject, value);
+    }
+    let mirror = match op {
+        BinOp::Eq => BinOp::Eq,
+        BinOp::Gt => BinOp::Lt,
+        BinOp::Ge => BinOp::Le,
+        BinOp::Lt => BinOp::Gt,
+        BinOp::Le => BinOp::Ge,
+        _ => unreachable!(),
+    };
+    make_binary(mirror, value, subject)
+}
+
+#[test]
+fn integer_bounds_match_the_truth_table_in_both_orientations() {
+    use BinOp::{Eq, Ge, Gt, Le, Lt};
+    let holds = |x: i64, op, n| match op {
+        Eq => x == n,
+        Gt => x > n,
+        Ge => x >= n,
+        Lt => x < n,
+        Le => x <= n,
+        _ => unreachable!(),
+    };
+    let checker = SubsumptionChecker::new();
+    for p in [Eq, Ge, Gt, Le, Lt] {
+        for q in [Eq, Ge, Gt, Le, Lt] {
+            let supported = matches!(
+                (p, q),
+                (Eq, Eq | Ge | Le) | (Gt | Ge, Gt | Ge) | (Lt | Le, Lt | Le)
+            );
+            for a in 2..=6 {
+                for b in 2..=6 {
+                    // Each predicate is constant beyond both thresholds.
+                    // Include one point on either side and every point between.
+                    let valid = (1..=7).all(|x| !holds(x, p, a) || holds(x, q, b));
+                    for i in [false, true] {
+                        for j in [false, true] {
+                            let lhs = orient(make_var("x"), p, make_int(a), i);
+                            let rhs = orient(make_var("x"), q, make_int(b), j);
+                            let got = checker.check(&lhs, &rhs, CheckMode::SyntacticOnly);
+                            if supported {
+                                assert_eq!(
+                                    got,
+                                    SubsumptionResult::Syntactic(valid),
+                                    "{p:?} {a} => {q:?} {b}, reversed {i} {j}"
+                                );
+                            } else {
+                                assert!(matches!(got, SubsumptionResult::Unknown { .. }));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(checker.stats().smt_checks, 0);
+}
+
+#[test]
+fn neighboring_integer_bounds_preserve_the_unsigned_high_half() {
+    use verum_ast::literal::IntSuffix;
+    let number = |value, high: bool| {
+        let suffix = high.then_some(IntSuffix::U128);
+        Expr::literal(Literal::new(
+            LiteralKind::Int(IntLit { value, suffix }),
+            Span::dummy(),
+        ))
+    };
+    let checker = SubsumptionChecker::new();
+    let min = i128::MIN;
+    let max = i128::MAX;
+    for (a, b, adjacent) in [
+        (number(min, false), number(min + 1, false), true),
+        (number(-1, false), number(0, false), true),
+        (number(max - 1, false), number(max, false), true),
+        (number(max, false), number(min, true), true),
+        (number(max, false), number(min + 1, true), false),
+        (number(min, false), number(min, true), false),
+        (number(min, true), number(min + 1, true), true),
+        (number(-2, true), number(-1, true), true),
+        (number(-3, true), number(-1, true), false),
+    ] {
+        for i in [false, true] {
+            for j in [false, true] {
+                let gt = orient(make_var("x"), BinOp::Gt, a.clone(), i);
+                let ge = orient(make_var("x"), BinOp::Ge, b.clone(), j);
+                let lt = orient(make_var("x"), BinOp::Lt, b.clone(), i);
+                let le = orient(make_var("x"), BinOp::Le, a.clone(), j);
+                for (lhs, rhs) in [(gt, ge), (lt, le)] {
+                    assert_eq!(
+                        checker.check(&lhs, &rhs, CheckMode::SyntacticOnly),
+                        SubsumptionResult::Syntactic(adjacent)
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_gap_in_bounds_does_not_supply_a_value_of_a_computed_subject() {
+    let checker = SubsumptionChecker::new();
+    let zero = || make_binary(BinOp::Sub, make_var("x"), make_var("x"));
+    for i in [false, true] {
+        for j in [false, true] {
+            let lhs = orient(zero(), BinOp::Ge, make_int(-1), i);
+            for (n, valid) in [(0, true), (1, false)] {
+                let rhs = orient(zero(), BinOp::Ge, make_int(n), j);
+                assert!(matches!(
+                    checker.check(&lhs, &rhs, CheckMode::SyntacticOnly),
+                    SubsumptionResult::Unknown { .. }
+                ));
+                assert!(matches!(
+                    checker.check(&lhs, &rhs, CheckMode::SmtAllowed),
+                    SubsumptionResult::Smt { valid: actual, .. } if actual == valid
+                ));
+            }
+        }
+    }
+    let length = || make_method_call(make_var("s"), "len");
+    let lhs = make_binary(BinOp::Ge, length(), make_int(-1));
+    let rhs = make_binary(BinOp::Ge, length(), make_int(0));
+    assert!(matches!(
+        checker.check(&lhs, &rhs, CheckMode::SyntacticOnly),
+        SubsumptionResult::Unknown { .. }
+    ));
+    // Sharing the receiver does not prove that different methods coincide.
+    let other = make_method_call(make_var("s"), "length");
+    let weaker = make_binary(BinOp::Ge, other, make_int(-2));
+    assert!(matches!(
+        checker.check(&lhs, &weaker, CheckMode::SyntacticOnly),
+        SubsumptionResult::Unknown { .. }
+    ));
+}
+
+#[test]
+fn equal_payloads_with_different_float_precision_are_not_the_same_predicate() {
+    use verum_ast::literal::{FloatLit, FloatSuffix};
+    let literal = |value, suffix| {
+        let mut float = FloatLit::with_suffix(value, suffix);
+        // Both ASTs retain the same pre-rounding binary64 payload.
+        float.value = value;
+        Expr::literal(Literal::new(LiteralKind::Float(float), Span::dummy()))
+    };
+    let equal = |suffix: FloatSuffix| {
+        make_binary(
+            BinOp::Eq,
+            literal(16_777_217.0, suffix.clone()),
+            literal(16_777_216.0, suffix),
+        )
+    };
+    let yes = equal(FloatSuffix::F32);
+    let no = equal(FloatSuffix::F64);
+    let checker = SubsumptionChecker::new();
+    for premise in [yes.clone(), make_binary(BinOp::And, make_bool(true), yes)] {
+        assert!(matches!(
+            checker.check(&premise, &no, CheckMode::SyntacticOnly),
+            SubsumptionResult::Unknown { .. }
+        ));
+        for (a, b, expected) in [(&premise, &no, false), (&no, &premise, true)] {
+            assert!(matches!(
+                checker.check(a, b, CheckMode::SmtAllowed),
+                SubsumptionResult::Smt { valid, .. } if valid == expected
+            ));
+        }
+    }
+    assert_eq!(checker.stats().cache_hits, 0);
+    assert_eq!(checker.stats().smt_checks, 4);
+}
+
 // ==================== Pattern 1: Greater Than Comparisons ====================
 
 #[test]
@@ -367,7 +540,6 @@ fn test_reversed_gt() {
 #[test]
 fn test_conjunction_implies_left() {
     // (a && b) => a
-    // NOTE: Syntactic checker verifies this pattern - may return Syntactic or Unknown
     let checker = SubsumptionChecker::new();
     let x = make_var("x");
 
@@ -376,15 +548,12 @@ fn test_conjunction_implies_left() {
     let and = make_binary(BinOp::And, a.clone(), b);
 
     let result = checker.check(&and, &a, CheckMode::SyntacticOnly);
-    // Syntactic checker may return Unknown when it can't determine
-    // Just verify we get a result without panic
-    let _ = result.is_valid();
+    assert_eq!(result, SubsumptionResult::Syntactic(true));
 }
 
 #[test]
 fn test_conjunction_implies_right() {
     // (a && b) => b
-    // NOTE: Syntactic checker verifies this pattern - may return Syntactic or Unknown
     let checker = SubsumptionChecker::new();
     let x = make_var("x");
 
@@ -393,8 +562,7 @@ fn test_conjunction_implies_right() {
     let and = make_binary(BinOp::And, a, b.clone());
 
     let result = checker.check(&and, &b, CheckMode::SyntacticOnly);
-    // Just verify we get a result without panic
-    let _ = result.is_valid();
+    assert_eq!(result, SubsumptionResult::Syntactic(true));
 }
 
 #[test]
@@ -412,9 +580,49 @@ fn test_conjunction_transitive() {
     let target = make_binary(BinOp::Gt, x, make_int(0));
 
     let result = checker.check(&and, &target, CheckMode::SyntacticOnly);
-    // Syntactic analysis cannot handle transitive numeric relationships
-    // Just verify we get a result without panic
-    let _ = result.is_valid();
+    assert!(matches!(result, SubsumptionResult::Unknown { .. }));
+    assert!(matches!(
+        checker.check(&and, &target, CheckMode::SmtAllowed),
+        SubsumptionResult::Smt { valid: true, .. }
+    ));
+}
+
+#[test]
+fn conjunction_projection_preserves_scalar_identity_across_spans() {
+    use verum_ast::literal::IntSuffix;
+    use verum_common::span::FileId;
+
+    let checker = SubsumptionChecker::new();
+    let span = |at: u32| Span::new(at, at + 1, FileId::new(3));
+    let var = |name: &str, at| Expr::ident(Ident::new(name, span(at)));
+    let guard = |at: u32| {
+        let limit = Expr::literal(Literal::int(0, span(at + 2)));
+        let mut result = make_binary(BinOp::Gt, var("x", at), limit);
+        result.span = Span::new(at, at + 3, FileId::new(3));
+        result
+    };
+    let premise = make_binary(BinOp::And, var("p", 1), guard(6));
+    let check = |target: &Expr| checker.check(&premise, target, CheckMode::SyntacticOnly);
+    assert_eq!(check(&var("p", 13)), SubsumptionResult::Syntactic(true));
+    assert_eq!(check(&guard(19)), SubsumptionResult::Syntactic(true));
+    assert!(matches!(
+        check(&var("q", 13)),
+        SubsumptionResult::Unknown { .. }
+    ));
+
+    // Same stored bits, different mathematical signs. Never project a
+    // negative bound as 2^127, even if both ASTs have identical spans.
+    let bound = |lit| {
+        let rhs = Expr::literal(Literal::new(LiteralKind::Int(lit), span(12)));
+        make_binary(BinOp::Gt, var("x", 10), rhs)
+    };
+    let lo = bound(IntLit::new(i128::MIN));
+    let hi = bound(IntLit::with_suffix(i128::MIN, IntSuffix::U128));
+    let conjunction = make_binary(BinOp::And, make_bool(true), lo);
+    assert!(matches!(
+        checker.check(&conjunction, &hi, CheckMode::SyntacticOnly),
+        SubsumptionResult::Unknown { .. }
+    ));
 }
 
 // ==================== Pattern 8: Disjunction Strengthening ====================
@@ -454,16 +662,72 @@ fn test_right_implies_disjunction() {
 // ==================== Pattern 9: Boolean Tautologies ====================
 
 #[test]
-fn test_true_implies_anything() {
-    // true => anything
+fn true_premise_needs_a_proof_in_the_requested_mode() {
     let checker = SubsumptionChecker::new();
     let true_expr = make_bool(true);
     let x = make_var("x");
-    let anything = make_binary(BinOp::Gt, x, make_int(0));
+    let free = make_binary(BinOp::Gt, x.clone(), make_int(0));
+    let identity = make_binary(BinOp::Eq, x.clone(), x);
+    for (goal, valid) in [(free, false), (identity, true)] {
+        // A syntactic miss must not mask a later solver call. A cached
+        // solver answer must not turn into a syntactic proof either.
+        for _ in 0..2 {
+            assert!(matches!(
+                checker.check(&true_expr, &goal, CheckMode::SyntacticOnly),
+                SubsumptionResult::Unknown { .. }
+            ));
+            assert!(matches!(
+                checker.check(&true_expr, &goal, CheckMode::SmtAllowed),
+                SubsumptionResult::Smt { valid: actual, .. } if actual == valid
+            ));
+        }
+    }
+    assert_eq!(checker.stats().smt_checks, 2);
+    assert_eq!(checker.stats().cache_hits, 2);
+}
 
-    let result = checker.check(&true_expr, &anything, CheckMode::SyntacticOnly);
-    assert!(result.is_valid());
-    assert!(matches!(result, SubsumptionResult::Syntactic(true)));
+#[test]
+fn refuting_a_conjunct_does_not_refute_the_whole_implication() {
+    let checker = SubsumptionChecker::new();
+    let x = make_var("x");
+    let positive = make_binary(BinOp::Gt, x.clone(), make_int(0));
+    let nonpositive = make_binary(BinOp::Le, x, make_int(0));
+    let impossible = make_binary(BinOp::And, positive.clone(), nonpositive);
+    let no = make_bool(false);
+    // true => false is refuted, but a counterexample for the conjunction
+    // must also satisfy its second conjunct.
+    for (term, valid) in [(positive, false), (impossible, true)] {
+        let premise = make_binary(BinOp::And, make_bool(true), term);
+        assert!(matches!(
+            checker.check(&premise, &no, CheckMode::SyntacticOnly),
+            SubsumptionResult::Unknown { .. }
+        ));
+        assert!(matches!(
+            checker.check(&premise, &no, CheckMode::SmtAllowed),
+            SubsumptionResult::Smt { valid: actual, .. } if actual == valid
+        ));
+    }
+}
+
+#[test]
+fn either_conjunct_can_supply_the_proof_after_a_failed_bound() {
+    let checker = SubsumptionChecker::new();
+    let bound = |n| make_binary(BinOp::Gt, make_var("x"), make_int(n));
+    let goal = bound(5);
+    for (a, b) in [(0, 5), (5, 0)] {
+        let both = make_binary(BinOp::And, bound(a), bound(b));
+        assert_eq!(
+            checker.check(&both, &goal, CheckMode::SyntacticOnly),
+            SubsumptionResult::Syntactic(true)
+        );
+    }
+    let exact = make_binary(BinOp::Eq, make_var("x"), make_int(1));
+    let nonempty = make_binary(BinOp::And, bound(0), exact);
+    let larger = make_binary(BinOp::Ge, make_var("x"), make_int(2));
+    assert!(matches!(
+        checker.check(&nonempty, &larger, CheckMode::SmtAllowed),
+        SubsumptionResult::Smt { valid: false, .. }
+    ));
 }
 
 #[test]
@@ -490,6 +754,121 @@ fn test_false_implies_anything() {
     let result = checker.check(&false_expr, &anything, CheckMode::SyntacticOnly);
     assert!(result.is_valid());
     assert!(matches!(result, SubsumptionResult::Syntactic(true)));
+}
+
+#[test]
+fn length_axioms_stay_on_their_own_receiver_across_both_predicates() {
+    use verum_smt::refinement_backend::RefinementZ3Backend;
+    use verum_types::refinement::{SmtBackend, VerificationResult};
+
+    let length = || make_method_call(make_var("s"), "len");
+    let field = |name| {
+        Expr::new(
+            ExprKind::Field {
+                expr: Heap::new(make_var(name)),
+                field: Ident::new("length", Span::dummy()),
+            },
+            Span::dummy(),
+        )
+    };
+    let ge = |x, n| make_binary(BinOp::Ge, x, make_int(n));
+    let checker = SubsumptionChecker::new();
+    let mut backend = RefinementZ3Backend::new();
+    for (lhs, rhs, valid) in [
+        // Non-negativity must be asserted on the same symbol as the goal.
+        (ge(length(), -1), ge(length(), 0), true),
+        // The source variable may be negative, even if the length is positive.
+        (ge(length(), 1), ge(make_var("length_s"), 0), false),
+        (ge(make_var("length_s"), 1), ge(length(), 1), false),
+        // The same receiver unifies across method/field syntax and the
+        // implication. An unrelated receiver may have length zero.
+        (ge(length(), 1), ge(field("s"), 1), true),
+        (ge(length(), 1), ge(field("t"), 1), false),
+    ] {
+        assert!(matches!(
+            checker.check(&lhs, &rhs, CheckMode::SmtAllowed),
+            SubsumptionResult::Smt { valid: answer, .. } if answer == valid
+        ));
+        let result = backend.verify_refinement(&rhs, &lhs, &[]).unwrap();
+        assert!(matches!(
+            (result, valid),
+            (VerificationResult::Valid, true) | (VerificationResult::Invalid { .. }, false)
+        ));
+    }
+    assert_eq!(checker.cache_stats().size, 0);
+    assert_eq!(checker.stats().smt_checks, 5);
+}
+
+#[test]
+fn literal_and_concat_facts_use_the_same_symbols_as_the_length_call() {
+    use verum_ast::expr::ArrayExpr;
+    use verum_common::List;
+
+    let singleton = || {
+        let mut elements = List::new();
+        elements.push(make_int(7));
+        Expr::new(ExprKind::Array(ArrayExpr::List(elements)), Span::dummy())
+    };
+    let concat = make_binary(BinOp::Concat, singleton(), singleton());
+    let mut args = List::new();
+    args.push(concat);
+    let length = Expr::new(
+        ExprKind::Call {
+            func: Heap::new(make_var("len")),
+            args,
+            type_args: List::new(),
+        },
+        Span::dummy(),
+    );
+    let checker = SubsumptionChecker::new();
+    for (n, valid) in [(2, true), (1, false)] {
+        let goal = make_binary(BinOp::Eq, length.clone(), make_int(n));
+        assert!(matches!(
+            checker.check(&make_bool(true), &goal, CheckMode::SmtAllowed),
+            SubsumptionResult::Smt { valid: answer, .. } if answer == valid
+        ));
+    }
+    assert_eq!(checker.cache_stats().size, 0);
+}
+
+#[test]
+fn a_quantified_length_needs_its_own_binding_scope() {
+    use verum_ast::{
+        Pattern, Type,
+        expr::{ArrayExpr, QuantifierBinding},
+    };
+    use verum_common::List;
+
+    let span = Span::dummy();
+    let quantify = |forall: bool, expr: Expr| {
+        let pattern = Pattern::ident(Ident::new("x", span), false, span);
+        let bindings = List::from_single(QuantifierBinding::typed(pattern, Type::int(span), span));
+        let body = Heap::new(expr);
+        let kind = if forall {
+            ExprKind::Forall { bindings, body }
+        } else {
+            ExprKind::Exists { bindings, body }
+        };
+        Expr::new(kind, span)
+    };
+    let checker = SubsumptionChecker::new();
+    for forall in [true, false] {
+        let simple = quantify(forall, make_binary(BinOp::Eq, make_var("x"), make_var("x")));
+        assert!(matches!(
+            checker.check(&make_bool(true), &simple, CheckMode::SmtAllowed),
+            SubsumptionResult::Smt { valid: true, .. }
+        ));
+        let xs = Expr::new(
+            ExprKind::Array(ArrayExpr::List(List::from_single(make_var("x")))),
+            span,
+        );
+        let body = make_binary(BinOp::Eq, make_method_call(xs, "len"), make_int(1));
+        let scoped = quantify(forall, body);
+        assert!(matches!(
+            checker.check(&make_bool(true), &scoped, CheckMode::SmtAllowed),
+            SubsumptionResult::Unknown { .. }
+        ));
+    }
 }
 
 // ==================== Pattern 10: Length Comparisons ====================

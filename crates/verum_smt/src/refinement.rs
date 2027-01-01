@@ -313,9 +313,9 @@ impl RefinementVerifier {
     ///
     /// According to spec: T{φ₁} <: T{φ₂} iff φ₁ ⇒ φ₂
     pub fn check_subsumption(&self, ty1: &Type, ty2: &Type, mode: CheckMode) -> SubsumptionResult {
-        // Extract refinement predicates
-        let phi1 = match &ty1.kind {
-            TypeKind::Refined { predicate, .. } => &predicate.expr,
+        // Keep each subject and its domain until the pair is checked.
+        let (base1, phi1) = match &ty1.kind {
+            TypeKind::Refined { base, predicate } => (base, predicate),
             _ => {
                 return SubsumptionResult::Unknown {
                     reason: "ty1 is not a refinement type".to_string(),
@@ -323,8 +323,8 @@ impl RefinementVerifier {
             }
         };
 
-        let phi2 = match &ty2.kind {
-            TypeKind::Refined { predicate, .. } => &predicate.expr,
+        let (base2, phi2) = match &ty2.kind {
+            TypeKind::Refined { base, predicate } => (base, predicate),
             _ => {
                 return SubsumptionResult::Unknown {
                     reason: "ty2 is not a refinement type".to_string(),
@@ -332,8 +332,35 @@ impl RefinementVerifier {
             }
         };
 
-        // Use subsumption checker
-        self.subsumption.check(phi1, phi2, mode)
+        // The expression-only solver models unbound arithmetic paths as
+        // mathematical integers. Other known carriers can still use direct
+        // logical implications, without consulting the integer cache.
+        use crate::subsumption::SubsumptionDomain;
+        let subject = phi1.binding.as_ref().map(|id| id.as_str());
+        let domain = match (&base1.kind, &base2.kind) {
+            (TypeKind::Int, TypeKind::Int) => SubsumptionDomain::Integer,
+            (TypeKind::Float, TypeKind::Float) => SubsumptionDomain::Float(
+                subject.unwrap_or(crate::refinement_judgment::REFINEMENT_VALUE_VAR),
+            ),
+            (TypeKind::Bool, TypeKind::Bool)
+            | (TypeKind::Text, TypeKind::Text)
+            | (TypeKind::Char, TypeKind::Char)
+            | (TypeKind::Unit, TypeKind::Unit) => SubsumptionDomain::Propositional,
+            _ => {
+                return SubsumptionResult::Unknown {
+                    reason: "refinement base types differ or lack a known domain".into(),
+                };
+            }
+        };
+        // Ident includes a source position. Compare binding form and name.
+        // Different binders need capture-avoiding renaming before projection.
+        if subject != phi2.binding.as_ref().map(|id| id.as_str()) {
+            return SubsumptionResult::Unknown {
+                reason: "refinement subjects require binder alignment".into(),
+            };
+        }
+        self.subsumption
+            .check_in_domain(&phi1.expr, &phi2.expr, mode, domain)
     }
 
     /// Get subsumption cache statistics

@@ -1,4 +1,4 @@
-//! Production-Ready Subsumption Checking
+//! Refinement subsumption checking
 //!
 //! Refinement type subsumption: `T{P} <: T{Q}` iff `forall x. P(x) => Q(x)`.
 //! For example, `Int{> 10} <: Int{> 0}` because `x > 10` implies `x > 0`.
@@ -18,12 +18,11 @@
 //!
 //! Interpretation: Type `T{φ₁}` is a subtype of `T{φ₂}` if predicate `φ₁` logically implies `φ₂`.
 
-use std::hash::{Hash, Hasher};
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
 use verum_ast::expr::{BinOp, Expr, ExprKind, UnOp};
-use verum_ast::literal::{FloatLit, IntLit, Literal, LiteralKind};
+use verum_ast::literal::{IntSuffix, Literal, LiteralKind};
 use verum_common::{List, Map, Maybe, Text};
 use z3::{SatResult, Solver, ast::Bool};
 
@@ -81,6 +80,76 @@ pub enum CheckMode {
     SmtAllowed,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum SubsumptionDomain<'a> {
+    Integer,
+    Float(&'a str),
+    Propositional,
+}
+
+/// Only a direct comparison of the bound variable with a finite primitive
+/// Float literal. Source positions may differ. Inspect exactly three nodes.
+fn float_bound_bits(expr: &Expr, subject: &str) -> Option<u64> {
+    let ExprKind::Binary { left, right, .. } = &expr.kind else {
+        return None;
+    };
+    for node in [expr, left.as_ref(), right.as_ref()] {
+        if node.resolved_call_target.is_some() || node.ref_kind.is_some() || node.check_eliminated {
+            return None;
+        }
+    }
+    let (ExprKind::Path(path), ExprKind::Literal(lit)) = (&left.kind, &right.kind) else {
+        return None;
+    };
+    let LiteralKind::Float(bound) = &lit.kind else {
+        return None;
+    };
+    if subject.is_empty() || path.as_ident()?.as_str() != subject || bound.suffix.is_some() {
+        return None;
+    }
+    bound.value.is_finite().then(|| bound.value.to_bits())
+}
+
+/// A repeated scalar predicate has distinct source positions. Keep the
+/// binding metadata and complete literal (including the integer suffix).
+/// For more complex operands require the original AST or defer to SMT.
+fn same_conjunct(a: &Expr, b: &Expr) -> bool {
+    let same_metadata = |x: &Expr, y: &Expr| {
+        x.ref_kind == y.ref_kind
+            && x.check_eliminated == y.check_eliminated
+            && x.resolved_call_target == y.resolved_call_target
+    };
+    let atom = |x: &Expr, y: &Expr| {
+        same_metadata(x, y)
+            && match (&x.kind, &y.kind) {
+                (ExprKind::Path(_), ExprKind::Path(_)) => exprs_equal(x, y),
+                (ExprKind::Literal(l), ExprKind::Literal(r)) => match (&l.kind, &r.kind) {
+                    (LiteralKind::Float(_), LiteralKind::Float(_)) => exprs_equal(x, y),
+                    _ => l.kind == r.kind,
+                },
+                _ => x == y,
+            }
+    };
+    match (&a.kind, &b.kind) {
+        (
+            ExprKind::Binary {
+                op: p,
+                left: l1,
+                right: r1,
+            },
+            ExprKind::Binary {
+                op: q,
+                left: l2,
+                right: r2,
+            },
+        ) => same_metadata(a, b) && p == q && atom(l1, l2) && atom(r1, r2),
+        (ExprKind::Unary { op: p, expr: x }, ExprKind::Unary { op: q, expr: y }) => {
+            same_metadata(a, b) && p == q && atom(x, y)
+        }
+        _ => atom(a, b),
+    }
+}
+
 /// Subsumption checker with caching
 pub struct SubsumptionChecker {
     /// Cache for subsumption results
@@ -133,10 +202,20 @@ impl SubsumptionChecker {
     /// - SMT: 10-500ms (with timeout)
     /// - Cached: ~0ms
     pub fn check(&self, phi1: &Expr, phi2: &Expr, mode: CheckMode) -> SubsumptionResult {
+        self.check_in_domain(phi1, phi2, mode, SubsumptionDomain::Integer)
+    }
+
+    pub(crate) fn check_in_domain(
+        &self,
+        phi1: &Expr,
+        phi2: &Expr,
+        mode: CheckMode,
+        domain: SubsumptionDomain<'_>,
+    ) -> SubsumptionResult {
         let start = Instant::now();
 
         // 1. Try syntactic first (always fast)
-        if let Some(result) = self.check_syntactic(phi1, phi2) {
+        if let Some(result) = self.check_syntactic(phi1, phi2, domain) {
             self.stats
                 .write()
                 .unwrap()
@@ -144,30 +223,44 @@ impl SubsumptionChecker {
             return SubsumptionResult::Syntactic(result);
         }
 
-        // 2. Check cache
-        let key = CacheKey::new(phi1, phi2);
-        if let Maybe::Some(cached) = self.cache.read().unwrap().get(&key) {
-            self.stats.write().unwrap().record_cache_hit();
-            return cached.clone();
+        if !matches!(domain, SubsumptionDomain::Integer) {
+            return SubsumptionResult::Unknown {
+                reason: "subsumption requires a solver for this non-integer domain".into(),
+            };
         }
 
-        // 3. Use SMT if allowed
-        let result = match mode {
-            CheckMode::SyntacticOnly => SubsumptionResult::Unknown {
+        // A syntactic miss is neither a solver result nor permission to use
+        // a cached one. Keep the two modes independent in both call orders.
+        if mode == CheckMode::SyntacticOnly {
+            return SubsumptionResult::Unknown {
                 reason: "SMT checking disabled, syntactic check failed".to_string(),
-            },
-            CheckMode::SmtAllowed => {
-                let smt_result = self.check_smt(phi1, phi2);
-                self.stats
-                    .write()
-                    .unwrap()
-                    .record_smt(start.elapsed().as_millis() as u64);
-                smt_result
-            }
-        };
+            };
+        }
 
-        // Cache the result
-        self.cache.write().unwrap().insert(key, result.clone());
+        // 2. A cache miss outside the local fragment still gets the ordinary
+        // translation fallback and the same SMT accounting.
+        let key = CacheKey::new(phi1, phi2);
+        if let Some(key) = &key
+            && let Some(cached) = self.cache.read().unwrap().get(key)
+        {
+            self.stats.write().unwrap().record_cache_hit();
+            return cached;
+        }
+
+        // 3. Ask the solver.
+        let result = self.check_smt(phi1, phi2);
+        self.stats
+            .write()
+            .unwrap()
+            .record_smt(start.elapsed().as_millis() as u64);
+
+        // Unknown can depend on a timeout or on a transient solver failure.
+        // A subsequent call with more resources must be able to retry.
+        if let Some(key) = key
+            && matches!(result, SubsumptionResult::Smt { .. })
+        {
+            self.cache.write().unwrap().insert(key, result.clone());
+        }
 
         result
     }
@@ -188,105 +281,47 @@ impl SubsumptionChecker {
     ///
     /// ## Performance Target
     /// < 1ms for all patterns (typically < 100μs)
-    fn check_syntactic(&self, phi1: &Expr, phi2: &Expr) -> Option<bool> {
+    fn check_syntactic(
+        &self,
+        phi1: &Expr,
+        phi2: &Expr,
+        domain: SubsumptionDomain<'_>,
+    ) -> Option<bool> {
+        // A true strict comparison implies ordered operands, even when the
+        // Float domain includes NaN. No complement or sign inversion is used.
+        if let SubsumptionDomain::Float(subject) = domain
+            && let (ExprKind::Binary { op: p, .. }, ExprKind::Binary { op: q, .. }) =
+                (&phi1.kind, &phi2.kind)
+            && matches!((p, q), (BinOp::Gt, BinOp::Ge) | (BinOp::Lt, BinOp::Le))
+        {
+            let left = float_bound_bits(phi1, subject)?;
+            let right = float_bound_bits(phi2, subject)?;
+            return (left == right).then_some(true);
+        }
+        let integer_rules = matches!(domain, SubsumptionDomain::Integer);
+        let identical: fn(&Expr, &Expr) -> bool = if integer_rules {
+            exprs_equal
+        } else {
+            same_conjunct
+        };
         // Reflexivity: phi => phi
-        if exprs_equal(phi1, phi2) {
+        if identical(phi1, phi2) {
             return Some(true);
         }
 
         match (&phi1.kind, &phi2.kind) {
-            // Comparison with numeric constants
-            (
-                ExprKind::Binary {
-                    op: op1,
-                    left: left1,
-                    right: right1,
-                },
-                ExprKind::Binary {
-                    op: op2,
-                    left: left2,
-                    right: right2,
-                },
-            ) => {
-                // Length method call patterns: len(x) > 5 => len(x) > 0
-                if is_length_call(left1)
-                    && is_length_call(left2)
-                    && let (Some(recv1), Some(recv2)) =
-                        (get_method_receiver(left1), get_method_receiver(left2))
-                    && exprs_equal(recv1, recv2)
-                {
-                    // len(x) > 5 => len(x) > 0
-                    return self.check_numeric_comparison(op1, right1, op2, right2);
-                }
-
-                // Same left operand (variable)
-                if exprs_equal(left1, left2) {
-                    // Try numeric constant comparison
-                    if let Some(result) = self.check_numeric_comparison(op1, right1, op2, right2) {
-                        return Some(result);
-                    }
-                }
-
-                // Same right operand (for reversed comparisons like: 5 < x)
-                if exprs_equal(right1, right2)
-                    && let Some(result) =
-                        self.check_numeric_comparison_reversed(left1, op1, left2, op2)
-                {
-                    return Some(result);
-                }
-
-                // Check operator strengthening (same operands)
-                if exprs_equal(left1, left2) && exprs_equal(right1, right2) {
-                    return self.check_comparison_strengthening(*op1, *op2);
-                }
-
-                None
-            }
-
-            // Conjunction: (a && b) => a and (a && b) => b
-            (
-                ExprKind::Binary {
-                    op: BinOp::And,
-                    left,
-                    right,
-                },
-                _,
-            ) => {
-                if exprs_equal(left, phi2) || exprs_equal(right, phi2) {
-                    Some(true)
-                } else {
-                    // Recursive check: if (a && b) => c, try a => c and b => c
-                    self.check_syntactic(left, phi2)
-                        .or_else(|| self.check_syntactic(right, phi2))
-                }
-            }
-
-            // Disjunction: a => (a || b) and b => (a || b)
-            (
-                _,
-                ExprKind::Binary {
-                    op: BinOp::Or,
-                    left,
-                    right,
-                },
-            ) => {
-                if exprs_equal(phi1, left) || exprs_equal(phi1, right) {
-                    Some(true)
-                } else {
-                    None
-                }
-            }
-
-            // Tautologies: true => anything is false, anything => true is true
+            // true => Q has exactly Q's truth value. Arbitrary Q still
+            // requires evidence. Only a literal false directly refutes it.
             (
                 ExprKind::Literal(Literal {
                     kind: LiteralKind::Bool(true),
                     ..
                 }),
-                _,
-            ) => {
-                Some(true) // true => phi is always valid
-            }
+                ExprKind::Literal(Literal {
+                    kind: LiteralKind::Bool(false),
+                    ..
+                }),
+            ) => Some(false),
             (
                 _,
                 ExprKind::Literal(Literal {
@@ -306,99 +341,140 @@ impl SubsumptionChecker {
                 Some(true) // false => anything is valid (vacuous truth)
             }
 
+            // A conjunct proves the implication by projection or by being
+            // false. Refuting one conjunct's implication cannot refute the
+            // whole premise. Leave all other combinations to the solver.
+            (ExprKind::Binary { op: BinOp::And, .. }, _) => {
+                let mut pending: List<&Expr> = List::new();
+                let mut term = phi1;
+                loop {
+                    match &term.kind {
+                        ExprKind::Literal(Literal {
+                            kind: LiteralKind::Bool(false),
+                            ..
+                        }) => return Some(true),
+                        ExprKind::Binary {
+                            op: BinOp::And,
+                            left,
+                            right,
+                        } => {
+                            if same_conjunct(left, phi2) || same_conjunct(right, phi2) {
+                                return Some(true);
+                            }
+                            pending.push(right);
+                            term = left;
+                        }
+                        _ => term = pending.pop()?,
+                    }
+                }
+            }
+
+            // Comparison with numeric constants
+            (
+                ExprKind::Binary {
+                    op: op1,
+                    left: left1,
+                    right: right1,
+                },
+                ExprKind::Binary {
+                    op: op2,
+                    left: left2,
+                    right: right2,
+                },
+            ) if integer_rules => {
+                if let Some(result) = Self::check_numeric_comparison(phi1, phi2) {
+                    return Some(result);
+                }
+
+                // Check operator strengthening (same operands)
+                if exprs_equal(left1, left2) && exprs_equal(right1, right2) {
+                    return self.check_comparison_strengthening(*op1, *op2);
+                }
+
+                None
+            }
+
+            // Disjunction: a => (a || b) and b => (a || b)
+            (
+                _,
+                ExprKind::Binary {
+                    op: BinOp::Or,
+                    left,
+                    right,
+                },
+            ) => {
+                if identical(phi1, left) || identical(phi1, right) {
+                    Some(true)
+                } else {
+                    None
+                }
+            }
+
             _ => None,
         }
     }
 
-    /// Check numeric comparison subsumption: x op1 val1 => x op2 val2
-    ///
-    /// Numeric comparison subsumption: if `x op1 val1` is a stronger bound than
-    /// `x op2 val2`, then the first refines the second. Monotonicity of comparisons.
-    ///
-    /// Examples:
-    /// - x > 10 => x > 0 (10 > 0, so stronger bound)
-    /// - x > 10 => x >= 0 (10 > 0)
-    /// - x >= 10 => x >= 5 (10 >= 5)
-    /// - x < 5 => x < 10 (5 < 10)
-    /// - x <= 5 => x <= 10 (5 <= 10)
-    fn check_numeric_comparison(
-        &self,
-        op1: &BinOp,
-        val1: &Expr,
-        op2: &BinOp,
-        val2: &Expr,
-    ) -> Option<bool> {
-        // Extract numeric literals
-        let n1 = extract_int_literal(val1)?;
-        let n2 = extract_int_literal(val2)?;
-
+    /// Compare bounds on a common subject. Normalize both sides independently.
+    fn check_numeric_comparison(phi1: &Expr, phi2: &Expr) -> Option<bool> {
         use BinOp::*;
 
-        // Pattern: x > a implies x > b where a >= b
-        match (op1, op2) {
-            // x > N1 => x > N2 (N1 >= N2)
-            (Gt, Gt) => Some(n1 >= n2),
-            // x > N1 => x >= N2 (N1 >= N2)
-            (Gt, Ge) => Some(n1 >= n2),
-            // x >= N1 => x >= N2 (N1 >= N2)
-            (Ge, Ge) => Some(n1 >= n2),
-            // x >= N1 => x > N2 (N1 > N2, stricter requirement)
-            (Ge, Gt) => Some(n1 > n2),
-
-            // x < N1 => x < N2 (N1 <= N2)
-            (Lt, Lt) => Some(n1 <= n2),
-            // x < N1 => x <= N2 (N1 <= N2)
-            (Lt, Le) => Some(n1 <= n2),
-            // x <= N1 => x <= N2 (N1 <= N2)
-            (Le, Le) => Some(n1 <= n2),
-            // x <= N1 => x < N2 (N1 < N2, stricter requirement)
-            (Le, Lt) => Some(n1 < n2),
-
-            // x == N => x >= N
-            (Eq, Ge) => Some(true),
-            // x == N => x <= N
-            (Eq, Le) => Some(true),
-            // x == N1 => x == N2 (N1 == N2)
-            (Eq, Eq) => Some(n1 == n2),
-
-            // x != N1 doesn't imply much about other comparisons
-            _ => None,
+        fn bound(expr: &Expr) -> Option<(&Expr, BinOp, (bool, i128))> {
+            let ExprKind::Binary { op, left, right } = &expr.kind else {
+                return None;
+            };
+            for node in [expr, left.as_ref(), right.as_ref()] {
+                if node.resolved_call_target.is_some()
+                    || node.ref_kind.is_some()
+                    || node.check_eliminated
+                {
+                    return None;
+                }
+            }
+            if let Some(value) = extract_int_literal(right) {
+                return Some((left, *op, value));
+            }
+            let reversed = match op {
+                Lt => Gt,
+                Le => Ge,
+                Gt => Lt,
+                Ge => Le,
+                Eq => Eq,
+                _ => return None,
+            };
+            Some((right, reversed, extract_int_literal(left)?))
         }
-    }
 
-    /// Check reversed numeric comparisons: val1 op1 x => val2 op2 x
-    fn check_numeric_comparison_reversed(
-        &self,
-        val1: &Expr,
-        op1: &BinOp,
-        val2: &Expr,
-        op2: &BinOp,
-    ) -> Option<bool> {
-        // Extract numeric literals
-        let n1 = extract_int_literal(val1)?;
-        let n2 = extract_int_literal(val2)?;
-
-        use BinOp::*;
-
-        // Reverse the operator logic
-        // 5 < x is equivalent to x > 5
-        match (op1, op2) {
-            // N1 < x => N2 < x (N1 >= N2)
-            (Lt, Lt) => Some(n1 >= n2),
-            // N1 < x => N2 <= x (N1 >= N2)
-            (Lt, Le) => Some(n1 >= n2),
-            // N1 <= x => N2 <= x (N1 >= N2)
-            (Le, Le) => Some(n1 >= n2),
-
-            // N1 > x => N2 > x (N1 <= N2)
-            (Gt, Gt) => Some(n1 <= n2),
-            // N1 > x => N2 >= x (N1 <= N2)
-            (Gt, Ge) => Some(n1 <= n2),
-            // N1 >= x => N2 >= x (N1 <= N2)
-            (Ge, Ge) => Some(n1 <= n2),
-
-            _ => None,
+        // integer_order_key places the upper half of U128 immediately after
+        // i128::MAX. No representable successor wraps to a negative integer.
+        fn adjacent((upper, a): (bool, i128), (next_upper, b): (bool, i128)) -> bool {
+            if upper == next_upper {
+                a.checked_add(1) == Some(b)
+            } else {
+                !upper && a == i128::MAX && b == i128::MIN
+            }
         }
+
+        let (x, p, a) = bound(phi1)?;
+        let (y, q, b) = bound(phi2)?;
+        if !exprs_equal(x, y) {
+            return None;
+        }
+
+        // Only a simple path is translated as a free mathematical Int.
+        // An arbitrary term can omit every point between the two bounds.
+        let free = matches!(&x.kind, ExprKind::Path(path)
+            if path.as_ident().is_some_and(|id| !id.as_str().is_empty()));
+        let implied = match (p, q) {
+            (Gt, Gt) | (Ge | Eq, Ge) => a >= b,
+            (Gt, Ge) => a >= b || (free && adjacent(a, b)),
+            (Ge, Gt) => a > b,
+            (Lt, Lt) | (Le | Eq, Le) => a <= b,
+            (Lt, Le) => a <= b || (free && adjacent(b, a)),
+            (Le, Lt) => a < b,
+            (Eq, Eq) => a == b,
+            _ => return None,
+        };
+        (implied || free).then_some(implied)
     }
 
     /// Check if op1 is a stronger constraint than op2
@@ -424,8 +500,6 @@ impl SubsumptionChecker {
             // == N implies <= N
             (BinOp::Eq, BinOp::Le) => Some(true),
 
-            // >= N+1 implies > N (requires value analysis, conservatively reject)
-            // > N implies >= N+1 (requires value analysis, conservatively reject)
             _ => None,
         }
     }
@@ -492,7 +566,7 @@ impl SubsumptionChecker {
             (Ok(a), Ok(b)) => (a, b),
             (a, b) => {
                 let ctx = crate::context::Context::new();
-                let t = crate::translate::Translator::new(&ctx);
+                let t = crate::translate::Translator::for_subsumption(&ctx);
                 let via_full = |e: &Expr| -> Result<Bool, String> {
                     t.translate_expr(e)
                         .map_err(|err| format!("{:?}", err))
@@ -503,7 +577,17 @@ impl SubsumptionChecker {
                         })
                 };
                 match (via_full(phi1), via_full(phi2)) {
-                    (Ok(x), Ok(y)) => (x, y),
+                    (Ok(x), Ok(y)) => {
+                        let Some(facts) = t.subsumption_facts() else {
+                            return SubsumptionResult::Unknown {
+                                reason: "subsumption requires additional scoped facts".into(),
+                            };
+                        };
+                        for fact in facts {
+                            solver.assert(&fact);
+                        }
+                        (x, y)
+                    }
                     (Err(e), _) => {
                         return SubsumptionResult::Unknown {
                             reason: format!(
@@ -603,19 +687,132 @@ impl Default for SubsumptionChecker {
 
 // ==================== Cache ====================
 
-/// Cache key for subsumption results
+/// Two self-delimiting Bool terms in premise/conclusion order. Map hashes
+/// select buckets. Equality compares every byte, including operand order.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct CacheKey {
-    phi1_hash: u64,
-    phi2_hash: u64,
-}
+struct CacheKey(Arc<[u8]>);
 
 impl CacheKey {
-    fn new(phi1: &Expr, phi2: &Expr) -> Self {
-        Self {
-            phi1_hash: hash_expr(phi1),
-            phi2_hash: hash_expr(phi2),
+    // Bound the complete pair, including every identifier. Eviction shares
+    // the immutable bytes. A failed write discards the entire prefix.
+    const BYTES: usize = 512;
+    const NODES: usize = 64;
+
+    fn new(phi1: &Expr, phi2: &Expr) -> Option<Self> {
+        use std::io::Write;
+
+        #[derive(Clone, Copy)]
+        enum Sort {
+            Bool,
+            Int,
         }
+
+        let mut bytes = [0; Self::BYTES];
+        let mut out = &mut bytes[..];
+        let mut pending: List<(&Expr, Sort)> = List::new();
+        pending.push((phi2, Sort::Bool));
+        pending.push((phi1, Sort::Bool));
+        let mut left = Self::NODES;
+        while let Some((node, sort)) = pending.pop() {
+            left = left.checked_sub(1)?;
+            if node.resolved_call_target.is_some()
+                || node.ref_kind.is_some()
+                || node.check_eliminated
+            {
+                return None;
+            }
+            // This grammar is limited to translate_to_z3 and translate_to_z3_int.
+            // Any fallback-only subtree makes the whole pair uncacheable.
+            match (sort, &node.kind) {
+                (
+                    Sort::Bool,
+                    ExprKind::Literal(Literal {
+                        kind: LiteralKind::Bool(b),
+                        ..
+                    }),
+                ) => {
+                    out.write_all(&[u8::from(*b)]).ok()?;
+                }
+                (
+                    Sort::Int,
+                    ExprKind::Literal(Literal {
+                        kind: LiteralKind::Int(i),
+                        ..
+                    }),
+                ) => {
+                    let suffix = match i.suffix.as_ref() {
+                        None => 0,
+                        Some(IntSuffix::I8) => 1,
+                        Some(IntSuffix::I16) => 2,
+                        Some(IntSuffix::I32) => 3,
+                        Some(IntSuffix::I64) => 4,
+                        Some(IntSuffix::I128) => 5,
+                        Some(IntSuffix::Isize) => 6,
+                        Some(IntSuffix::U8) => 7,
+                        Some(IntSuffix::U16) => 8,
+                        Some(IntSuffix::U32) => 9,
+                        Some(IntSuffix::U64) => 10,
+                        Some(IntSuffix::U128) => 11,
+                        Some(IntSuffix::Usize) => 12,
+                        Some(IntSuffix::Custom(_)) => return None,
+                    };
+                    out.write_all(&[2, suffix]).ok()?;
+                    out.write_all(&i.value.to_be_bytes()).ok()?;
+                }
+                (Sort::Int, ExprKind::Path(path)) => {
+                    let ident = path.as_ident()?;
+                    let name = ident.as_str().as_bytes();
+                    let len = u16::try_from(name.len()).ok()?;
+                    out.write_all(&[3]).ok()?;
+                    out.write_all(&len.to_be_bytes()).ok()?;
+                    out.write_all(name).ok()?;
+                }
+                (
+                    Sort::Bool,
+                    ExprKind::Unary {
+                        op: UnOp::Not,
+                        expr,
+                    },
+                ) => {
+                    out.write_all(&[4]).ok()?;
+                    pending.push((expr.as_ref(), Sort::Bool));
+                }
+                (
+                    Sort::Int,
+                    ExprKind::Unary {
+                        op: UnOp::Neg,
+                        expr,
+                    },
+                ) => {
+                    out.write_all(&[5]).ok()?;
+                    pending.push((expr.as_ref(), Sort::Int));
+                }
+                (_, ExprKind::Binary { op, left, right }) => {
+                    let (tag, operand) = match (sort, op) {
+                        (Sort::Bool, BinOp::And) => (6, Sort::Bool),
+                        (Sort::Bool, BinOp::Or) => (7, Sort::Bool),
+                        (Sort::Bool, BinOp::Eq) => (8, Sort::Int),
+                        (Sort::Bool, BinOp::Ne) => (9, Sort::Int),
+                        (Sort::Bool, BinOp::Gt) => (10, Sort::Int),
+                        (Sort::Bool, BinOp::Ge) => (11, Sort::Int),
+                        (Sort::Bool, BinOp::Lt) => (12, Sort::Int),
+                        (Sort::Bool, BinOp::Le) => (13, Sort::Int),
+                        (Sort::Int, BinOp::Add) => (14, Sort::Int),
+                        (Sort::Int, BinOp::Sub) => (15, Sort::Int),
+                        (Sort::Int, BinOp::Mul) => (16, Sort::Int),
+                        (Sort::Int, BinOp::Div) => (17, Sort::Int),
+                        (Sort::Int, BinOp::Rem) => (18, Sort::Int),
+                        _ => return None,
+                    };
+                    out.write_all(&[tag]).ok()?;
+                    pending.push((right.as_ref(), operand));
+                    pending.push((left.as_ref(), operand));
+                }
+                _ => return None,
+            }
+        }
+        let used = Self::BYTES - out.len();
+        Some(Self(Arc::from(&bytes[..used])))
     }
 }
 
@@ -638,6 +835,9 @@ impl SubsumptionCache {
     }
 
     fn insert(&mut self, key: CacheKey, result: SubsumptionResult) {
+        if self.max_size == 0 {
+            return;
+        }
         // Evict if needed
         if self.entries.len() >= self.max_size {
             self.evict();
@@ -827,21 +1027,19 @@ impl Default for SubsumptionConfig {
 
 /// Check if two expressions are structurally equal (ignoring spans)
 fn exprs_equal(e1: &Expr, e2: &Expr) -> bool {
-    use verum_ast::literal::{FloatLit, IntLit, LiteralKind};
     use verum_ast::ty::PathSegment;
 
     match (&e1.kind, &e2.kind) {
         // Literals
         (ExprKind::Literal(l1), ExprKind::Literal(l2)) => match (&l1.kind, &l2.kind) {
             (LiteralKind::Bool(b1), LiteralKind::Bool(b2)) => b1 == b2,
-            (
-                LiteralKind::Int(IntLit { value: v1, .. }),
-                LiteralKind::Int(IntLit { value: v2, .. }),
-            ) => v1 == v2,
-            (
-                LiteralKind::Float(FloatLit { value: v1, .. }),
-                LiteralKind::Float(FloatLit { value: v2, .. }),
-            ) => v1 == v2,
+            (LiteralKind::Int(i1), LiteralKind::Int(i2)) => i1 == i2,
+            // The full translator rounds F32 before embedding the value.
+            (LiteralKind::Float(a), LiteralKind::Float(b)) => {
+                a.value.is_finite()
+                    && a.suffix == b.suffix
+                    && a.value.to_bits() == b.value.to_bits()
+            }
             (LiteralKind::Text(s1), LiteralKind::Text(s2)) => s1 == s2,
             (LiteralKind::Char(c1), LiteralKind::Char(c2)) => c1 == c2,
             _ => false,
@@ -962,87 +1160,13 @@ fn exprs_equal(e1: &Expr, e2: &Expr) -> bool {
     }
 }
 
-/// Hash an expression for cache key
-fn hash_expr(expr: &Expr) -> u64 {
-    use std::collections::hash_map::DefaultHasher;
-
-    let mut hasher = DefaultHasher::new();
-    hash_expr_recursive(expr, &mut hasher);
-    hasher.finish()
-}
-
-/// Recursively hash an expression
-fn hash_expr_recursive(expr: &Expr, hasher: &mut impl Hasher) {
-    use verum_ast::ty::PathSegment;
-
-    match &expr.kind {
-        ExprKind::Literal(lit) => {
-            "literal".hash(hasher);
-            match &lit.kind {
-                LiteralKind::Bool(b) => b.hash(hasher),
-                LiteralKind::Int(IntLit { value, .. }) => value.hash(hasher),
-                LiteralKind::Float(FloatLit { value, .. }) => value.to_bits().hash(hasher),
-                LiteralKind::Text(s) => s.as_str().hash(hasher),
-                _ => {}
-            }
-        }
-        ExprKind::Path(path) => {
-            "path".hash(hasher);
-            // Hash path segments
-            for segment in &path.segments {
-                match segment {
-                    PathSegment::Name(ident) => ident.name.hash(hasher),
-                    PathSegment::SelfValue => "self".hash(hasher),
-                    PathSegment::Super => "super".hash(hasher),
-                    PathSegment::Cog => "cog".hash(hasher),
-                    PathSegment::Relative => ".".hash(hasher),
-                }
-            }
-        }
-        ExprKind::Binary { op, left, right } => {
-            "binary".hash(hasher);
-            format!("{:?}", op).hash(hasher);
-            hash_expr_recursive(left, hasher);
-            hash_expr_recursive(right, hasher);
-        }
-        ExprKind::Unary { op, expr } => {
-            "unary".hash(hasher);
-            format!("{:?}", op).hash(hasher);
-            hash_expr_recursive(expr, hasher);
-        }
-        _ => {
-            // Other expression kinds - hash discriminant
-            format!("{:?}", std::mem::discriminant(&expr.kind)).hash(hasher);
-        }
-    }
-}
-
-/// Extract integer literal from expression
-fn extract_int_literal(expr: &Expr) -> Option<i64> {
+/// Compare the same mathematical integers as the SMT translation.
+fn extract_int_literal(expr: &Expr) -> Option<(bool, i128)> {
     match &expr.kind {
         ExprKind::Literal(Literal {
-            kind: LiteralKind::Int(IntLit { value, .. }),
+            kind: LiteralKind::Int(i),
             ..
-        }) => Some(*value as i64),
-        _ => None,
-    }
-}
-
-/// Check if expression is a length method call: len() or length()
-fn is_length_call(expr: &Expr) -> bool {
-    match &expr.kind {
-        ExprKind::MethodCall { method, args, .. } => {
-            let method_name = method.name.as_str();
-            (method_name == "len" || method_name == "length") && args.is_empty()
-        }
-        _ => false,
-    }
-}
-
-/// Get receiver of method call
-fn get_method_receiver(expr: &Expr) -> Option<&Expr> {
-    match &expr.kind {
-        ExprKind::MethodCall { receiver, .. } => Some(receiver),
+        }) => Some(crate::translate::integer_order_key(i)),
         _ => None,
     }
 }
@@ -1127,9 +1251,9 @@ fn translate_to_z3_int(expr: &Expr) -> Result<z3::ast::Int, String> {
 
     match &expr.kind {
         ExprKind::Literal(Literal {
-            kind: LiteralKind::Int(IntLit { value, .. }),
+            kind: LiteralKind::Int(i),
             ..
-        }) => Ok(Int::from_i64(*value as i64)),
+        }) => Ok(crate::translate::exact_integer(i)),
 
         ExprKind::Path(path) => {
             // Extract variable name

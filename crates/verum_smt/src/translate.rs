@@ -68,12 +68,49 @@ use verum_ast::{
 };
 use verum_common::ToText;
 use verum_common::well_known_types::type_names as wkt_type_names;
-use verum_common::{List, Map, Maybe, Text};
+use verum_common::{Heap, List, Map, Maybe, Text};
 use z3::ast::{
     Array, Ast, BV, Bool, Dynamic, Float, Int, Real, RoundingMode, String as Z3String,
     exists_const, forall_const,
 };
 use z3::{FuncDecl, Pattern as Z3Pattern, Sort, Symbol};
+
+/// The base for two exact 64-bit limbs in the unbounded SMT Int sort.
+pub(crate) fn integer_radix() -> Int {
+    (Int::from_u64(u64::MAX) + Int::from_i64(1)).simplify()
+}
+
+/// Lexicographic order on all the mathematical integers encoded by IntLit.
+/// The upper half of U128 follows every signed value. Within that half,
+/// comparing the stored negative values already preserves magnitude order.
+pub(crate) fn integer_order_key(lit: &verum_ast::IntLit) -> (bool, i128) {
+    let high = lit.value < 0 && matches!(&lit.suffix, Some(verum_ast::literal::IntSuffix::U128));
+    (high, lit.value)
+}
+
+/// Preserve the AST's signed value, except for an explicit U128 bit pattern.
+/// An untagged positive magnitude above i128::MAX must be distinguished or
+/// rejected before the parser stores it in IntLit. Its span cannot do this.
+pub(crate) fn exact_integer(lit: &verum_ast::IntLit) -> Int {
+    let (unsigned_high, value) = integer_order_key(lit);
+    if !unsigned_high && let Ok(small) = i64::try_from(value) {
+        return Int::from_i64(small);
+    }
+
+    // value = signed_or_unsigned(high) * 2^64 + unsigned(low).
+    // No negation of i128::MIN and no floating-point conversion.
+    let bytes = value.to_be_bytes();
+    let mut high = [0; 8];
+    let mut low = [0; 8];
+    high.copy_from_slice(&bytes[..8]);
+    low.copy_from_slice(&bytes[8..]);
+    let high = if unsigned_high {
+        Int::from_u64(u64::from_be_bytes(high))
+    } else {
+        Int::from_i64(i64::from_be_bytes(high))
+    };
+    (high * integer_radix() + Int::from_u64(u64::from_be_bytes(low))).simplify()
+}
 
 /// Embed a finite binary64 value in the mathematical Real domain. Use the
 /// stored bits, including subnormals, rather than a rounded decimal spelling.
@@ -285,6 +322,14 @@ pub enum FloatCheck {
     IsPositive,
 }
 
+/// One implication may contain both s.len() and an independent integer
+/// called length_s. Keep derived symbols and their facts local to the pair.
+#[derive(Debug)]
+struct LocalLengths {
+    symbols: Map<Text, Int>,
+    facts: List<Bool>,
+}
+
 /// Translator for converting Verum AST to Z3.
 ///
 /// The translator maintains a mapping from variable names to Z3 AST nodes,
@@ -330,6 +375,7 @@ pub struct Translator<'ctx> {
     /// standard invariants — "collection length is non-negative",
     /// etc. — onto the solver before checking the goal.
     length_constants: std::cell::RefCell<std::collections::BTreeSet<String>>,
+    local_lengths: Option<Heap<std::cell::RefCell<LocalLengths>>>,
 
     /// Pre-built axioms queued during translation that need to be
     /// asserted on the solver alongside the length non-negativity
@@ -411,6 +457,7 @@ impl<'ctx> Translator<'ctx> {
             bindings: Map::new(),
             config: TranslationConfig::default(),
             length_constants: std::cell::RefCell::new(std::collections::BTreeSet::new()),
+            local_lengths: None,
             pending_axioms: std::cell::RefCell::new(Vec::new()),
             callee_signatures: std::cell::RefCell::new(std::collections::HashMap::new()),
             record_fields: std::cell::RefCell::new(std::collections::HashMap::new()),
@@ -428,6 +475,7 @@ impl<'ctx> Translator<'ctx> {
             bindings: Map::new(),
             config,
             length_constants: std::cell::RefCell::new(std::collections::BTreeSet::new()),
+            local_lengths: None,
             pending_axioms: std::cell::RefCell::new(Vec::new()),
             callee_signatures: std::cell::RefCell::new(std::collections::HashMap::new()),
             record_fields: std::cell::RefCell::new(std::collections::HashMap::new()),
@@ -436,6 +484,48 @@ impl<'ctx> Translator<'ctx> {
             positional_sorts: std::cell::RefCell::new(std::collections::HashMap::new()),
             variant_registry: std::cell::RefCell::new(std::collections::HashMap::new()),
         }
+    }
+
+    pub(crate) fn for_subsumption(context: &'ctx Context) -> Self {
+        let scope = LocalLengths {
+            symbols: Map::new(),
+            facts: List::new(),
+        };
+        Self {
+            local_lengths: Some(Heap::new(std::cell::RefCell::new(scope))),
+            ..Self::new(context)
+        }
+    }
+
+    fn quantifier_scope(&self) -> Self {
+        if self.local_lengths.is_some() {
+            Self::for_subsumption(self.context)
+        } else {
+            Self::new(self.context)
+        }
+    }
+
+    // A length depending on a bound value needs a function of that
+    // value. Neither drop its facts nor lift a constant outside the binder.
+    fn check_bound_facts(&self) -> Result<(), TranslationError> {
+        if let Some(local) = &self.local_lengths
+            && (!local.borrow().facts.is_empty() || !self.pending_axioms.borrow().is_empty())
+        {
+            return Err(TranslationError::QuantifierError(
+                "subsumption needs binder-local auxiliary facts".to_text(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Do not assume ownership of unrelated synthetic symbols. Such facts
+    /// require their own binding contract before either verdict is safe.
+    pub(crate) fn subsumption_facts(&self) -> Option<List<Bool>> {
+        if !self.pending_axioms.borrow().is_empty() {
+            return None;
+        }
+        let mut local = self.local_lengths.as_ref()?.borrow_mut();
+        Some(std::mem::take(&mut local.facts))
     }
 
     /// Drain the stdlib axioms accumulated during translation so callers
@@ -457,8 +547,28 @@ impl<'ctx> Translator<'ctx> {
         out
     }
 
-    fn record_length_const(&self, name: &str) {
-        self.length_constants.borrow_mut().insert(name.to_string());
+    fn length_constant(&self, name: &str) -> Int {
+        let Some(scope) = &self.local_lengths else {
+            self.length_constants.borrow_mut().insert(name.to_string());
+            return Int::new_const(name);
+        };
+        let mut local = scope.borrow_mut();
+        let key = name.to_text();
+        if let Some(symbol) = local.symbols.get(&key) {
+            return symbol.clone();
+        }
+        let symbol = Int::fresh_const("verum:length");
+        local.facts.push(symbol.ge(Int::from_i64(0)));
+        local.symbols.insert(key, symbol.clone());
+        symbol
+    }
+
+    fn record_length_fact(&self, fact: Bool) {
+        if let Some(scope) = &self.local_lengths {
+            scope.borrow_mut().facts.push(fact);
+        } else {
+            self.pending_axioms.borrow_mut().push(fact);
+        }
     }
 
     fn real_is_nan_app(&self, val: &Real) -> Bool {
@@ -817,14 +927,10 @@ impl<'ctx> Translator<'ctx> {
             }
             let left_len = length_key_for_expr(left);
             let right_len = length_key_for_expr(right);
-            self.record_length_const(&whole_len);
-            self.record_length_const(&left_len);
-            self.record_length_const(&right_len);
-
-            let w = Int::new_const(whole_len.as_str());
-            let l = Int::new_const(left_len.as_str());
-            let r = Int::new_const(right_len.as_str());
-            self.pending_axioms.borrow_mut().push(w.eq(&(l + r)));
+            let w = self.length_constant(&whole_len);
+            let l = self.length_constant(&left_len);
+            let r = self.length_constant(&right_len);
+            self.record_length_fact(w.eq(&(l + r)));
 
             // Descend into both operands — nested concat needs the
             // inner axioms visible to the solver too.
@@ -1032,7 +1138,7 @@ impl<'ctx> Translator<'ctx> {
                 PatternKind::Literal(literal) => {
                     match &literal.kind {
                         LiteralKind::Bool(value) => booleans[usize::from(*value)] = true,
-                        LiteralKind::Int(value) if i64::try_from(value.value).is_ok() => {}
+                        LiteralKind::Int(_) => {}
                         _ => return Err(unsupported("match literal without an exact SMT encoding")),
                     }
                     self.translate_literal(literal)?
@@ -1134,10 +1240,9 @@ impl<'ctx> Translator<'ctx> {
         match &stripped.kind {
             ExprKind::Array(verum_ast::expr::ArrayExpr::List(xs)) => {
                 let key = length_key_for_expr(stripped);
-                self.record_length_const(&key);
-                let len_sym = Int::new_const(key.as_str());
+                let len_sym = self.length_constant(&key);
                 let n = Int::from_i64(xs.len() as i64);
-                self.pending_axioms.borrow_mut().push(len_sym.eq(&n));
+                self.record_length_fact(len_sym.eq(&n));
             }
             ExprKind::Binary {
                 op: BinOp::Concat,
@@ -1521,10 +1626,9 @@ impl<'ctx> Translator<'ctx> {
                         // produces the same Z3 symbol whenever it is
                         // referenced.
                         let base_name = format!("length_{}", verum_ast::pretty::format_expr(expr));
-                        self.record_length_const(&base_name);
+                        let int_var = self.length_constant(&base_name);
                         self.emit_concat_length_axioms(expr);
                         self.emit_array_literal_length_axioms(expr);
-                        let int_var = Int::new_const(base_name.as_str());
                         Ok(Dynamic::from_ast(&int_var))
                     }
                     _ => {
@@ -1594,17 +1698,8 @@ impl<'ctx> Translator<'ctx> {
                             // refinement — a false red produced entirely by
                             // the translation.
                             if let Some(v) = wkt_type_names::integer_limit(&type_name, field_name) {
-                                if let Ok(v64) = i64::try_from(v) {
-                                    return Ok(Dynamic::from_ast(&Int::from_i64(v64)));
-                                }
-                                // Wider than i64 (the 128-bit limits): Z3
-                                // numerals are unbounded, so go through the
-                                // decimal spelling rather than truncating to
-                                // fit the i64 constructor. `from_real` on an
-                                // integral rational is exact.
-                                if let Some(r) = Real::from_rational_str(&v.to_string(), "1") {
-                                    return Ok(Dynamic::from_ast(&Int::from_real(&r)));
-                                }
+                                let limit = exact_integer(&verum_ast::IntLit::new(v));
+                                return Ok(Dynamic::from_ast(&limit));
                             }
                             if let Some(f) = wkt_type_names::float_constant(&type_name, field_name) {
                                 return self.translate_float_literal(
@@ -1670,10 +1765,9 @@ impl<'ctx> Translator<'ctx> {
                         // access arm above.
                         let base_name =
                             format!("length_{}", verum_ast::pretty::format_expr(receiver));
-                        self.record_length_const(&base_name);
+                        let int_var = self.length_constant(&base_name);
                         self.emit_concat_length_axioms(receiver);
                         self.emit_array_literal_length_axioms(receiver);
-                        let int_var = Int::new_const(base_name.as_str());
                         Ok(Dynamic::from_ast(&int_var))
                     }
 
@@ -2247,10 +2341,7 @@ impl<'ctx> Translator<'ctx> {
                 Ok(Dynamic::from_ast(&bool_val))
             }
 
-            LiteralKind::Int(i) => {
-                let int_val = Int::from_i64(i.value as i64);
-                Ok(Dynamic::from_ast(&int_val))
-            }
+            LiteralKind::Int(i) => Ok(Dynamic::from_ast(&exact_integer(i))),
 
             LiteralKind::Float(f) => {
                 use verum_ast::literal::FloatSuffix;
@@ -2500,14 +2591,10 @@ impl<'ctx> Translator<'ctx> {
             );
             let concat_len = length_key_for_expr(&whole);
 
-            self.record_length_const(&left_len);
-            self.record_length_const(&right_len);
-            self.record_length_const(&concat_len);
-
-            let l = Int::new_const(left_len.as_str());
-            let r = Int::new_const(right_len.as_str());
-            let c = Int::new_const(concat_len.as_str());
-            self.pending_axioms.borrow_mut().push(c.eq(&(l + r)));
+            let l = self.length_constant(&left_len);
+            let r = self.length_constant(&right_len);
+            let c = self.length_constant(&concat_len);
+            self.record_length_fact(c.eq(&(l + r)));
 
             // List identity axioms at the value level: `xs ++ []`
             // and `[] ++ xs` equal `xs` themselves, not just in
@@ -3341,7 +3428,7 @@ impl<'ctx> Translator<'ctx> {
                     // Length function for arrays/vectors
                     "len" | "length" | "size" | "count" if args.len() == 1 => {
                         let base_name = length_key_for_expr(&args[0]);
-                        self.record_length_const(&base_name);
+                        let int_var = self.length_constant(&base_name);
                         // Recursively emit length-additivity axioms
                         // for the `Concat` subtree. `len((xs ++ ys)
                         // ++ zs)` must see both the top-level axiom
@@ -3355,7 +3442,6 @@ impl<'ctx> Translator<'ctx> {
                         // list literal in the argument. `len([])
                         // == 0`, `len([a, b, c]) == 3`, etc.
                         self.emit_array_literal_length_axioms(&args[0]);
-                        let int_var = Int::new_const(base_name.as_str());
                         Ok(Dynamic::from_ast(&int_var))
                     }
 
@@ -3679,7 +3765,7 @@ impl<'ctx> Translator<'ctx> {
         let bound_var = self.create_typed_const(var_name.as_str(), &ty)?;
 
         // Create a new translator with the bound variable in scope
-        let mut inner_translator = Translator::new(self.context);
+        let mut inner_translator = self.quantifier_scope();
 
         // Copy existing bindings
         for (name, value) in self.bindings_iter() {
@@ -3756,6 +3842,7 @@ impl<'ctx> Translator<'ctx> {
         // coincidence made into the rule, and it is correct for every
         // sort rather than for three of them.
         let pattern_refs: Vec<&Z3Pattern> = patterns.iter().collect();
+        inner_translator.check_bound_facts()?;
         let forall = forall_const(&[&bound_var as &dyn Ast], &pattern_refs, &body_bool);
         Ok(Dynamic::from_ast(&forall))
     }
@@ -3783,7 +3870,7 @@ impl<'ctx> Translator<'ctx> {
         })?;
 
         // Handle domain and guard constraints
-        let mut inner_translator = Translator::new(self.context);
+        let mut inner_translator = self.quantifier_scope();
         for (name, value) in self.bindings_iter() {
             inner_translator.bind(name.clone(), value.clone());
         }
@@ -3825,6 +3912,7 @@ impl<'ctx> Translator<'ctx> {
         // same sort, same Z3 AST.  Using `bound_var` directly is that
         // coincidence made into the rule, and it is correct for every
         // sort rather than for three of them.
+        inner_translator.check_bound_facts()?;
         let forall = forall_const(&[&bound_var as &dyn Ast], &[], &body_bool);
         Ok(Dynamic::from_ast(&forall))
     }
@@ -3952,7 +4040,7 @@ impl<'ctx> Translator<'ctx> {
         let bound_var = self.create_typed_const(var_name.as_str(), &ty)?;
 
         // Create a new translator with the bound variable in scope
-        let mut inner_translator = Translator::new(self.context);
+        let mut inner_translator = self.quantifier_scope();
 
         // Copy existing bindings
         for (name, value) in self.bindings_iter() {
@@ -4028,6 +4116,7 @@ impl<'ctx> Translator<'ctx> {
         // coincidence made into the rule, and it is correct for every
         // sort rather than for three of them.
         let pattern_refs: Vec<&Z3Pattern> = patterns.iter().collect();
+        inner_translator.check_bound_facts()?;
         let exists = exists_const(&[&bound_var as &dyn Ast], &pattern_refs, &body_bool);
         Ok(Dynamic::from_ast(&exists))
     }
@@ -4051,7 +4140,7 @@ impl<'ctx> Translator<'ctx> {
             TranslationError::QuantifierError("exists body must be a boolean expression".to_text())
         })?;
 
-        let mut inner_translator = Translator::new(self.context);
+        let mut inner_translator = self.quantifier_scope();
         for (name, value) in self.bindings_iter() {
             inner_translator.bind(name.clone(), value.clone());
         }
@@ -4088,6 +4177,7 @@ impl<'ctx> Translator<'ctx> {
         // same sort, same Z3 AST.  Using `bound_var` directly is that
         // coincidence made into the rule, and it is correct for every
         // sort rather than for three of them.
+        inner_translator.check_bound_facts()?;
         let exists = exists_const(&[&bound_var as &dyn Ast], &[], &body_bool);
         Ok(Dynamic::from_ast(&exists))
     }
@@ -4634,8 +4724,7 @@ impl<'ctx> Translator<'ctx> {
             let dim_size = match &dim_expr.kind {
                 ExprKind::Literal(lit) => {
                     if let LiteralKind::Int(i) = &lit.kind {
-                        // Concrete dimension size
-                        Int::from_i64(i.value as i64)
+                        exact_integer(i)
                     } else {
                         return Err(TranslationError::TensorShapeError(
                             "tensor shape must be integer literal or meta parameter".to_text(),
@@ -4681,7 +4770,11 @@ impl<'ctx> Translator<'ctx> {
             match &dim_expr.kind {
                 ExprKind::Literal(lit) => {
                     if let LiteralKind::Int(i) = &lit.kind {
-                        shape_sizes.push(i.value as usize);
+                        shape_sizes.push(usize::try_from(i.value).map_err(|_| {
+                            TranslationError::TensorShapeError(
+                                "tensor dimension outside the host size range".to_text(),
+                            )
+                        })?);
                     } else {
                         return Err(TranslationError::UnsupportedExpr(
                             "tensor shape must be integer literal".to_text(),
