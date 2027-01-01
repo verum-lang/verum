@@ -577,6 +577,11 @@ fn each_backedge_retains_its_own_fuel_resume_pc_and_live_state() {
         }
         for single in &loops {
             assert!(cache.may_have_osr_at(&m, ENTRY, single.entry_pc));
+            // Even a matching summary bit is insufficient. Test both probes
+            // before and after changing the image's metering mode.
+            let miss = single.entry_pc + 64 * 1024;
+            assert!(!cache.may_have_osr_at(&m, ENTRY, miss));
+            assert!(cache.get_or_compile_osr_loop(&m, ENTRY, miss).is_none());
         }
     }
 }
@@ -957,7 +962,7 @@ fn a_later_call_checks_guest_room_without_disabling_the_head() {
             let JitSlot::Loops(group) = cache.slots[ENTRY.0 as usize] else {
                 panic!("expected independent OSR entries");
             };
-            let entries = &cache.loop_groups[group];
+            let entries = &cache.loop_groups[group].entries;
             assert_eq!(entries.len(), 3);
             let head = &entries[0];
             let chain = head.chain.as_deref().unwrap();
@@ -1019,7 +1024,7 @@ fn a_wide_native_child_uses_its_own_window_inside_a_compact_chain() {
         let JitSlot::Loops(group) = cache.slots[ENTRY.0 as usize] else {
             panic!("expected an installed OSR group");
         };
-        let head = &cache.loop_groups[group][0];
+        let head = &cache.loop_groups[group].entries[0];
         let chain = head.chain.as_deref().unwrap();
         assert_eq!(chain.frame_reg_count, verify::MAX_JIT_REGISTERS);
         assert_eq!(chain.nested_registers, u32::from(verify::MAX_JIT_REGISTERS));
@@ -1417,7 +1422,7 @@ fn scalar_call_fault_replays_at_call_without_repeating_the_store() {
             let JitSlot::Loops(group) = cache.slots[ENTRY.0 as usize] else {
                 panic!("expected an executable OSR head");
             };
-            let head = cache.loop_groups[group]
+            let head = cache.loop_groups[group].entries
                 .iter()
                 .find(|e| e.entry_pc == header)
                 .unwrap();
@@ -1576,7 +1581,7 @@ fn check_wide_call_resume(cache: &JitCache, call_pc: u32) {
     let JitSlot::Loops(group) = cache.slots[ENTRY.0 as usize] else {
         panic!("expected native loops");
     };
-    let entries = &cache.loop_groups[group];
+    let entries = &cache.loop_groups[group].entries;
     let head = &entries[0];
     let chain = head.chain.as_deref().unwrap();
     let width = usize::from(verify::MAX_JIT_REGISTERS);
@@ -1678,7 +1683,7 @@ fn missing_tail_keeps_original_entry_and_metering_cannot_reuse_native_child() {
         let JitSlot::Loops(group) = cache.slots[ENTRY.0 as usize] else {
             panic!("expected independent OSR entries");
         };
-        let entries = &cache.loop_groups[group];
+        let entries = &cache.loop_groups[group].entries;
         assert!(entries.len() > 1);
         assert!(entries.iter().skip(1).all(|e| e.nested_registers == 0));
     }
@@ -2464,6 +2469,20 @@ fn two_fresh_receivers_resume_between_stores_after_an_osr_exit() {
         .set_generic_witnesses(Box::new([TypeRef::Concrete(TypeId::INT)]));
     reject(s, full);
     s.call_stack.clear_current_generic_witnesses();
+    // Neither the enclosing operation's operand window nor a pending
+    // call witness belongs to this live OSR header. Decline without
+    // consuming either obligation or charging a second attempt.
+    s.call_stack.current_mut().unwrap().operand_end = pc[21];
+    reject(s, full);
+    assert_eq!(s.call_stack.current().unwrap().operand_end, pc[21]);
+    s.call_stack.current_mut().unwrap().operand_end = u32::MAX;
+    s.pending_call_witness = Some([TypeRef::Concrete(TypeId::INT)].into());
+    reject(s, full);
+    assert_eq!(
+        s.pending_call_witness.as_deref().unwrap(),
+        [TypeRef::Concrete(TypeId::INT)]
+    );
+    s.pending_call_witness = None;
     let extra = s.registers.push_frame(1);
     reject(s, full);
     s.registers.pop_frame(extra);

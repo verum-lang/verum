@@ -5,7 +5,7 @@
 //! Backward jumps can also run complete numeric rounds before returning.
 //! A linked direct call must complete through a checked private return.
 //! Never enter a physical frame or other reentrant operation here.
-use super::super::{InterpreterState, POLL_MASK};
+use super::super::{InterpreterState, POLL_MASK, REGION_START, START_OSR, live_jit_poll_window};
 use super::{arith_helpers::inline_int_i64, cbgr, copy_typed, data_movement, float_arith};
 use crate::encoding;
 use crate::instruction::{ExtendedSubOpcode, Opcode, Reg};
@@ -103,8 +103,8 @@ pub(super) fn binary(op: Opcode, a: Value, b: Value) -> Maybe<Value> {
 
 pub(super) use super::super::may_publish;
 
-// Eight ordinary instructions fit entirely between two adjacent cancellation
-// polls. Leave the end of a polling interval to the ordinary dispatcher.
+// The first instruction is already charged. An inactive poll boundary
+// is unobservable, but even an unlimited VM must stop at counter overflow.
 const WIDTH: u64 = 8;
 
 #[inline(always)]
@@ -115,7 +115,9 @@ pub(in super::super) fn run(state: &mut InterpreterState, bytes: &[u8], start: u
     if state.config.count_instructions || state.cbgr_diagnostics.is_some() {
         return false;
     }
-    let width = if count & POLL_MASK > POLL_MASK + 1 - WIDTH
+    let crosses_poll = count & POLL_MASK > POLL_MASK + 1 - WIDTH;
+    let width = if (crosses_poll
+        && (count > u64::MAX - (WIDTH - 1) || live_jit_poll_window(state).is_some()))
         || (state.config.max_instructions != 0
             && state.config.max_instructions.saturating_sub(count) < WIDTH - 1)
     {
@@ -155,28 +157,7 @@ pub(in super::super) fn run(state: &mut InterpreterState, bytes: &[u8], start: u
         // of being absorbed by Tier-0 `scalar_run` / `indexed_reads`.
         if has_jit
             && completed > 0
-            && matches!(
-                op,
-                Opcode::EqI
-                    | Opcode::NeI
-                    | Opcode::LtI
-                    | Opcode::LeI
-                    | Opcode::GtI
-                    | Opcode::GeI
-                    | Opcode::EqF
-                    | Opcode::NeF
-                    | Opcode::LtF
-                    | Opcode::LeF
-                    | Opcode::GtF
-                    | Opcode::GeF
-                    | Opcode::JmpEq
-                    | Opcode::JmpNe
-                    | Opcode::JmpLt
-                    | Opcode::JmpLe
-                    | Opcode::JmpGt
-                    | Opcode::JmpGe
-                    | Opcode::Len
-            )
+            && REGION_START[usize::from(byte)] & START_OSR != 0
             && state.baseline_jit_may_osr(func_id, cursor as u32)
         {
             break;

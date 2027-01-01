@@ -354,7 +354,14 @@ fn recheck_extra_input_owner_and_work_before_crossing_each_time() {
                 assert_eq!(after.osr - physical.osr, 1);
                 assert_eq!(after.total() - physical.total(), 1);
             }
-            assert!(matches!(step, LiveJitStep::Deopted));
+            assert_eq!(
+                step,
+                if matches!(expected_pc, 7 | 19) {
+                    LiveJitStep::OsrNormal
+                } else {
+                    LiveJitStep::Deopted
+                }
+            );
             assert_eq!(s.call_stack.current().unwrap().pc, pc[expected_pc]);
             assert_eq!(s.get_reg(SUM).try_as_f64(), Some(sum));
             assert_eq!(s.global_instruction_count, steps);
@@ -596,7 +603,7 @@ fn guarded_side_exit_revalidates_the_new_owner_at_the_tail() {
         s.set_reg(CELLS, loan);
         s.set_reg(GATE, Value::from_i64(1));
         let old = s.registers.get_generation(base + u32::from(TEMP.0));
-        assert!(matches!(at(s, 2), LiveJitStep::Deopted));
+        assert!(matches!(at(s, 2), LiveJitStep::OsrNormal));
         assert_eq!(s.call_stack.current().unwrap().pc, pc[7]);
         assert_eq!(s.get_reg(SUM).try_as_f64(), Some(5.5));
         assert_eq!(s.global_instruction_count, if budget == 0 { 2 } else { 6 });
@@ -634,7 +641,7 @@ fn guarded_side_exit_revalidates_the_new_owner_at_the_tail() {
         assert_eq!(s.get_reg(SUM).try_as_f64(), Some(-5.5));
 
         s.set_reg(CELLS, second);
-        assert!(matches!(at(s, 14), LiveJitStep::Deopted));
+        assert!(matches!(at(s, 14), LiveJitStep::OsrNormal));
         assert_eq!(s.call_stack.current().unwrap().pc, pc[19]);
         assert_eq!(s.get_reg(SUM).try_as_f64(), Some(1.5));
         assert_eq!(

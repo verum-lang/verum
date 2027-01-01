@@ -998,7 +998,7 @@ fn live_osr_loop_survives_a_later_publication_failure() {
         .unwrap();
     assert_eq!(vm.execute_function(ENTRY).unwrap().try_as_i64(), Some(4));
     let cache = vm.state.baseline_jit.as_mut().unwrap();
-    let entry = cache.loop_groups[0][0].entry_ptr;
+    let entry = cache.loop_groups[0].entries[0].entry_ptr;
     let bytes = cache.arena_code_bytes();
     let returned = cache.live_frame_exits().returned;
     assert!(returned > 0);
@@ -1007,7 +1007,7 @@ fn live_osr_loop_survives_a_later_publication_failure() {
     assert!(!cache.arena.reject_next_install);
     assert_eq!(vm.execute_function(ENTRY).unwrap().try_as_i64(), Some(4));
     let cache = vm.state.baseline_jit().unwrap();
-    assert_eq!(cache.loop_groups[0][0].entry_ptr, entry);
+    assert_eq!(cache.loop_groups[0].entries[0].entry_ptr, entry);
     assert_eq!(cache.arena_code_bytes(), bytes);
     assert_eq!(cache.live_frame_exits().returned, returned + 1);
 }

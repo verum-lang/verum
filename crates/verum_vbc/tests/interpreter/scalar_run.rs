@@ -519,3 +519,37 @@ fn float_window_stops_at_the_poll_and_each_exact_fuel_boundary() {
         }
     }
 }
+
+#[test]
+fn a_scalar_window_crosses_only_an_unobservable_poll_and_never_wraps() {
+    let code = wire(&std::array::from_fn::<_, 8, _>(|_| float(BinaryFloatOp::Add, 0, 0, 1)));
+    for charged in 249..=255 {
+        for blocked in 0..=5 {
+            let mut s = float_frame(&code, &[0.0, 1.0]);
+            s.config.timeout_ms = 0;
+            s.config.cancel_flag = None;
+            s.config.max_instructions = 0;
+            s.global_instruction_count = charged;
+            match blocked {
+                0 => {}
+                1 => s.config.cancel_flag = Some(Arc::new(AtomicBool::new(false))),
+                2 => s.dispatch_deadline = Some(std::time::Instant::now()),
+                3 => s.config.timeout_ms = 1,
+                4 => s.config.max_instructions = charged + 6,
+                _ => s.global_instruction_count = u64::MAX - (255 - charged),
+            }
+            let before = s.global_instruction_count;
+            if blocked == 0 {
+                assert!(run(&mut s, &code, 0));
+                assert_eq!(s.global_instruction_count, before + 7);
+                assert_eq!(s.pc() as usize, code.len());
+                assert_eq!(s.get_reg(Reg(0)).as_f64(), 8.0);
+            } else {
+                assert!(!run(&mut s, &code, 0));
+                assert_eq!(s.global_instruction_count, before);
+                assert_eq!(s.pc(), 0);
+                assert_eq!(s.get_reg(Reg(0)).as_f64(), 0.0);
+            }
+        }
+    }
+}

@@ -1033,6 +1033,32 @@ impl CompiledOsrLoop {
     }
 }
 
+/// Negative PC tests must not walk full resume and view descriptors.
+/// This summary lives only on functions with published code. The low bits
+/// can collide, so only an exact entry in the sorted install order is a hit.
+struct OsrGroup {
+    occupied: u64,
+    entries: List<CompiledOsrLoop>,
+}
+
+impl OsrGroup {
+    fn new(entries: List<CompiledOsrLoop>) -> Self {
+        debug_assert!(entries.windows(2).all(|pair| pair[0].entry_pc < pair[1].entry_pc));
+        let occupied = entries.iter().fold(0, |bits, e| bits | 1u64.wrapping_shl(e.entry_pc));
+        Self { occupied, entries }
+    }
+
+    #[inline]
+    fn find(&self, pc: u32) -> Option<&CompiledOsrLoop> {
+        if self.occupied & 1u64.wrapping_shl(pc) == 0 {
+            return None;
+        }
+        let entries = self.entries.as_slice();
+        let index = entries.binary_search_by_key(&pc, |e| e.entry_pc).ok()?;
+        Some(&entries[index])
+    }
+}
+
 /// Each function owns exactly one routing decision. A native entry and an
 /// OSR group cannot coexist: after a full-function deopt we resume in Tier 0.
 /// Only functions with executable loops index the image's dense group list.
@@ -1103,7 +1129,7 @@ pub struct JitCache {
     verified_functions: usize,
     arena: ExecCodeArena,
     slots: List<JitSlot>,
-    loop_groups: List<List<CompiledOsrLoop>>,
+    loop_groups: List<OsrGroup>,
     exits: LiveFrameExits,
     #[cfg(feature = "dispatch_samples")]
     native_returns: NativeWindowReturns,
@@ -1265,7 +1291,7 @@ impl JitCache {
         }
         match self.slots.get(func_id.0 as usize) {
             Some(JitSlot::CheckLoops(_)) => true,
-            Some(JitSlot::Loops(group)) => self.loop_groups[*group].iter().any(|l| l.entry_pc == pc),
+            Some(JitSlot::Loops(group)) => self.loop_groups[*group].find(pc).is_some(),
             _ => false,
         }
     }
@@ -1286,7 +1312,7 @@ impl JitCache {
             self.compile_osr_slot(module.as_ref(), idx, *candidate);
         }
         match self.slots[idx] {
-            JitSlot::Loops(group) => self.loop_groups[group].iter().find(|l| l.entry_pc == entry_pc),
+            JitSlot::Loops(group) => self.loop_groups[group].find(entry_pc),
             _ => None,
         }
     }
@@ -1360,7 +1386,7 @@ impl JitCache {
             JitSlot::Interpreted
         } else {
             let group = self.loop_groups.len();
-            self.loop_groups.push(compiled);
+            self.loop_groups.push(OsrGroup::new(compiled));
             JitSlot::Loops(group)
         };
     }
@@ -1775,6 +1801,9 @@ pub(crate) enum LiveJitStep {
     /// `DeoptToTier0`) after materializing all live scalar registers and exact
     /// `vbc_pc` onto the active Tier-0 frame.
     Deopted,
+    /// A callback-free OSR region reached its normal, unpaid successor
+    /// after committing all guest state. The original frame is still active.
+    OsrNormal,
     /// A native runtime bridge operation raised a typed [`InterpreterError`]
     /// at exact `(pc, opcode)` after materializing live registers; the error
     /// payload is stored in `JitCache::pending_runtime_error` for routing into
@@ -2262,6 +2291,7 @@ fn execute_live_frame(
         Ok(LiveJitStep::Deopted | LiveJitStep::EntryGuard | LiveJitStep::RuntimeError { .. }) => {
             cache.exits.deoptimized = cache.exits.deoptimized.saturating_add(1);
         }
+        Ok(LiveJitStep::OsrNormal) => unreachable!("OSR exit at whole-frame entry"),
         Ok(LiveJitStep::Skipped) | Err(_) => {}
     }
     #[cfg(feature = "dispatch_samples")]
@@ -2575,6 +2605,7 @@ pub(crate) fn try_execute_live_osr_loop(
     };
 
     let mut clean_loop_exit = false;
+    let mut fixed_exit = false;
     let mut joined_exits = 0;
     let mut bridge = None;
     let mut deferred_error: Option<InterpreterError> = None;
@@ -2789,6 +2820,7 @@ pub(crate) fn try_execute_live_osr_loop(
         }
         state.call_stack.set_pc(vbc_pc);
         joined_exits = loop_entry.joined_exits;
+        fixed_exit = clean_loop_exit && !loop_entry.has_runtime_ops;
         #[cfg(feature = "dispatch_samples")]
         cache.osr_samples.record(
             func_id,
@@ -2818,6 +2850,7 @@ pub(crate) fn try_execute_live_osr_loop(
         Ok(LiveJitStep::ReturnedValue(_)) => {
             cache.exits.returned = cache.exits.returned.saturating_add(1);
         }
+        Ok(LiveJitStep::OsrNormal) => unreachable!("classification follows restoration"),
         Ok(LiveJitStep::Skipped) | Err(_) => {}
     }
     #[cfg(feature = "dispatch_samples")]
@@ -2825,7 +2858,10 @@ pub(crate) fn try_execute_live_osr_loop(
         cache.native_returns.osr = physical;
     }
     state.baseline_jit = Some(cache);
-    step_result
+    match step_result {
+        Ok(LiveJitStep::Deopted) if fixed_exit => Ok(LiveJitStep::OsrNormal),
+        other => other,
+    }
 }
 
 fn materialize_live_regs(

@@ -36,6 +36,7 @@ use super::state::{InterpreterState, TaskId};
 // reference (io_engine.rs:679 — `async_accept` reactor dispatch)
 // without elevating the visibility, breaking the build (E0603).
 pub(crate) mod handlers;
+mod osr_construction;
 pub mod return_channel;
 #[cfg(feature = "dispatch_samples")]
 pub mod samples;
@@ -1847,7 +1848,8 @@ fn dispatch_until_return_inner(
                             )? {
                                 crate::jit::LiveJitStep::Skipped
                                 | crate::jit::LiveJitStep::EntryGuard => {}
-                                crate::jit::LiveJitStep::Deopted => continue 'step,
+                                crate::jit::LiveJitStep::Deopted
+                                | crate::jit::LiveJitStep::OsrNormal => continue 'step,
                                 crate::jit::LiveJitStep::RuntimeError { pc, opcode } => {
                                     let error = take_jit_runtime_error(state, pc);
                                     break 'dispatch (pc as usize, opcode, Err(error));
@@ -2013,6 +2015,18 @@ fn dispatch_until_return_inner(
                         max_instructions,
                         timeout_deadline,
                     )? {
+                        crate::jit::LiveJitStep::OsrNormal => {
+                            if !cfg!(any(
+                                feature = "dispatch_samples",
+                                feature = "heap_census",
+                                feature = "portable_loops",
+                            )) && let Some(outcome) = osr_construction::advance(
+                                state, cached_bc, func_id, max_instructions, timeout_deadline,
+                            )? {
+                                break 'dispatch outcome;
+                            }
+                            continue 'step;
+                        }
                         crate::jit::LiveJitStep::Deopted => continue 'step,
                         crate::jit::LiveJitStep::RuntimeError { pc, opcode } => {
                             let error = take_jit_runtime_error(state, pc);

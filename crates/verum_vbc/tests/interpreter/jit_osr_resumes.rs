@@ -1485,7 +1485,7 @@ fn osr_preheader_uses_the_current_slot_and_preserves_a_mistagged_frame() {
         s.global_instruction_count = 1;
         let step = try_execute_live_osr_loop(s, 1000, None).unwrap();
         if let Some(n) = value.try_as_i64() {
-            assert_eq!(step, LiveJitStep::Deopted, "slot {n} at {header}");
+            assert_eq!(step, LiveJitStep::OsrNormal, "slot {n} at {header}");
             // Two four-op trips (3 -> 4 -> 5) and the final header.
             // The dispatch charge of one already includes the first test.
             assert_eq!(
