@@ -33,6 +33,7 @@ pub mod paid_domain;
 pub mod paid_embedding;
 pub mod paid_embedding_anchor;
 pub mod paid_embedding_cross;
+pub mod paid_embedding_cross_control;
 pub mod paid_embedding_equal;
 pub mod paid_embedding_extension;
 pub mod paid_embedding_facts;

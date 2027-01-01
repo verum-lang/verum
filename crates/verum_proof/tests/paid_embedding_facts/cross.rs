@@ -34,7 +34,7 @@ const PAIR: Pair<'static> = Pair {
     ],
 };
 
-fn run(
+pub(super) fn run(
     program: usize,
     wide: bool,
     repeated: bool,
