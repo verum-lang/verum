@@ -11,6 +11,7 @@ use crate::{
 };
 
 mod address;
+pub mod binding;
 mod merge;
 mod right;
 mod roundtrip;

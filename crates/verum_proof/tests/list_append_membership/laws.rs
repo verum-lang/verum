@@ -1,4 +1,6 @@
 //! Verify the library candidates against separately built complete roots.
+#[path = "binding.rs"]
+mod binding;
 #[path = "expected.rs"]
 mod expected;
 
