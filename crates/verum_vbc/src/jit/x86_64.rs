@@ -35,7 +35,9 @@ use super::backend::{
 use super::runtime_bridge::{
     jit_rt_drop_typed_text, jit_rt_list_fill, jit_rt_load_const, jit_rt_text_op,
     jit_rt_try_begin, jit_rt_try_end, pack_list_fill_meta, pack_pc_meta, BRIDGE_DEOPT_AT_PC,
-    BRIDGE_ERROR, TEXT_OP_BYTE_LEN, TEXT_OP_EQ, TEXT_OP_HAS_PREFIX, TEXT_OP_HAS_SUFFIX,
+    BRIDGE_ERROR, CTX_OFF_HAS_SLOW_GUARDS, CTX_OFF_SLOT0_BITS, CTX_OFF_SLOT0_DATA,
+    CTX_OFF_SLOT0_LEN, CTX_OFF_SLOT1_BITS, CTX_OFF_SLOT1_CONST_ID, CTX_OFF_SLOT1_DATA,
+    CTX_OFF_SLOT1_LEN, TEXT_OP_BYTE_LEN, TEXT_OP_EQ, TEXT_OP_HAS_PREFIX, TEXT_OP_HAS_SUFFIX,
     TEXT_OP_TRIM,
 };
 use super::verify::{
@@ -94,9 +96,11 @@ const FP_CACHE_WIN64: [u8; 4] = [2, 3, 4, 5];
 const LOOP_FP_SYSV: [u8; 6] = [10, 11, 12, 13, 14, 15];
 
 // x86_64 condition codes (`0F 80+cc` / `0F 90+cc` / `0F 40+cc`):
+const CC_B: u8 = 0x2; // unsigned < (CF=1)
 const CC_AE: u8 = 0x3; // unsigned >= (CF=0)
 const CC_E: u8 = 0x4; // == (ZF=1)
 const CC_NE: u8 = 0x5; // != (ZF=0)
+const CC_BE: u8 = 0x6; // unsigned <= (CF=1 || ZF=1)
 const CC_A: u8 = 0x7; // unsigned > (CF=0 && ZF=0)
 const CC_S: u8 = 0x8; // sign negative (SF=1)
 const CC_P: u8 = 0xA; // parity / NaN (PF=1)
@@ -262,6 +266,28 @@ impl X86Assembler {
         self.emit_rex(true, dst, 0, base);
         self.push(0x8B);
         self.emit_modrm_disp(dst, base, disp);
+    }
+
+    /// `movzx r64, byte ptr [base + disp]` — unsigned byte load zero-extended to 64 bits.
+    fn emit_load_u8(&mut self, dst: u8, base: u8, disp: i32) {
+        self.emit_rex(true, dst, 0, base);
+        self.extend(&[0x0F, 0xB6]);
+        self.emit_modrm_disp(dst, base, disp);
+    }
+
+    /// `mov r32, dword ptr [base + disp]` — unsigned 32-bit load zero-extended to 64 bits.
+    fn emit_load_u32(&mut self, dst: u8, base: u8, disp: i32) {
+        self.emit_rex(false, dst, 0, base);
+        self.push(0x8B);
+        self.emit_modrm_disp(dst, base, disp);
+    }
+
+    /// `and r64, imm32` (sign-extended 32-bit immediate).
+    fn emit_and_imm32(&mut self, dst: u8, imm: i32) {
+        self.emit_rex(true, 0, 0, dst);
+        self.push(0x81);
+        self.emit_modrm_reg(4, dst);
+        self.extend(&imm.to_le_bytes());
     }
 
     fn emit_store_i64(&mut self, base: u8, disp: i32, src: u8) {
@@ -4272,7 +4298,13 @@ pub fn emit_region_for_abi(
                     if rv != R10 {
                         asm.emit_mov_rr(R10, rv);
                     }
-                    // Inline fast-path for `Unit` and `SmallString`: zero callout.
+                    // Inline fast-path for `Unit`, `SmallString`, and (when unmetered
+                    // with no slow guards) verified cached immutable `MODULE_LITERAL`
+                    // in `ctx.text_cache[1]`: zero callout.
+                    let ctx_disp = match abi {
+                        X86CallingConv::SysV => 16,
+                        X86CallingConv::Win64 => 64,
+                    };
                     asm.emit_mov_i64(RAX, NAN_UNIT_HEADER as i64);
                     asm.emit_cmp_rr(R10, RAX);
                     let fast_unit = asm.emit_jcc_rel32_placeholder(CC_E);
@@ -4280,6 +4312,23 @@ pub fn emit_region_for_abi(
                     asm.emit_shr_imm(R11, 48);
                     asm.emit_cmp_imm(R11, 0x7FFC);
                     let fast_small = asm.emit_jcc_rel32_placeholder(CC_E);
+                    let fast_lit = if !metered {
+                        asm.emit_load_i64(RCX, RBP, ctx_disp);
+                        asm.emit_load_u8(RAX, RCX, CTX_OFF_HAS_SLOW_GUARDS as i32);
+                        asm.emit_test_rr(RAX, RAX);
+                        let slow_guard = asm.emit_jcc_rel32_placeholder(CC_NE);
+                        asm.emit_load_i64(RAX, RCX, CTX_OFF_SLOT1_BITS as i32);
+                        asm.emit_test_rr(RAX, RAX);
+                        let slow_empty = asm.emit_jcc_rel32_placeholder(CC_E);
+                        asm.emit_cmp_rr(R10, RAX);
+                        let hit = asm.emit_jcc_rel32_placeholder(CC_E);
+                        let slow_pos = asm.pos();
+                        asm.patch_rel32(slow_guard, slow_pos);
+                        asm.patch_rel32(slow_empty, slow_pos);
+                        Some(hit)
+                    } else {
+                        None
+                    };
 
                     if metered {
                         asm.emit_load_i64(RAX, RBP, retired_slot);
@@ -4326,6 +4375,9 @@ pub fn emit_region_for_abi(
                     let done_pos = asm.pos();
                     asm.patch_rel32(fast_unit, done_pos);
                     asm.patch_rel32(fast_small, done_pos);
+                    if let Some(hit) = fast_lit {
+                        asm.patch_rel32(hit, done_pos);
+                    }
                     asm.patch_rel32(ok_patch, done_pos);
                     cache.clear();
                     asm.emit_mov_i64(RAX, NAN_UNIT_HEADER as i64);
@@ -4448,8 +4500,15 @@ pub fn emit_region_for_abi(
                     asm.emit_mov_i64(R11, 0);
                 }
 
-                // Inline SmallString fast-path for `TextExtended::Eq`.
-                let fast_done = if op_tag == TEXT_OP_EQ {
+                // Inline fast-paths (`SmallString` + window-scoped `CachedTextSlice`
+                // when `!metered && ctx.has_slow_guards == 0`): preserve `R10`/`R11`
+                // on every miss so canonical `jit_rt_text_op` handles full matching.
+                let ctx_disp = match abi {
+                    X86CallingConv::SysV => 16,
+                    X86CallingConv::Win64 => 64,
+                };
+                let mut fast_done_patches: List<usize> = List::new();
+                if op_tag == TEXT_OP_EQ {
                     asm.emit_mov_rr(RAX, R10);
                     asm.emit_shr_imm(RAX, 48);
                     asm.emit_cmp_imm(RAX, 0x7FFC);
@@ -4462,13 +4521,149 @@ pub fn emit_region_for_abi(
                     asm.emit_setcc_al(CC_E);
                     asm.emit_movzx_r64_al(R10);
                     let done_p = asm.emit_jmp_rel32_placeholder();
+                    fast_done_patches.push(done_p);
                     let slow_pos = asm.pos();
                     asm.patch_rel32(slow_a, slow_pos);
                     asm.patch_rel32(slow_b, slow_pos);
-                    Some(done_p)
-                } else {
-                    None
-                };
+                } else if !metered && op_tag == TEXT_OP_HAS_PREFIX {
+                    asm.emit_load_i64(RCX, RBP, ctx_disp);
+                    asm.emit_load_u8(RAX, RCX, CTX_OFF_HAS_SLOW_GUARDS as i32);
+                    asm.emit_test_rr(RAX, RAX);
+                    let slow_guard = asm.emit_jcc_rel32_placeholder(CC_NE);
+
+                    // Branch 1: `text` (`R10`) is a `SmallString`.
+                    asm.emit_mov_rr(RAX, R10);
+                    asm.emit_shr_imm(RAX, 48);
+                    asm.emit_cmp_imm(RAX, 0x7FFC);
+                    let try_slot0 = asm.emit_jcc_rel32_placeholder(CC_NE);
+
+                    // 1a: `prefix` (`R11`) is a non-empty `SmallString`.
+                    asm.emit_mov_rr(RAX, R11);
+                    asm.emit_shr_imm(RAX, 48);
+                    asm.emit_cmp_imm(RAX, 0x7FFC);
+                    let small_vs_s1 = asm.emit_jcc_rel32_placeholder(CC_NE);
+                    asm.emit_mov_rr(RAX, R11);
+                    asm.emit_and_imm32(RAX, 0xFF);
+                    asm.emit_test_rr(RAX, RAX);
+                    let slow_sm_empty_pfx = asm.emit_jcc_rel32_placeholder(CC_E);
+                    asm.emit_mov_rr(RDX, R10);
+                    asm.emit_and_imm32(RDX, 0xFF);
+                    asm.emit_cmp_rr(RDX, RAX);
+                    let slow_sm_match = asm.emit_jcc_rel32_placeholder(CC_E);
+                    asm.emit_mov_i64(R10, 0);
+                    fast_done_patches.push(asm.emit_jmp_rel32_placeholder());
+
+                    // 1b: `text` is `SmallString` (<= 6 bytes) and `prefix` hits Slot 1 (`len > 6`).
+                    let small_vs_s1_pos = asm.pos();
+                    asm.patch_rel32(small_vs_s1, small_vs_s1_pos);
+                    asm.emit_load_i64(RAX, RCX, CTX_OFF_SLOT1_BITS as i32);
+                    asm.emit_test_rr(RAX, RAX);
+                    let slow_sm_s1_empty = asm.emit_jcc_rel32_placeholder(CC_E);
+                    asm.emit_cmp_rr(R11, RAX);
+                    let slow_sm_s1_miss = asm.emit_jcc_rel32_placeholder(CC_NE);
+                    asm.emit_load_i64(RAX, RCX, CTX_OFF_SLOT1_LEN as i32);
+                    asm.emit_cmp_imm(RAX, 6);
+                    let slow_sm_s1_short = asm.emit_jcc_rel32_placeholder(CC_BE);
+                    asm.emit_mov_i64(R10, 0);
+                    fast_done_patches.push(asm.emit_jmp_rel32_placeholder());
+
+                    // Branch 2: `text` (`R10`) hits verified cached heap slice in Slot 0.
+                    let try_slot0_pos = asm.pos();
+                    asm.patch_rel32(try_slot0, try_slot0_pos);
+                    asm.emit_load_i64(RAX, RCX, CTX_OFF_SLOT0_BITS as i32);
+                    asm.emit_test_rr(RAX, RAX);
+                    let slow_s0_empty = asm.emit_jcc_rel32_placeholder(CC_E);
+                    asm.emit_cmp_rr(R10, RAX);
+                    let slow_s0_miss = asm.emit_jcc_rel32_placeholder(CC_NE);
+
+                    // 2a: `prefix` (`R11`) is a non-empty `SmallString`.
+                    asm.emit_mov_rr(RAX, R11);
+                    asm.emit_shr_imm(RAX, 48);
+                    asm.emit_cmp_imm(RAX, 0x7FFC);
+                    let s0_vs_s1 = asm.emit_jcc_rel32_placeholder(CC_NE);
+                    asm.emit_mov_rr(RDX, R11);
+                    asm.emit_and_imm32(RDX, 0xFF);
+                    asm.emit_test_rr(RDX, RDX);
+                    let slow_s0_empty_pfx = asm.emit_jcc_rel32_placeholder(CC_E);
+                    asm.emit_load_i64(RAX, RCX, CTX_OFF_SLOT0_LEN as i32);
+                    asm.emit_test_rr(RAX, RAX);
+                    let s0_empty_hay_false = asm.emit_jcc_rel32_placeholder(CC_E);
+                    asm.emit_load_i64(RAX, RCX, CTX_OFF_SLOT0_DATA as i32);
+                    asm.emit_load_u8(RAX, RAX, 0);
+                    asm.emit_cmp_rr(RAX, RDX);
+                    let slow_s0_sm_match = asm.emit_jcc_rel32_placeholder(CC_E);
+                    let s0_sm_false = asm.emit_jmp_rel32_placeholder();
+
+                    // 2b: `prefix` (`R11`) hits verified cached `MODULE_LITERAL` in Slot 1.
+                    let s0_vs_s1_pos = asm.pos();
+                    asm.patch_rel32(s0_vs_s1, s0_vs_s1_pos);
+                    asm.emit_load_i64(RAX, RCX, CTX_OFF_SLOT1_BITS as i32);
+                    asm.emit_test_rr(RAX, RAX);
+                    let slow_s0_s1_empty = asm.emit_jcc_rel32_placeholder(CC_E);
+                    asm.emit_cmp_rr(R11, RAX);
+                    let slow_s0_s1_miss = asm.emit_jcc_rel32_placeholder(CC_NE);
+                    asm.emit_load_i64(RDX, RCX, CTX_OFF_SLOT1_LEN as i32);
+                    asm.emit_test_rr(RDX, RDX);
+                    let slow_s0_s1_zero = asm.emit_jcc_rel32_placeholder(CC_E);
+                    asm.emit_load_i64(RAX, RCX, CTX_OFF_SLOT0_LEN as i32);
+                    asm.emit_cmp_rr(RAX, RDX);
+                    let s0_too_short_false = asm.emit_jcc_rel32_placeholder(CC_B);
+                    asm.emit_load_i64(RAX, RCX, CTX_OFF_SLOT0_DATA as i32);
+                    asm.emit_load_u8(RAX, RAX, 0);
+                    asm.emit_load_i64(RDX, RCX, CTX_OFF_SLOT1_DATA as i32);
+                    asm.emit_load_u8(RDX, RDX, 0);
+                    asm.emit_cmp_rr(RAX, RDX);
+                    let slow_s0_s1_match = asm.emit_jcc_rel32_placeholder(CC_E);
+
+                    let fast_false_pos = asm.pos();
+                    asm.patch_rel32(s0_empty_hay_false, fast_false_pos);
+                    asm.patch_rel32(s0_sm_false, fast_false_pos);
+                    asm.patch_rel32(s0_too_short_false, fast_false_pos);
+                    asm.emit_mov_i64(R10, 0);
+                    fast_done_patches.push(asm.emit_jmp_rel32_placeholder());
+
+                    let slow_pos = asm.pos();
+                    asm.patch_rel32(slow_guard, slow_pos);
+                    asm.patch_rel32(slow_sm_empty_pfx, slow_pos);
+                    asm.patch_rel32(slow_sm_match, slow_pos);
+                    asm.patch_rel32(slow_sm_s1_empty, slow_pos);
+                    asm.patch_rel32(slow_sm_s1_miss, slow_pos);
+                    asm.patch_rel32(slow_sm_s1_short, slow_pos);
+                    asm.patch_rel32(slow_s0_empty, slow_pos);
+                    asm.patch_rel32(slow_s0_miss, slow_pos);
+                    asm.patch_rel32(slow_s0_empty_pfx, slow_pos);
+                    asm.patch_rel32(slow_s0_sm_match, slow_pos);
+                    asm.patch_rel32(slow_s0_s1_empty, slow_pos);
+                    asm.patch_rel32(slow_s0_s1_miss, slow_pos);
+                    asm.patch_rel32(slow_s0_s1_zero, slow_pos);
+                    asm.patch_rel32(slow_s0_s1_match, slow_pos);
+                } else if !metered && op_tag == TEXT_OP_BYTE_LEN {
+                    asm.emit_load_i64(RCX, RBP, ctx_disp);
+                    asm.emit_load_u8(RAX, RCX, CTX_OFF_HAS_SLOW_GUARDS as i32);
+                    asm.emit_test_rr(RAX, RAX);
+                    let slow_guard = asm.emit_jcc_rel32_placeholder(CC_NE);
+                    asm.emit_load_i64(RAX, RCX, CTX_OFF_SLOT0_BITS as i32);
+                    asm.emit_test_rr(RAX, RAX);
+                    let try_s1_a = asm.emit_jcc_rel32_placeholder(CC_E);
+                    asm.emit_cmp_rr(R10, RAX);
+                    let try_s1_b = asm.emit_jcc_rel32_placeholder(CC_NE);
+                    asm.emit_load_i64(R10, RCX, CTX_OFF_SLOT0_LEN as i32);
+                    fast_done_patches.push(asm.emit_jmp_rel32_placeholder());
+                    let s1_pos = asm.pos();
+                    asm.patch_rel32(try_s1_a, s1_pos);
+                    asm.patch_rel32(try_s1_b, s1_pos);
+                    asm.emit_load_i64(RAX, RCX, CTX_OFF_SLOT1_BITS as i32);
+                    asm.emit_test_rr(RAX, RAX);
+                    let slow_s1_empty = asm.emit_jcc_rel32_placeholder(CC_E);
+                    asm.emit_cmp_rr(R10, RAX);
+                    let slow_s1_miss = asm.emit_jcc_rel32_placeholder(CC_NE);
+                    asm.emit_load_i64(R10, RCX, CTX_OFF_SLOT1_LEN as i32);
+                    fast_done_patches.push(asm.emit_jmp_rel32_placeholder());
+                    let slow_pos = asm.pos();
+                    asm.patch_rel32(slow_guard, slow_pos);
+                    asm.patch_rel32(slow_s1_empty, slow_pos);
+                    asm.patch_rel32(slow_s1_miss, slow_pos);
+                }
 
                 if metered {
                     asm.emit_load_i64(RAX, RBP, retired_slot);
@@ -4509,16 +4704,14 @@ pub fn emit_region_for_abi(
                 });
                 let ok_pos = asm.pos();
                 asm.patch_rel32(ok_patch, ok_pos);
-                let ctx_disp = match abi {
-                    X86CallingConv::SysV => 16,
-                    X86CallingConv::Win64 => 64,
-                };
                 asm.emit_load_i64(R11, RBP, ctx_disp);
                 asm.emit_load_i64(R10, R11, 0);
 
-                if let Some(done_p) = fast_done {
+                if !fast_done_patches.is_empty() {
                     let merge_pos = asm.pos();
-                    asm.patch_rel32(done_p, merge_pos);
+                    for done_p in fast_done_patches.iter() {
+                        asm.patch_rel32(*done_p, merge_pos);
+                    }
                 }
                 cache.clear();
                 let rd = cache.alloc_gpr_dst(&mut asm, RBX, &liveness, idx, dst_r.0, 255, 255);
@@ -4650,8 +4843,35 @@ pub fn emit_region_for_abi(
                         cache.set_known_const(dst.0, Some(bits));
                     }
                 } else {
-                    // Heap string constant (> 6 UTF-8 bytes): load via canonical `literal_cache`.
+                    // Heap string constant (> 6 UTF-8 bytes): inline hit against
+                    // verified Slot 1 `MODULE_LITERAL` cache when unmetered and free
+                    // of slow guards; otherwise load via canonical `literal_cache`.
                     debug_assert!(cache.snapshot_dirty_for_deopt(&liveness, idx).is_empty());
+                    let ctx_disp = match abi {
+                        X86CallingConv::SysV => 16,
+                        X86CallingConv::Win64 => 64,
+                    };
+                    let fast_loadk = if !metered && *const_id != u32::MAX {
+                        asm.emit_load_i64(RCX, RBP, ctx_disp);
+                        asm.emit_load_u8(RAX, RCX, CTX_OFF_HAS_SLOW_GUARDS as i32);
+                        asm.emit_test_rr(RAX, RAX);
+                        let slow_guard = asm.emit_jcc_rel32_placeholder(CC_NE);
+                        asm.emit_load_i64(R10, RCX, CTX_OFF_SLOT1_BITS as i32);
+                        asm.emit_test_rr(R10, R10);
+                        let slow_empty = asm.emit_jcc_rel32_placeholder(CC_E);
+                        asm.emit_load_u32(RAX, RCX, CTX_OFF_SLOT1_CONST_ID as i32);
+                        asm.emit_mov_i64(RDX, i64::from(*const_id));
+                        asm.emit_cmp_rr(RAX, RDX);
+                        let slow_id = asm.emit_jcc_rel32_placeholder(CC_NE);
+                        let hit = asm.emit_jmp_rel32_placeholder();
+                        let slow_pos = asm.pos();
+                        asm.patch_rel32(slow_guard, slow_pos);
+                        asm.patch_rel32(slow_empty, slow_pos);
+                        asm.patch_rel32(slow_id, slow_pos);
+                        Some(hit)
+                    } else {
+                        None
+                    };
                     if metered {
                         asm.emit_load_i64(RAX, RBP, retired_slot);
                         asm.emit_store_i64(RAX, 0, R14);
@@ -4672,7 +4892,6 @@ pub fn emit_region_for_abi(
                         }
                     }
                     emit_helper_call(&mut asm, abi, jit_rt_load_const as *const () as usize);
-                    cache.clear();
                     asm.emit_test_rr(RAX, RAX);
                     let ok_patch = asm.emit_jcc_rel32_placeholder(CC_E);
                     asm.emit_cmp_imm(RAX, BRIDGE_ERROR as i32);
@@ -4692,13 +4911,17 @@ pub fn emit_region_for_abi(
                     });
                     let ok_pos = asm.pos();
                     asm.patch_rel32(ok_patch, ok_pos);
-                    let ctx_disp = match abi {
-                        X86CallingConv::SysV => 16,
-                        X86CallingConv::Win64 => 64,
-                    };
                     asm.emit_load_i64(R11, RBP, ctx_disp);
+                    asm.emit_load_i64(R10, R11, 0);
+                    if let Some(hit) = fast_loadk {
+                        let merge_pos = asm.pos();
+                        asm.patch_rel32(hit, merge_pos);
+                    }
+                    cache.clear();
                     let rd = cache.alloc_gpr_dst(&mut asm, RBX, &liveness, idx, dst.0, 255, 255);
-                    asm.emit_load_i64(rd, R11, 0);
+                    if rd != R10 {
+                        asm.emit_mov_rr(rd, R10);
+                    }
                     cache.finish_int_store(&mut asm, RBX, dst.0, rd, need_mem);
                     if metered {
                         retire(&mut asm, 1);

@@ -39,7 +39,9 @@ pub use super::backend::{
 use super::runtime_bridge::{
     jit_rt_drop_typed_text, jit_rt_list_fill, jit_rt_load_const, jit_rt_text_op,
     jit_rt_try_begin, jit_rt_try_end, pack_list_fill_meta, pack_pc_meta, BRIDGE_DEOPT_AT_PC,
-    BRIDGE_ERROR, TEXT_OP_BYTE_LEN, TEXT_OP_EQ, TEXT_OP_HAS_PREFIX, TEXT_OP_HAS_SUFFIX,
+    BRIDGE_ERROR, CTX_OFF_HAS_SLOW_GUARDS, CTX_OFF_SLOT0_BITS, CTX_OFF_SLOT0_DATA,
+    CTX_OFF_SLOT0_LEN, CTX_OFF_SLOT1_BITS, CTX_OFF_SLOT1_CONST_ID, CTX_OFF_SLOT1_DATA,
+    CTX_OFF_SLOT1_LEN, TEXT_OP_BYTE_LEN, TEXT_OP_EQ, TEXT_OP_HAS_PREFIX, TEXT_OP_HAS_SUFFIX,
     TEXT_OP_TRIM,
 };
 use super::verify::{
@@ -66,6 +68,8 @@ const X9: u32 = 9; // scratch D (caller-saved)
 const X10: u32 = 10; // scratch A
 const X11: u32 = 11; // scratch B
 const X12: u32 = 12; // scratch C
+const X13: u32 = 13; // scratch E (used after reading inputs, before cache.clear())
+const X14: u32 = 14; // scratch F (used after reading inputs, before cache.clear())
 const CACHE_REGS: [u32; 7] = [7, 8, 13, 14, 15, 16, 17]; // basic-block write-through GPR cache (never X18 on Darwin)
 const LEAF_REG_MAP: [u32; 14] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 13, 14, 15, 16, 17]; // fast-leaf register file
 const X19: u32 = 19; // regs: *mut i64 (non-leaf)
@@ -98,6 +102,7 @@ const D25: u32 = 25; // diamond expression temporary B (caller-saved, disjoint f
 const COND_EQ: u32 = 0x0;
 const COND_NE: u32 = 0x1;
 const COND_HS: u32 = 0x2; // C == 1 (unsigned >=; single-branch bounds check)
+const COND_LO: u32 = 0x3; // C == 0 (unsigned <)
 const COND_MI: u32 = 0x4; // N == 1 (IEEE-754 ordered < after FCMP)
 const COND_HI: u32 = 0x8; // C == 1 && Z == 0 (unsigned >)
 const COND_LS: u32 = 0x9; // C == 0 || Z == 1 (IEEE-754 ordered <= after FCMP)
@@ -493,6 +498,20 @@ impl AArch64Assembler {
         let imm12 = u32::from(slot_index);
         debug_assert!(imm12 < 4096);
         self.emit(0xFD40_0000 | (imm12 << 10) | (rn << 5) | rt);
+    }
+
+    /// `LDRB Wt, [Xn, #byte_offset]` — unsigned byte load zero-extended into `Xt`.
+    fn emit_ldrb(&mut self, rt: u32, rn: u32, byte_offset: u16) {
+        let imm12 = u32::from(byte_offset);
+        debug_assert!(imm12 < 4096);
+        self.emit(0x3940_0000 | (imm12 << 10) | (rn << 5) | rt);
+    }
+
+    /// `LDR Wt, [Xn, #word_index * 4]` — unsigned 32-bit load zero-extended into `Xt`.
+    fn emit_ldr_w(&mut self, rt: u32, rn: u32, word_index: u16) {
+        let imm12 = u32::from(word_index);
+        debug_assert!(imm12 < 4096);
+        self.emit(0xB940_0000 | (imm12 << 10) | (rn << 5) | rt);
     }
 
     fn emit_str_d(&mut self, rt: u32, rn: u32, slot_index: u16) {
@@ -3591,8 +3610,10 @@ pub(super) fn emit_region(
                     if rv != X10 {
                         asm.emit_mov_reg(X10, rv);
                     }
-                    // Inline fast-path for `Unit` (`0x7FFB_0000_0000_0000`) and
-                    // `SmallString` (`(val >> 48) == 0x7FFC`): zero callout.
+                    // Inline fast-path for `Unit` (`0x7FFB_0000_0000_0000`),
+                    // `SmallString` (`(val >> 48) == 0x7FFC`), and (when unmetered
+                    // with no slow guards) a verified immutable `MODULE_LITERAL`
+                    // cached in `ctx.text_cache[1]`: zero callout.
                     asm.emit_mov_i64(X9, NAN_UNIT_HEADER as i64);
                     asm.emit_cmp_x(X10, X9);
                     let fast_unit_br = asm.pos();
@@ -3602,6 +3623,26 @@ pub(super) fn emit_region(
                     asm.emit_cmp_x(X11, X12);
                     let fast_small_br = asm.pos();
                     asm.emit(0);
+                    let fast_lit_br = if !metered {
+                        asm.emit_ldr_x(X12, SP, (ctx_off / 8) as u16);
+                        asm.emit_ldrb(X9, X12, CTX_OFF_HAS_SLOW_GUARDS as u16);
+                        asm.emit_cmp_zero(X9);
+                        let slow_guard = asm.pos();
+                        asm.emit(0);
+                        asm.emit_ldr_x(X9, X12, (CTX_OFF_SLOT1_BITS / 8) as u16);
+                        asm.emit_cmp_zero(X9);
+                        let slow_empty = asm.pos();
+                        asm.emit(0);
+                        asm.emit_cmp_x(X10, X9);
+                        let hit = asm.pos();
+                        asm.emit(0);
+                        let slow_pos = asm.pos();
+                        asm.patch_branch(slow_guard, slow_pos, &PatchKind::BCond(COND_NE))?;
+                        asm.patch_branch(slow_empty, slow_pos, &PatchKind::BCond(COND_EQ))?;
+                        Some(hit)
+                    } else {
+                        None
+                    };
 
                     // Slow path: call `jit_rt_drop_typed_text(ctx, meta, val_bits, 0)`.
                     let meta = pack_pc_meta(src.0, item.pc);
@@ -3644,6 +3685,9 @@ pub(super) fn emit_region(
                     let done_pos = asm.pos();
                     asm.patch_branch(fast_unit_br, done_pos, &PatchKind::BCond(COND_EQ))?;
                     asm.patch_branch(fast_small_br, done_pos, &PatchKind::BCond(COND_EQ))?;
+                    if let Some(hit) = fast_lit_br {
+                        asm.patch_branch(hit, done_pos, &PatchKind::BCond(COND_EQ))?;
+                    }
                     asm.patch_branch(ok_br, done_pos, &PatchKind::BCond(COND_EQ))?;
                     cache.clear();
                     asm.emit_mov_i64(X9, NAN_UNIT_HEADER as i64);
@@ -3762,9 +3806,12 @@ pub(super) fn emit_region(
                     asm.emit_movz_x(X11, 0, 0);
                 }
 
-                // Inline SmallString fast-path for `TextExtended::Eq`: when both
-                // operands have tag `0x7FFC`, byte equality is exact 64-bit equality.
-                let fast_done = if op_tag == TEXT_OP_EQ {
+                // Inline fast-paths (`SmallString` + window-scoped `CachedTextSlice`
+                // when `!metered && ctx.has_slow_guards == 0`): leave `X10`/`X11`
+                // untouched on any miss so the canonical `jit_rt_text_op` slow path
+                // handles full matching, validation, and errors.
+                let mut fast_done_branches: List<usize> = List::new();
+                if op_tag == TEXT_OP_EQ {
                     asm.emit_lsr_48(X9, X10);
                     asm.emit_movz_x(X12, 0x7FFC, 0);
                     asm.emit_cmp_x(X9, X12);
@@ -3778,13 +3825,187 @@ pub(super) fn emit_region(
                     asm.emit_cset_x(X10, COND_EQ);
                     let done_b = asm.pos();
                     asm.emit(0);
+                    fast_done_branches.push(done_b);
                     let slow_pos = asm.pos();
                     asm.patch_branch(slow_a, slow_pos, &PatchKind::BCond(COND_NE))?;
                     asm.patch_branch(slow_b, slow_pos, &PatchKind::BCond(COND_NE))?;
-                    Some(done_b)
-                } else {
-                    None
-                };
+                } else if !metered && op_tag == TEXT_OP_HAS_PREFIX {
+                    asm.emit_ldr_x(X12, SP, (ctx_off / 8) as u16);
+                    asm.emit_ldrb(X9, X12, CTX_OFF_HAS_SLOW_GUARDS as u16);
+                    asm.emit_cmp_zero(X9);
+                    let slow_guard = asm.pos();
+                    asm.emit(0);
+
+                    // Branch 1: `text` (`X10`) is a `SmallString` (`0x7FFC`).
+                    asm.emit_lsr_48(X9, X10);
+                    asm.emit_movz_x(X13, 0x7FFC, 0);
+                    asm.emit_cmp_x(X9, X13);
+                    let try_slot0_br = asm.pos();
+                    asm.emit(0);
+
+                    // 1a: `prefix` (`X11`) is also a `SmallString`: reject on first-byte mismatch
+                    // when `prefix` is non-empty (`(prefix & 0xFF) != 0`).
+                    asm.emit_lsr_48(X9, X11);
+                    asm.emit_cmp_x(X9, X13);
+                    let small_vs_slot1_br = asm.pos();
+                    asm.emit(0);
+                    asm.emit_movz_x(X14, 0xFF, 0);
+                    asm.emit_and_x(X9, X11, X14);
+                    asm.emit_cmp_zero(X9);
+                    let slow_sm_empty_pfx = asm.pos();
+                    asm.emit(0);
+                    asm.emit_and_x(X13, X10, X14);
+                    asm.emit_cmp_x(X13, X9);
+                    let slow_sm_match = asm.pos();
+                    asm.emit(0);
+                    asm.emit_movz_x(X10, 0, 0);
+                    let done_sm_false = asm.pos();
+                    asm.emit(0);
+                    fast_done_branches.push(done_sm_false);
+
+                    // 1b: `text` is `SmallString` (<= 6 bytes) and `prefix` hits Slot 1 with `len > 6`.
+                    let small_vs_slot1_pos = asm.pos();
+                    asm.patch_branch(
+                        small_vs_slot1_br,
+                        small_vs_slot1_pos,
+                        &PatchKind::BCond(COND_NE),
+                    )?;
+                    asm.emit_ldr_x(X9, X12, (CTX_OFF_SLOT1_BITS / 8) as u16);
+                    asm.emit_cmp_zero(X9);
+                    let slow_sm_s1_empty = asm.pos();
+                    asm.emit(0);
+                    asm.emit_cmp_x(X11, X9);
+                    let slow_sm_s1_miss = asm.pos();
+                    asm.emit(0);
+                    asm.emit_ldr_x(X9, X12, (CTX_OFF_SLOT1_LEN / 8) as u16);
+                    asm.emit_cmp_imm(X9, 6);
+                    let slow_sm_s1_short = asm.pos();
+                    asm.emit(0);
+                    asm.emit_movz_x(X10, 0, 0);
+                    let done_sm_s1_false = asm.pos();
+                    asm.emit(0);
+                    fast_done_branches.push(done_sm_s1_false);
+
+                    // Branch 2: `text` (`X10`) hits verified cached heap slice in Slot 0.
+                    let try_slot0_pos = asm.pos();
+                    asm.patch_branch(try_slot0_br, try_slot0_pos, &PatchKind::BCond(COND_NE))?;
+                    asm.emit_ldr_x(X9, X12, (CTX_OFF_SLOT0_BITS / 8) as u16);
+                    asm.emit_cmp_zero(X9);
+                    let slow_s0_empty = asm.pos();
+                    asm.emit(0);
+                    asm.emit_cmp_x(X10, X9);
+                    let slow_s0_miss = asm.pos();
+                    asm.emit(0);
+
+                    // 2a: `prefix` (`X11`) is a non-empty `SmallString`.
+                    asm.emit_lsr_48(X9, X11);
+                    asm.emit_movz_x(X13, 0x7FFC, 0);
+                    asm.emit_cmp_x(X9, X13);
+                    let s0_vs_s1_br = asm.pos();
+                    asm.emit(0);
+                    asm.emit_movz_x(X14, 0xFF, 0);
+                    asm.emit_and_x(X13, X11, X14);
+                    asm.emit_cmp_zero(X13);
+                    let slow_s0_empty_pfx = asm.pos();
+                    asm.emit(0);
+                    asm.emit_ldr_x(X9, X12, (CTX_OFF_SLOT0_LEN / 8) as u16);
+                    asm.emit_cmp_zero(X9);
+                    let s0_empty_hay_false = asm.pos();
+                    asm.emit(0);
+                    asm.emit_ldr_x(X9, X12, (CTX_OFF_SLOT0_DATA / 8) as u16);
+                    asm.emit_ldrb(X9, X9, 0);
+                    asm.emit_cmp_x(X9, X13);
+                    let slow_s0_sm_match = asm.pos();
+                    asm.emit(0);
+                    let s0_sm_false_br = asm.pos();
+                    asm.emit(0);
+
+                    // 2b: `prefix` (`X11`) hits verified cached `MODULE_LITERAL` in Slot 1.
+                    let s0_vs_s1_pos = asm.pos();
+                    asm.patch_branch(s0_vs_s1_br, s0_vs_s1_pos, &PatchKind::BCond(COND_NE))?;
+                    asm.emit_ldr_x(X9, X12, (CTX_OFF_SLOT1_BITS / 8) as u16);
+                    asm.emit_cmp_zero(X9);
+                    let slow_s0_s1_empty = asm.pos();
+                    asm.emit(0);
+                    asm.emit_cmp_x(X11, X9);
+                    let slow_s0_s1_miss = asm.pos();
+                    asm.emit(0);
+                    asm.emit_ldr_x(X13, X12, (CTX_OFF_SLOT1_LEN / 8) as u16);
+                    asm.emit_cmp_zero(X13);
+                    let slow_s0_s1_zero = asm.pos();
+                    asm.emit(0);
+                    asm.emit_ldr_x(X9, X12, (CTX_OFF_SLOT0_LEN / 8) as u16);
+                    asm.emit_cmp_x(X9, X13);
+                    let s0_too_short_false = asm.pos();
+                    asm.emit(0);
+                    asm.emit_ldr_x(X9, X12, (CTX_OFF_SLOT0_DATA / 8) as u16);
+                    asm.emit_ldrb(X9, X9, 0);
+                    asm.emit_ldr_x(X13, X12, (CTX_OFF_SLOT1_DATA / 8) as u16);
+                    asm.emit_ldrb(X13, X13, 0);
+                    asm.emit_cmp_x(X9, X13);
+                    let slow_s0_s1_match = asm.pos();
+                    asm.emit(0);
+
+                    let fast_false_pos = asm.pos();
+                    asm.patch_branch(s0_empty_hay_false, fast_false_pos, &PatchKind::BCond(COND_EQ))?;
+                    asm.patch_branch(s0_sm_false_br, fast_false_pos, &PatchKind::B)?;
+                    asm.patch_branch(s0_too_short_false, fast_false_pos, &PatchKind::BCond(COND_LO))?;
+                    asm.emit_movz_x(X10, 0, 0);
+                    let done_s0_false = asm.pos();
+                    asm.emit(0);
+                    fast_done_branches.push(done_s0_false);
+
+                    let slow_pos = asm.pos();
+                    asm.patch_branch(slow_guard, slow_pos, &PatchKind::BCond(COND_NE))?;
+                    asm.patch_branch(slow_sm_empty_pfx, slow_pos, &PatchKind::BCond(COND_EQ))?;
+                    asm.patch_branch(slow_sm_match, slow_pos, &PatchKind::BCond(COND_EQ))?;
+                    asm.patch_branch(slow_sm_s1_empty, slow_pos, &PatchKind::BCond(COND_EQ))?;
+                    asm.patch_branch(slow_sm_s1_miss, slow_pos, &PatchKind::BCond(COND_NE))?;
+                    asm.patch_branch(slow_sm_s1_short, slow_pos, &PatchKind::BCond(COND_LS))?;
+                    asm.patch_branch(slow_s0_empty, slow_pos, &PatchKind::BCond(COND_EQ))?;
+                    asm.patch_branch(slow_s0_miss, slow_pos, &PatchKind::BCond(COND_NE))?;
+                    asm.patch_branch(slow_s0_empty_pfx, slow_pos, &PatchKind::BCond(COND_EQ))?;
+                    asm.patch_branch(slow_s0_sm_match, slow_pos, &PatchKind::BCond(COND_EQ))?;
+                    asm.patch_branch(slow_s0_s1_empty, slow_pos, &PatchKind::BCond(COND_EQ))?;
+                    asm.patch_branch(slow_s0_s1_miss, slow_pos, &PatchKind::BCond(COND_NE))?;
+                    asm.patch_branch(slow_s0_s1_zero, slow_pos, &PatchKind::BCond(COND_EQ))?;
+                    asm.patch_branch(slow_s0_s1_match, slow_pos, &PatchKind::BCond(COND_EQ))?;
+                } else if !metered && op_tag == TEXT_OP_BYTE_LEN {
+                    asm.emit_ldr_x(X12, SP, (ctx_off / 8) as u16);
+                    asm.emit_ldrb(X9, X12, CTX_OFF_HAS_SLOW_GUARDS as u16);
+                    asm.emit_cmp_zero(X9);
+                    let slow_guard = asm.pos();
+                    asm.emit(0);
+                    asm.emit_ldr_x(X9, X12, (CTX_OFF_SLOT0_BITS / 8) as u16);
+                    asm.emit_cmp_zero(X9);
+                    let try_s1_a = asm.pos();
+                    asm.emit(0);
+                    asm.emit_cmp_x(X10, X9);
+                    let try_s1_b = asm.pos();
+                    asm.emit(0);
+                    asm.emit_ldr_x(X10, X12, (CTX_OFF_SLOT0_LEN / 8) as u16);
+                    let done_s0 = asm.pos();
+                    asm.emit(0);
+                    fast_done_branches.push(done_s0);
+                    let s1_pos = asm.pos();
+                    asm.patch_branch(try_s1_a, s1_pos, &PatchKind::BCond(COND_EQ))?;
+                    asm.patch_branch(try_s1_b, s1_pos, &PatchKind::BCond(COND_NE))?;
+                    asm.emit_ldr_x(X9, X12, (CTX_OFF_SLOT1_BITS / 8) as u16);
+                    asm.emit_cmp_zero(X9);
+                    let slow_s1_empty = asm.pos();
+                    asm.emit(0);
+                    asm.emit_cmp_x(X10, X9);
+                    let slow_s1_miss = asm.pos();
+                    asm.emit(0);
+                    asm.emit_ldr_x(X10, X12, (CTX_OFF_SLOT1_LEN / 8) as u16);
+                    let done_s1 = asm.pos();
+                    asm.emit(0);
+                    fast_done_branches.push(done_s1);
+                    let slow_pos = asm.pos();
+                    asm.patch_branch(slow_guard, slow_pos, &PatchKind::BCond(COND_NE))?;
+                    asm.patch_branch(slow_s1_empty, slow_pos, &PatchKind::BCond(COND_EQ))?;
+                    asm.patch_branch(slow_s1_miss, slow_pos, &PatchKind::BCond(COND_NE))?;
+                }
 
                 let meta = pack_pc_meta(u16::from(op_tag), item.pc);
                 asm.emit_ldr_x(X0, SP, (ctx_off / 8) as u16);
@@ -3827,9 +4048,11 @@ pub(super) fn emit_region(
                 asm.emit_ldr_x(X12, SP, (ctx_off / 8) as u16);
                 asm.emit_ldr_x(X10, X12, 0);
 
-                if let Some(done_b) = fast_done {
+                if !fast_done_branches.is_empty() {
                     let merge_pos = asm.pos();
-                    asm.patch_branch(done_b, merge_pos, &PatchKind::B)?;
+                    for done_b in fast_done_branches.iter() {
+                        asm.patch_branch(*done_b, merge_pos, &PatchKind::B)?;
+                    }
                 }
                 cache.clear();
                 let rd = cache.alloc_dst(&mut asm, regs_reg, &liveness, idx, dst_r.0, 31, 31);
@@ -3980,8 +4203,35 @@ pub(super) fn emit_region(
                         cache.set_known_const(dst.0, Some(bits));
                     }
                 } else {
-                    // Heap string constant (> 6 UTF-8 bytes): load via canonical `literal_cache`.
+                    // Heap string constant (> 6 UTF-8 bytes): inline hit against
+                    // verified Slot 1 `MODULE_LITERAL` cache when unmetered and free
+                    // of slow guards; otherwise load via canonical `literal_cache`.
                     debug_assert!(cache.snapshot_dirty_for_deopt(&liveness, idx).is_empty());
+                    let fast_loadk_br = if !metered && *const_id != u32::MAX {
+                        asm.emit_ldr_x(X12, SP, (ctx_off / 8) as u16);
+                        asm.emit_ldrb(X9, X12, CTX_OFF_HAS_SLOW_GUARDS as u16);
+                        asm.emit_cmp_zero(X9);
+                        let slow_guard = asm.pos();
+                        asm.emit(0);
+                        asm.emit_ldr_x(X10, X12, (CTX_OFF_SLOT1_BITS / 8) as u16);
+                        asm.emit_cmp_zero(X10);
+                        let slow_empty = asm.pos();
+                        asm.emit(0);
+                        asm.emit_ldr_w(X9, X12, (CTX_OFF_SLOT1_CONST_ID / 4) as u16);
+                        asm.emit_mov_i64(X11, i64::from(*const_id));
+                        asm.emit_cmp_x(X9, X11);
+                        let slow_id = asm.pos();
+                        asm.emit(0);
+                        let hit = asm.pos();
+                        asm.emit(0);
+                        let slow_pos = asm.pos();
+                        asm.patch_branch(slow_guard, slow_pos, &PatchKind::BCond(COND_NE))?;
+                        asm.patch_branch(slow_empty, slow_pos, &PatchKind::BCond(COND_EQ))?;
+                        asm.patch_branch(slow_id, slow_pos, &PatchKind::BCond(COND_NE))?;
+                        Some(hit)
+                    } else {
+                        None
+                    };
                     let meta = pack_pc_meta(0, item.pc);
                     asm.emit_ldr_x(X0, SP, (ctx_off / 8) as u16);
                     asm.emit_mov_i64(X1, meta as i64);
@@ -3996,7 +4246,6 @@ pub(super) fn emit_region(
                     if metered {
                         asm.emit_ldp_post(X5, X6, SP, 16);
                     }
-                    cache.clear();
                     asm.emit_cmp_imm(X0, 0);
                     let ok_br = asm.pos();
                     asm.emit(0);
@@ -4022,8 +4271,16 @@ pub(super) fn emit_region(
                     let ok_pos = asm.pos();
                     asm.patch_branch(ok_br, ok_pos, &PatchKind::BCond(COND_EQ))?;
                     asm.emit_ldr_x(X12, SP, (ctx_off / 8) as u16);
+                    asm.emit_ldr_x(X10, X12, 0);
+                    if let Some(hit) = fast_loadk_br {
+                        let merge_pos = asm.pos();
+                        asm.patch_branch(hit, merge_pos, &PatchKind::B)?;
+                    }
+                    cache.clear();
                     let rd = cache.alloc_dst(&mut asm, regs_reg, &liveness, idx, dst.0, 31, 31);
-                    asm.emit_ldr_x(rd, X12, 0);
+                    if rd != X10 {
+                        asm.emit_mov_reg(rd, X10);
+                    }
                     cache.finish_int_store(&mut asm, regs_reg, dst.0, rd, need_mem);
                     if metered {
                         retire(&mut asm, 1);

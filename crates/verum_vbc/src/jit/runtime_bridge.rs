@@ -96,18 +96,25 @@ impl RuntimeBridgeStats {
 
 /// Window-scoped validated read-only `Text` byte-slice cache entry (T6978).
 ///
-/// Only populated from canonical `TextStorage::checked` + `read_extent` inside
-/// the current native window. Slot 0 caches the most recent non-literal heap
+/// Only populated from canonical `TextStorage::checked` + `read_extent` (or
+/// freshly allocated `TEXT_INLINE` from `trim_checked_with_slice`) inside the
+/// current native window. Slot 0 caches the most recent non-literal heap
 /// `Text` (invalidated before every `DropTyped` or `ListFill`); Slot 1 caches
-/// an immutable `MODULE_LITERAL` heap `Text` whose `validate_release` succeeded.
+/// an immutable `MODULE_LITERAL` heap `Text` whose `validate_release` succeeded
+/// (with `const_id != u32::MAX` when loaded via `jit_rt_load_const`).
 /// Never outlives a single native window.
+///
+/// Invariant: `bits == 0` ALWAYS means empty/unpopulated because every valid
+/// heap pointer `Value` carries a non-zero NaN-box pointer tag.
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub(crate) struct CachedTextSlice {
     pub bits: u64,
     pub data: *const u8,
     pub len: usize,
-    pub is_module_literal: bool,
+    pub const_id: u32,
+    pub is_module_literal: u8,
+    pub _pad: [u8; 3],
 }
 
 impl Default for CachedTextSlice {
@@ -117,7 +124,9 @@ impl Default for CachedTextSlice {
             bits: 0,
             data: std::ptr::null(),
             len: 0,
-            is_module_literal: false,
+            const_id: u32::MAX,
+            is_module_literal: 0,
+            _pad: [0; 3],
         }
     }
 }
@@ -125,12 +134,16 @@ impl Default for CachedTextSlice {
 /// Live VM bridge state passed as the 7th parameter to `JitEntryFn`.
 /// Allocated on the Rust caller's stack for the duration of one native window.
 ///
-/// `out_value` is pinned at byte offset `0` so native backends load callout
-/// results in a single zero-offset memory instruction (`LDR rd, [ctx, #0]` /
-/// `mov rd, [ctx + 0]`) after confirming `BRIDGE_OK`.
+/// `out_value` is pinned at byte offset `0`, followed immediately by
+/// `text_cache: [CachedTextSlice; 2]` and `has_slow_guards: u8` at compile-time
+/// verified offsets so native AArch64 and x86_64 fast-paths inspect cached
+/// verified slices without an `extern "C"` callout when unmetered and free of
+/// cancel/timeout/autodiff guards.
 #[repr(C)]
 pub(crate) struct JitRuntimeContext {
     pub out_value: i64,
+    pub text_cache: [CachedTextSlice; 2],
+    pub has_slow_guards: u8,
     pub state: *mut InterpreterState,
     pub reg_base: u32,
     pub views: *mut JitArrayView,
@@ -145,8 +158,29 @@ pub(crate) struct JitRuntimeContext {
     pub pending_error_pc: u32,
     pub pending_error_opcode: u8,
     pub stats: RuntimeBridgeStats,
-    pub text_cache: [CachedTextSlice; 2],
 }
+
+pub(crate) const CTX_OFF_SLOT0_BITS: usize = std::mem::offset_of!(JitRuntimeContext, text_cache);
+pub(crate) const CTX_OFF_SLOT0_DATA: usize =
+    CTX_OFF_SLOT0_BITS + std::mem::offset_of!(CachedTextSlice, data);
+pub(crate) const CTX_OFF_SLOT0_LEN: usize =
+    CTX_OFF_SLOT0_BITS + std::mem::offset_of!(CachedTextSlice, len);
+pub(crate) const CTX_OFF_SLOT1_BITS: usize =
+    CTX_OFF_SLOT0_BITS + std::mem::size_of::<CachedTextSlice>();
+pub(crate) const CTX_OFF_SLOT1_DATA: usize =
+    CTX_OFF_SLOT1_BITS + std::mem::offset_of!(CachedTextSlice, data);
+pub(crate) const CTX_OFF_SLOT1_LEN: usize =
+    CTX_OFF_SLOT1_BITS + std::mem::offset_of!(CachedTextSlice, len);
+pub(crate) const CTX_OFF_SLOT1_CONST_ID: usize =
+    CTX_OFF_SLOT1_BITS + std::mem::offset_of!(CachedTextSlice, const_id);
+pub(crate) const CTX_OFF_HAS_SLOW_GUARDS: usize =
+    std::mem::offset_of!(JitRuntimeContext, has_slow_guards);
+
+const _: () = assert!(std::mem::offset_of!(JitRuntimeContext, out_value) == 0);
+const _: () = assert!(std::mem::size_of::<CachedTextSlice>() == 32);
+const _: () = assert!(CTX_OFF_SLOT0_BITS % 8 == 0);
+const _: () = assert!(CTX_OFF_SLOT1_BITS % 8 == 0);
+const _: () = assert!(CTX_OFF_SLOT1_CONST_ID % 4 == 0);
 
 impl JitRuntimeContext {
     pub(crate) fn new(
@@ -160,8 +194,18 @@ impl JitRuntimeContext {
         timeout_deadline: Option<Instant>,
     ) -> Self {
         debug_assert_eq!(views.len(), view_params.len());
+        let has_slow_guards = u8::from(
+            metered
+                || timeout_deadline.is_some()
+                || state.config.cancel_flag.is_some()
+                || state.scalar_recording.is_some()
+                || state.hessian_input.is_some()
+                || !state.grad_reg_nodes.is_empty(),
+        );
         Self {
             out_value: 0,
+            text_cache: [CachedTextSlice::default(); 2],
+            has_slow_guards,
             state: std::ptr::from_mut(state),
             reg_base,
             views: if views.is_empty() {
@@ -184,7 +228,6 @@ impl JitRuntimeContext {
             pending_error_pc: 0,
             pending_error_opcode: 0,
             stats: RuntimeBridgeStats::default(),
-            text_cache: [CachedTextSlice::default(); 2],
         }
     }
 }
@@ -370,13 +413,20 @@ pub(crate) unsafe extern "C" fn jit_rt_list_fill(
     }
 }
 
-const _: () = assert!(std::mem::offset_of!(JitRuntimeContext, out_value) == 0);
-
 /// Shared pre-effect guard for all runtime bridge trampolines: verifies
 /// cancellation, timeout, metered budget, and active autodiff taping BEFORE
 /// any guest mutation, allocation, or handler push.
-#[inline]
+#[inline(always)]
 fn pre_effect_guard(ctx: &mut JitRuntimeContext, state: &InterpreterState) -> bool {
+    if ctx.has_slow_guards == 0 {
+        return true;
+    }
+    pre_effect_guard_slow(ctx, state)
+}
+
+#[cold]
+#[inline(never)]
+fn pre_effect_guard_slow(ctx: &mut JitRuntimeContext, state: &InterpreterState) -> bool {
     if state
         .config
         .cancel_flag
@@ -466,8 +516,32 @@ pub(crate) unsafe extern "C" fn jit_rt_load_const(
     }
     let vbc_pc = (packed_meta >> 32) as u32;
     state.call_stack.set_pc(vbc_pc);
-    match crate::interpreter::dispatch_table::load_constant(state, ConstId(const_id_raw as u32)) {
+    let const_id = const_id_raw as u32;
+    match crate::interpreter::dispatch_table::load_constant(state, ConstId(const_id)) {
         Ok(val) => {
+            // Prime Slot 1 when `val` is a verified immutable `MODULE_LITERAL`
+            // so repeated `LoadK`, `HasPrefix`, and `DropTyped` inside hot loops
+            // hit native inline fast-paths without re-entering Rust.
+            if val.is_regular_ptr()
+                && !val.is_nil()
+                && let Ok(storage) = text_storage::TextStorage::checked(state, val)
+                && storage.read_extent(state).is_ok()
+                && storage
+                    .object
+                    .header()
+                    .flags
+                    .contains(crate::interpreter::ObjectFlags::MODULE_LITERAL)
+                && storage.validate_release(state).is_ok()
+            {
+                ctx.text_cache[1] = CachedTextSlice {
+                    bits: val.to_bits(),
+                    data: storage.data,
+                    len: storage.len,
+                    const_id,
+                    is_module_literal: 1,
+                    _pad: [0; 3],
+                };
+            }
             ctx.out_value = val.to_bits() as i64;
             ctx.stats.runtime_calls = ctx.stats.runtime_calls.saturating_add(1);
             ctx.stats.native_continuations = ctx.stats.native_continuations.saturating_add(1);
@@ -525,19 +599,18 @@ pub(crate) unsafe extern "C" fn jit_rt_text_op(
             } else {
                 Value::from_i64(3)
             };
-            text_storage::trim_checked(state, a, mode_val).map(|v| {
-                // Prime Slot 0 with the newly allocated non-literal heap Text so
-                // subsequent `HasPrefix`/`HasSuffix`/`Eq` calls skip heap lookup.
-                if v.is_regular_ptr()
-                    && !v.is_nil()
-                    && let Ok(storage) = text_storage::TextStorage::checked(state, v)
-                    && storage.read_extent(state).is_ok()
-                {
+            text_storage::trim_checked_with_slice(state, a, mode_val).map(|(v, slice)| {
+                // Prime Slot 0 directly with the newly allocated `TEXT_INLINE`
+                // slice so subsequent `HasPrefix`/`HasSuffix`/`Eq`/`ByteLen`
+                // skip both heap lookup and `extern "C"` callouts.
+                if let Some((data, len)) = slice {
                     ctx.text_cache[0] = CachedTextSlice {
                         bits: v.to_bits(),
-                        data: storage.data,
-                        len: storage.len,
-                        is_module_literal: false,
+                        data,
+                        len,
+                        const_id: u32::MAX,
+                        is_module_literal: 0,
+                        _pad: [0; 3],
                     };
                 }
                 v.to_bits() as i64
@@ -637,7 +710,7 @@ pub(crate) unsafe extern "C" fn jit_rt_drop_typed_text(
     // Fast-path for a verified immutable `MODULE_LITERAL` cached in Slot 1
     // during this native window: `validate_release` already succeeded and
     // `destroy_validated` is a guaranteed no-op; retire the slot directly.
-    if bits != 0 && ctx.text_cache[1].bits == bits && ctx.text_cache[1].is_module_literal {
+    if bits != 0 && ctx.text_cache[1].bits == bits && ctx.text_cache[1].is_module_literal != 0 {
         cbgr::retire_register(&mut state.registers, ctx.reg_base, src);
         ctx.out_value = Value::unit().to_bits() as i64;
         ctx.stats.runtime_calls = ctx.stats.runtime_calls.saturating_add(1);
@@ -682,40 +755,48 @@ fn resolve_cached_text_bytes<'a>(
         small_buf[..len].copy_from_slice(ss.as_bytes());
         return Some(&small_buf[..len]);
     }
+    // Reject non-pointer values (notably `+0.0f64` whose raw bits are `0`)
+    // BEFORE probing the cache so an unpopulated slot (`bits == 0`) can NEVER
+    // alias a numeric/boolean/nil value as an empty `Text`.
+    if !val.is_regular_ptr() || val.is_nil() {
+        return None;
+    }
     let bits = val.to_bits();
-    for slot in cache.iter() {
-        if slot.bits == bits {
-            if slot.len == 0 {
-                return Some(&[]);
+    if bits != 0 {
+        for slot in cache.iter() {
+            if slot.bits == bits {
+                if slot.len == 0 {
+                    return Some(&[]);
+                }
+                // SAFETY: `slot` was validated via `TextStorage::checked` + `read_extent`
+                // during this native window; Slot 0 is cleared before any drop/mutation
+                // and Slot 1 only stores immutable `MODULE_LITERAL` storage.
+                return Some(unsafe { std::slice::from_raw_parts(slot.data, slot.len) });
             }
-            // SAFETY: `slot` was validated via `TextStorage::checked` + `read_extent`
-            // during this native window; Slot 0 is cleared before any drop/mutation
-            // and Slot 1 only stores immutable `MODULE_LITERAL` storage.
-            return Some(unsafe { std::slice::from_raw_parts(slot.data, slot.len) });
         }
     }
-    if val.is_regular_ptr() && !val.is_nil() {
-        if let Ok(storage) = text_storage::TextStorage::checked(state, val)
-            && storage.read_extent(state).is_ok()
-        {
-            let is_lit = storage
-                .object
-                .header()
-                .flags
-                .contains(crate::interpreter::ObjectFlags::MODULE_LITERAL)
-                && storage.validate_release(state).is_ok();
-            cache[usize::from(is_lit)] = CachedTextSlice {
-                bits,
-                data: storage.data,
-                len: storage.len,
-                is_module_literal: is_lit,
-            };
-            if storage.len == 0 {
-                return Some(&[]);
-            }
-            // SAFETY: `TextStorage::checked` + `read_extent` proved live `[data..data+len)`.
-            return Some(unsafe { std::slice::from_raw_parts(storage.data, storage.len) });
+    if let Ok(storage) = text_storage::TextStorage::checked(state, val)
+        && storage.read_extent(state).is_ok()
+    {
+        let is_lit = storage
+            .object
+            .header()
+            .flags
+            .contains(crate::interpreter::ObjectFlags::MODULE_LITERAL)
+            && storage.validate_release(state).is_ok();
+        cache[usize::from(is_lit)] = CachedTextSlice {
+            bits,
+            data: storage.data,
+            len: storage.len,
+            const_id: u32::MAX,
+            is_module_literal: u8::from(is_lit),
+            _pad: [0; 3],
+        };
+        if storage.len == 0 {
+            return Some(&[]);
         }
+        // SAFETY: `TextStorage::checked` + `read_extent` proved live `[data..data+len)`.
+        return Some(unsafe { std::slice::from_raw_parts(storage.data, storage.len) });
     }
     None
 }

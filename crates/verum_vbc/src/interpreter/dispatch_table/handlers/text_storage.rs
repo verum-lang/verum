@@ -476,9 +476,36 @@ pub(crate) fn trim_checked(
     receiver: Value,
     mode_val: Value,
 ) -> InterpreterResult<Value> {
+    trim_checked_with_slice(state, receiver, mode_val).map(|(val, _)| val)
+}
+
+/// Checked Text trim that also returns the freshly allocated inline UTF-8 byte
+/// slice `(data_ptr, len)` when the result is a heap `TEXT_INLINE` allocation,
+/// avoiding a redundant `TextStorage::checked` lookup in `jit_rt_text_op`.
+pub(crate) fn trim_checked_with_slice(
+    state: &mut InterpreterState,
+    receiver: Value,
+    mode_val: Value,
+) -> InterpreterResult<(Value, Option<(*const u8, usize)>)> {
     let source = CheckedTextBytes::resolve(state, receiver)?;
     let trimmed = trim_bytes(source.as_slice(), mode_val)?;
-    materialize_text_subslice(state, trimmed)
+    if let Some(small) = small_subslice(trimmed) {
+        return Ok((small, None));
+    }
+    let len = trimmed.len();
+    let obj = state.heap.alloc_text(trimmed)?;
+    state.record_allocation();
+    // SAFETY: `alloc_text` stores `[Value; 3]` (`TEXT_RECORD_SIZE` bytes)
+    // followed immediately by `len` immutable inline UTF-8 bytes.
+    let data = if len == 0 {
+        std::ptr::null()
+    } else {
+        unsafe { obj.data_ptr().add(heap::TEXT_RECORD_SIZE) }
+    };
+    Ok((
+        Value::from_ptr(obj.as_ptr().cast::<u8>()),
+        Some((data, len)),
+    ))
 }
 
 /// An immutable reader may use this range while holding its source borrow.

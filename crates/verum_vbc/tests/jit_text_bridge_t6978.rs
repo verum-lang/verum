@@ -574,10 +574,14 @@ fn osr_keeps_heap_load_before_a_branch_that_bypasses_concat() {
                 assert_eq!(jit.state.global_instruction_count, tier0.state.global_instruction_count);
             }
             let cache = jit.state.baseline_jit().unwrap();
-            // LoadK is the only bridge operation on the native path.
+            // LoadK is the only bridge operation on the native path. When unmetered
+            // (limit == 0) with no slow guards, iteration 0 primes Slot 1 via
+            // `jit_rt_load_const` and subsequent iterations hit the inline native
+            // `MODULE_LITERAL` fast-path; metered runs always call through the bridge.
+            let expected_calls = if limit == 0 { 1 } else { loads };
             assert_eq!(cache.runtime_bridge_stats(), RuntimeBridgeStats {
-                runtime_calls: loads,
-                native_continuations: loads,
+                runtime_calls: expected_calls,
+                native_continuations: expected_calls,
                 ..Default::default()
             });
             let exits = cache.live_frame_exits();
@@ -591,5 +595,92 @@ fn osr_keeps_heap_load_before_a_branch_that_bypasses_concat() {
                 assert_eq!(rows.next(), None);
             }
         }
+    }
+}
+
+#[test]
+fn unpopulated_text_cache_rejects_positive_zero_float_in_byte_len_and_eq() {
+    if !host_supports_native_jit() {
+        return;
+    }
+    // Negative control: `Value::from_f64(0.0).to_bits() == 0`, which equals
+    // `CachedTextSlice::default().bits`. When no Text has been cached yet,
+    // `ByteLen`, `Eq`, `HasPrefix`, and `HasSuffix` MUST reject `+0.0f64` with
+    // `InvalidOperand` (`BRIDGE_ERROR`) rather than treating it as empty `Text`.
+    let zero_f64 = Value::from_f64(0.0);
+    assert_eq!(zero_f64.to_bits(), 0);
+
+    for (label, sub_op) in [
+        ("ByteLen", TextSubOpcode::ByteLen),
+        ("Eq", TextSubOpcode::Eq),
+        ("HasPrefix", TextSubOpcode::HasPrefix),
+        ("HasSuffix", TextSubOpcode::HasSuffix),
+    ] {
+        let mut m = VbcModule::new(format!("t6978_zero_f64_{label}"));
+        let c_empty = add_str_const(&mut m, "");
+        let op_instr = match sub_op {
+            TextSubOpcode::ByteLen => text_binary(TextSubOpcode::ByteLen, Reg(5), Reg(4)),
+            other => text_ternary(other, Reg(5), Reg(4), Reg(3)),
+        };
+        let body = vec![
+            I::LoadSmallI { dst: Reg(1), value: 0 },            // 0: idx = 0
+            I::LoadK { dst: Reg(3), const_id: c_empty },        // 1: rhs = ""
+            I::Len { dst: Reg(2), arr: Reg(0), type_hint: 1 },  // 2: header
+            I::CmpI { op: CompareOp::Lt, dst: Reg(6), a: Reg(1), b: Reg(2) }, // 3
+            I::JmpNot { cond: Reg(6), offset: 6 },              // 4 -> 10
+            I::GetE { dst: Reg(4), arr: Reg(0), idx: Reg(1) },  // 5: loads +0.0f64
+            op_instr,                                           // 6: MUST fail!
+            I::LoadSmallI { dst: Reg(6), value: 1 },            // 7
+            I::BinaryI { op: BinaryIntOp::Add, dst: Reg(1), a: Reg(1), b: Reg(6) }, // 8
+            I::Jmp { offset: -7 },                              // 9 -> 2
+            I::Ret { value: Reg(1) },                           // 10
+        ];
+        let mut desc = FunctionDescriptor::new(m.intern_string("reject_zero_f64"));
+        desc.id = FunctionId(0);
+        desc.params.push(list_text_param(&mut m, "rows"));
+        desc.return_type = TypeRef::Concrete(TypeId::INT);
+        desc.register_count = 7;
+        desc.bytecode_length = encode_instructions_with_fixup(&body, &mut m.bytecode) as u32;
+        m.add_function(desc);
+        m.typed_facts = TypedExecutionFacts::derive_for_module(&m);
+        let bytes = serialize_interpreter_cache(&mut m).expect("serialize");
+
+        // Build a List<Text> whose single element is poisoned with `+0.0f64` (bits == 0).
+        let make_poisoned_list = |interp: &mut verum_vbc::interpreter::Interpreter| {
+            let backing = interp
+                .state
+                .heap
+                .alloc(TypeId::ARRAY, std::mem::size_of::<Value>())
+                .expect("alloc backing");
+            let hdr = interp
+                .state
+                .heap
+                .alloc(TypeId::LIST, 3 * std::mem::size_of::<i64>())
+                .expect("alloc list");
+            unsafe {
+                *(backing.data_ptr() as *mut Value) = zero_f64;
+                let h = hdr.data_ptr() as *mut Value;
+                *h.add(0) = Value::from_i64(1);
+                *h.add(1) = Value::from_i64(1);
+                *h.add(2) = Value::from_ptr(backing.as_ptr());
+            }
+            Value::from_ptr(hdr.as_ptr())
+        };
+
+        let mut t0 = instantiate(&bytes, false, 0);
+        let l0 = make_poisoned_list(&mut t0);
+        assert!(
+            t0.execute_function_with_args(FunctionId(0), &[l0]).is_err(),
+            "Tier-0 must reject +0.0f64 in {label}"
+        );
+
+        let mut jit = instantiate(&bytes, true, 0);
+        let l1 = make_poisoned_list(&mut jit);
+        assert!(
+            jit.execute_function_with_args(FunctionId(0), &[l1]).is_err(),
+            "native JIT must reject +0.0f64 in {label} even with unpopulated cache"
+        );
+        let stats = jit.state.baseline_jit().expect("jit").runtime_bridge_stats();
+        assert_eq!(stats.errors, 1, "{label} must record exactly 1 BRIDGE_ERROR");
     }
 }
