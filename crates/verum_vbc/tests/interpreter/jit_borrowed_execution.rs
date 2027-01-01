@@ -414,6 +414,148 @@ fn separated_readers_rebind_without_emitting_or_counting_a_group() {
     state.registers.pop_frame(frame.reg_base);
 }
 
+#[test]
+fn ordinary_return_then_conditional_readers_preserve_both_loans_and_unwind() {
+    use crate::{
+        bytecode::decode_instruction,
+        encoding::encode_reg,
+        instruction::{CompareOp, TextSubOpcode},
+        module::Constant,
+    };
+    if !host_supports_native_jit() {
+        return;
+    }
+    const PRODUCE: FunctionId = FunctionId(3);
+    const CHECK: FunctionId = FunctionId(4);
+    const ENTRY: FunctionId = FunctionId(5);
+    let bytes = image_with(Reg(0), false, |m| {
+        let sid = m.intern_string("received");
+        let text = m.add_constant(Constant::String(sid)).0;
+        let zero = m.add_constant(Constant::Float(0.0)).0;
+        let threshold = m.add_constant(Constant::Float(4.0)).0;
+        let produce = [
+            I::LoadK { dst: Reg(1), const_id: text },
+            I::Ret { value: Reg(1) },
+        ];
+        let check = [
+            I::GetF { dst: Reg(1), obj: Reg(0), field_idx: 0 },
+            I::LoadK { dst: Reg(2), const_id: zero },
+            I::CmpF { op: CompareOp::Gt, dst: Reg(1), a: Reg(1), b: Reg(2) },
+            I::Ret { value: Reg(1) },
+        ];
+        let mut operands = Default::default();
+        encode_reg(Reg(12), &mut operands);
+        encode_reg(Reg(13), &mut operands);
+        let entry = [
+            I::LoadUnit { dst: Reg(5) },
+            I::TryBegin { handler_offset: 32 }, // 1 -> 33
+            I::Ref { dst: Reg(3), src: Reg(0) },
+            I::Mov { dst: Reg(4), src: Reg(3) },
+            I::Call { dst: Reg(3), func_id: PRODUCE.0, args: RegRange::new(Reg(4), 1) },
+            I::Mov { dst: Reg(5), src: Reg(3) }, // publish the ordinary return
+            I::Ref { dst: Reg(6), src: Reg(0) }, // 6
+            I::Mov { dst: Reg(7), src: Reg(6) },
+            I::Call { dst: Reg(6), func_id: READ.0, args: RegRange::new(Reg(7), 1) },
+            I::LoadK { dst: Reg(9), const_id: zero },
+            I::BinaryF { op: BinaryFloatOp::Sub, dst: Reg(10), a: Reg(6), b: Reg(9) },
+            I::UnaryF { op: UnaryFloatOp::Abs, dst: Reg(9), src: Reg(10) },
+            I::LoadK { dst: Reg(10), const_id: threshold },
+            I::CmpF { op: CompareOp::Gt, dst: Reg(6), a: Reg(9), b: Reg(10) },
+            I::DropTyped { src: Reg(9), type_ref: TypeRef::Concrete(TypeId::FLOAT) },
+            I::DropTyped { src: Reg(10), type_ref: TypeRef::Concrete(TypeId::FLOAT) },
+            I::JmpNot { cond: Reg(6), offset: 4 }, // 16 -> 20
+            I::JmpNot { cond: Reg(2), offset: 2 }, // 17 -> 19
+            I::Throw { error: Reg(5) }, // no second loan
+            I::Mov { dst: Reg(0), src: Reg(1) }, // same slot and generation, new object
+            I::LoadUnit { dst: Reg(11) },
+            I::Ref { dst: Reg(6), src: Reg(0) }, // 21
+            I::Mov { dst: Reg(8), src: Reg(6) },
+            I::Call { dst: Reg(6), func_id: CHECK.0, args: RegRange::new(Reg(8), 1) },
+            I::Not { dst: Reg(10), src: Reg(6) },
+            I::JmpNot { cond: Reg(10), offset: 2 }, // 25 -> 27
+            I::Throw { error: Reg(5) }, // both loans have been created
+            I::GetF { dst: Reg(9), obj: Reg(7), field_idx: 0 },
+            I::GetF { dst: Reg(10), obj: Reg(8), field_idx: 0 },
+            I::BinaryF { op: BinaryFloatOp::Add, dst: Reg(12), a: Reg(9), b: Reg(10) },
+            I::DropTyped { src: Reg(5), type_ref: TypeRef::Concrete(TypeId::TEXT) },
+            I::TryEnd,
+            I::Ret { value: Reg(12) },
+            I::GetException { dst: Reg(13) }, // 33
+            I::TextExtended { sub_op: TextSubOpcode::ByteLen as u8, operands },
+            I::CvtIF { dst: Reg(9), src: Reg(12) },
+            I::DropTyped { src: Reg(5), type_ref: TypeRef::Concrete(TypeId::TEXT) },
+            I::Ret { value: Reg(9) },
+        ];
+        for (id, name, code, count, result) in [
+            (PRODUCE, "produce", produce.as_slice(), 2, TypeId::TEXT),
+            (CHECK, "check", check.as_slice(), 3, TypeId::BOOL),
+            (ENTRY, "after_return", entry.as_slice(), 14, TypeId::FLOAT),
+        ] {
+            let mut f = FunctionDescriptor::new(m.intern_string(name));
+            f.id = id;
+            f.register_count = count;
+            f.return_type = TypeRef::Concrete(result);
+            if id == ENTRY {
+                f.params = m.get_function(ROOT).unwrap().params.clone();
+                f.params.push(ParamDescriptor {
+                    name: m.intern_string("interrupt"),
+                    type_ref: TypeRef::Concrete(TypeId::BOOL),
+                    ..Default::default()
+                });
+            } else {
+                let reader = m.get_function(READ).unwrap();
+                f.params = reader.params.clone();
+                f.semantic_params = reader.semantic_params.clone();
+            }
+            f.bytecode_offset = m.bytecode.len() as u32;
+            f.bytecode_length = encode_instructions_with_fixup(code, &mut m.bytecode) as u32;
+            assert_eq!(m.add_function(f), id);
+        }
+    });
+    let (mut jit, rows) = machine(&bytes, JitPolicy::AllowNative);
+    let (mut slow, controls) = machine(&bytes, JitPolicy::Disabled);
+    let m = &jit.state.module;
+    let f = m.get_function(ENTRY).unwrap();
+    let start = f.bytecode_offset as usize;
+    let body = &m.bytecode[start..start + f.bytecode_length as usize];
+    let mut cursor = 0;
+    let mut refs = List::new();
+    while cursor < body.len() {
+        let pc = cursor as u32;
+        if matches!(decode_instruction(body, &mut cursor).unwrap(), I::Ref { .. }) {
+            refs.push(pc);
+        }
+    }
+    assert_eq!(refs.len(), 3);
+    // Warm both sites, then throw before the second, rebind, throw after
+    // the second and re-enter the original path on the same image.
+    for (round, (a, b, stop, answer, loans)) in [
+        (0, 1, false, 4.5, 3),
+        (0, 1, false, 4.5, 3),
+        (1, 0, true, 8.0, 2),
+        (1, 0, false, 4.5, 3),
+        (1, 1, false, 8.0, 3),
+        (0, 1, true, 4.5, 3),
+    ].into_iter().enumerate() {
+        let before = jit.state.stats.cbgr_stats.tier0_refs;
+        let stop = Value::from_bool(stop);
+        let got = jit.execute_function_with_args(ENTRY, &[rows[a], rows[b], stop]).unwrap();
+        let want = slow.execute_function_with_args(ENTRY, &[controls[a], controls[b], stop]).unwrap();
+        assert_eq!(want.bits(), Value::from_f64(answer).bits());
+        assert_eq!(got.bits(), want.bits());
+        assert_eq!(jit.state.stats.cbgr_stats.tier0_refs - before, loans);
+        assert_eq!(jit.state.stats.cbgr_stats.tier0_refs, slow.state.stats.cbgr_stats.tier0_refs);
+        assert!(jit.state.exception_handlers.is_empty() && jit.state.call_stack.is_empty());
+        let cache = jit.state.baseline_jit().unwrap();
+        assert!(cache.borrowed_group(ENTRY, refs[0]).is_none());
+        if round > 0 {
+            for &pc in &refs.as_slice()[1..] {
+                assert!(cache.borrowed_group(ENTRY, pc).is_some());
+            }
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum Outcome {
     Stopped(FunctionId, u32, usize, u64),
