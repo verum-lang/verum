@@ -3740,11 +3740,9 @@ fn compute_function_liveness(
             }
         };
 
-        if let Some(d) = osr_instr_def(instr) {
-            def = Some(usize::from(d.0));
-            osr_instr_uses(instr, |u| {
-                read(usize::from(u.0));
-            });
+        if let Some((dst, inputs)) = osr_assignment(instr) {
+            def = Some(usize::from(dst.0));
+            inputs.visit(|r| read(usize::from(r.0)));
         } else {
             match instr {
                 Instruction::Nop
@@ -3779,14 +3777,6 @@ fn compute_function_liveness(
                     read(usize::from(a.0));
                     read(usize::from(b.0));
                 }
-                Instruction::MathExtended { sub_op, operands } => {
-                    if let Some((_, dst, src)) = decode_pure_unary_math_f64(*sub_op, operands) {
-                        def = Some(usize::from(dst.0));
-                        read(usize::from(src.0));
-                    } else {
-                        use_all = true;
-                    }
-                }
                 Instruction::JmpIf { cond, .. } | Instruction::JmpNot { cond, .. } => {
                     read(usize::from(cond.0));
                 }
@@ -3814,10 +3804,6 @@ fn compute_function_liveness(
                 | Instruction::MakeVariantTyped { dst, .. } => {
                     def = Some(usize::from(dst.0));
                 }
-                Instruction::GetF { dst, obj, .. } => {
-                    def = Some(usize::from(dst.0));
-                    read(usize::from(obj.0));
-                }
                 Instruction::ChkRef { ref_reg } => {
                     read(usize::from(ref_reg.0));
                 }
@@ -3844,7 +3830,7 @@ fn compute_function_liveness(
                     read(usize::from(obj.0));
                     read(usize::from(value.0));
                 }
-                Instruction::Call { dst, args, .. } | Instruction::CallG { dst, args, .. } => {
+                Instruction::CallG { dst, args, .. } => {
                     def = Some(usize::from(dst.0));
                     for k in 0..u16::from(args.count) {
                         read(usize::from(args.start.0.saturating_add(k)));
@@ -3903,6 +3889,8 @@ fn compute_function_liveness(
                 {
                     use_all = !fixed_reads::<3>(operands, n_regs, &mut read);
                 }
+                // Handle interpreter-only forms here. Never retry a
+                // rejected native envelope with a less strict decoder.
                 Instruction::TextExtended { sub_op, operands }
                     if matches!(
                         crate::instruction::TextSubOpcode::from_byte(*sub_op),
@@ -3911,10 +3899,8 @@ fn compute_function_liveness(
                                 | crate::instruction::TextSubOpcode::ReleaseStorage
                                 | crate::instruction::TextSubOpcode::ParseInt
                                 | crate::instruction::TextSubOpcode::ParseFloat
-                                | crate::instruction::TextSubOpcode::IntToText
                                 | crate::instruction::TextSubOpcode::FloatToText
                                 | crate::instruction::TextSubOpcode::UIntToText
-                                | crate::instruction::TextSubOpcode::ByteLen
                                 | crate::instruction::TextSubOpcode::CharLen
                                 | crate::instruction::TextSubOpcode::IsEmpty
                                 | crate::instruction::TextSubOpcode::IsUtf8
@@ -4013,12 +3999,13 @@ fn loop_header_liveness(
         if !reachable[i] || deopt[i] {
             continue;
         }
-        let def = osr_instr_def(instr).map(|r| r.0).filter(|&r| usize::from(r) < n_regs);
-        osr_instr_uses(instr, |r| {
+        let def = osr_instr_flow(instr, |r| {
             if usize::from(r.0) < n_regs {
                 live[i].insert(usize::from(r.0));
             }
-        });
+        })
+        .map(|r| r.0)
+        .filter(|&r| usize::from(r) < n_regs);
         let [first, second] = succs[i];
         let next = Some(i + 1);
         let (fall, jump) = if first == next {
@@ -4037,154 +4024,124 @@ fn loop_header_liveness(
 #[path = "../../tests/interpreter/jit_flow_contract.rs"]
 mod flow_contract;
 
-fn osr_instr_def(instr: &Instruction) -> Option<Reg> {
-    match instr {
-        Instruction::Mov { dst, .. }
-        | Instruction::LoadI { dst, .. }
-        | Instruction::LoadSmallI { dst, .. }
-        | Instruction::LoadF { dst, .. }
-        | Instruction::LoadK { dst, .. }
-        | Instruction::LoadTrue { dst }
-        | Instruction::LoadFalse { dst }
-        | Instruction::LoadUnit { dst }
-        | Instruction::CloneTyped { dst, .. }
-        | Instruction::Not { dst, .. }
-        | Instruction::CvtIF { dst, .. }
-        | Instruction::CvtBI { dst, .. }
-        | Instruction::CvtFI { dst, .. }
-        | Instruction::CvtToF { dst, .. }
-        | Instruction::CvtToI { dst, .. }
-        | Instruction::BinaryI { dst, .. }
-        | Instruction::UnaryI { dst, .. }
-        | Instruction::BinaryF { dst, .. }
-        | Instruction::UnaryF { dst, .. }
-        | Instruction::Bitwise { dst, .. }
-        | Instruction::CmpI { dst, .. }
-        | Instruction::CmpF { dst, .. }
-        | Instruction::Len { dst, .. }
-        | Instruction::GetE { dst, .. }
-        | Instruction::GetF { dst, .. }
-        | Instruction::Concat { dst, .. }
-        | Instruction::Call { dst, .. } => Some(*dst),
-        Instruction::MathExtended { sub_op, operands } => {
-            decode_pure_unary_math_f64(*sub_op, operands).map(|(_, dst, _)| dst)
-        }
-        Instruction::TextExtended { sub_op, operands } => {
-            super::backend::decode_runtime_text_op(*sub_op, operands).map(|op| op.dst())
-        }
-        Instruction::DropTyped {
-            src,
-            type_ref: TypeRef::Concrete(id),
-        } if *id == TypeId::TEXT => Some(*src),
-        _ => None,
-    }
+/// The inputs of one successful assignment. Keep calls as a range and
+/// retain aliased operands in evaluation order, including a read of dst.
+#[derive(Clone, Copy)]
+enum OsrInputs {
+    Empty,
+    One(Reg),
+    Pair(Reg, Reg),
+    Arguments(crate::instruction::RegRange),
 }
 
-fn osr_instr_uses(instr: &Instruction, mut on_use: impl FnMut(Reg)) {
-    match instr {
-        Instruction::Ret { value } => on_use(*value),
-        Instruction::DropTyped { src, type_ref }
-            if matches!(type_ref, TypeRef::Concrete(id) if *id == TypeId::TEXT)
-                || super::backend::runtime_list_text_drop_base(type_ref).is_some() =>
-        {
-            on_use(*src);
-        }
-        Instruction::TextExtended { sub_op, operands } => {
-            if let Some(op) = super::backend::decode_runtime_text_op(*sub_op, operands) {
-                match op {
-                    super::backend::RuntimeTextOp::Trim { text, mode, .. } => {
-                        on_use(text);
-                        on_use(mode);
-                    }
-                    super::backend::RuntimeTextOp::HasPrefix { text, prefix, .. } => {
-                        on_use(text);
-                        on_use(prefix);
-                    }
-                    super::backend::RuntimeTextOp::HasSuffix { text, suffix, .. } => {
-                        on_use(text);
-                        on_use(suffix);
-                    }
-                    super::backend::RuntimeTextOp::Eq { lhs, rhs, .. } => {
-                        on_use(lhs);
-                        on_use(rhs);
-                    }
-                    super::backend::RuntimeTextOp::Split { text, sep, .. } => {
-                        on_use(text);
-                        on_use(sep);
-                    }
-                    super::backend::RuntimeTextOp::IntToText { src, .. } => on_use(src),
-                    super::backend::RuntimeTextOp::ByteLen { text, .. } => {
-                        on_use(text);
-                    }
+impl OsrInputs {
+    #[inline]
+    fn visit(self, mut read: impl FnMut(Reg)) {
+        match self {
+            Self::Empty => {}
+            Self::One(src) => read(src),
+            Self::Pair(a, b) => {
+                read(a);
+                read(b);
+            }
+            Self::Arguments(args) => {
+                for k in 0..u16::from(args.count) {
+                    read(Reg(args.start.0.saturating_add(k)));
                 }
             }
         }
-        Instruction::Mov { src, .. }
-        | Instruction::CloneTyped { src, .. }
-        | Instruction::Not { src, .. }
-        | Instruction::CvtIF { src, .. }
-        | Instruction::CvtBI { src, .. }
-        | Instruction::CvtFI { src, .. }
-        | Instruction::CvtToF { src, .. }
-        | Instruction::CvtToI { src, .. }
-        | Instruction::UnaryI { src, .. }
-        | Instruction::UnaryF { src, .. } => {
-            on_use(*src);
+    }
+}
+
+/// Decode each extended envelope once for both sides of the transfer.
+/// None supplies no definition. Whole-function analysis must then apply
+/// its interpreter transfer or keep the entire frame live.
+#[inline]
+fn osr_assignment(instr: &Instruction) -> Option<(Reg, OsrInputs)> {
+    use Instruction as I;
+    use OsrInputs::{Arguments, Empty, One, Pair};
+
+    Some(match instr {
+        I::LoadI { dst, .. }
+        | I::LoadSmallI { dst, .. }
+        | I::LoadF { dst, .. }
+        | I::LoadK { dst, .. }
+        | I::LoadTrue { dst }
+        | I::LoadFalse { dst }
+        | I::LoadUnit { dst } => (*dst, Empty),
+        I::Mov { dst, src }
+        | I::CloneTyped { dst, src, .. }
+        | I::Not { dst, src }
+        | I::CvtIF { dst, src, .. }
+        | I::CvtBI { dst, src, .. }
+        | I::CvtFI { dst, src, .. }
+        | I::CvtToF { dst, src, .. }
+        | I::CvtToI { dst, src, .. }
+        | I::UnaryI { dst, src, .. }
+        | I::UnaryF { dst, src, .. }
+        | I::Len { dst, arr: src, .. }
+        | I::GetF { dst, obj: src, .. }
+        | I::Bitwise { op: BitwiseOp::Not, dst, a: src, .. } => (*dst, One(*src)),
+        I::Concat { dst, a, b }
+        | I::BinaryI { dst, a, b, .. }
+        | I::BinaryF { dst, a, b, .. }
+        | I::CmpI { dst, a, b, .. }
+        | I::CmpF { dst, a, b, .. }
+        | I::Bitwise { dst, a, b, .. }
+        | I::GetE { dst, arr: a, idx: b, .. } => (*dst, Pair(*a, *b)),
+        I::Call { dst, args, .. } => (*dst, Arguments(*args)),
+        I::MathExtended { sub_op, operands } => {
+            let (_, dst, src) = decode_pure_unary_math_f64(*sub_op, operands)?;
+            (dst, One(src))
         }
-        Instruction::MathExtended { sub_op, operands } => {
-            if let Some((_, _, src)) = decode_pure_unary_math_f64(*sub_op, operands) {
-                on_use(src);
-            }
+        I::TextExtended { .. } => {
+            let (_, dst, a, b) = super::backend::runtime_text_args(instr)?;
+            (dst, b.map_or(One(a), |other| Pair(a, other)))
+        }
+        I::DropTyped { src, type_ref: TypeRef::Concrete(TypeId::TEXT) } => (*src, One(*src)),
+        _ => return None,
+    })
+}
+
+#[inline]
+fn osr_instr_def(instr: &Instruction) -> Option<Reg> {
+    osr_assignment(instr).map(|(dst, _)| dst)
+}
+
+/// Native transfers also include reads without a destination. These
+/// apply to the admitted subgraph only, after deopt edges were cut.
+fn osr_instr_flow(instr: &Instruction, mut read: impl FnMut(Reg)) -> Option<Reg> {
+    if let Some((dst, inputs)) = osr_assignment(instr) {
+        inputs.visit(read);
+        return Some(dst);
+    }
+    match instr {
+        Instruction::Ret { value } => read(*value),
+        Instruction::DropTyped { src, type_ref }
+            if super::backend::runtime_list_text_drop_base(type_ref).is_some() =>
+        {
+            read(*src);
         }
         Instruction::MemExtended { sub_op, operands } => {
-            if let Some((list_r, val_r, count_r)) =
-                super::backend::decode_list_fill(*sub_op, operands)
-            {
-                on_use(list_r);
-                on_use(val_r);
-                on_use(count_r);
+            if let Some((list, value, count)) = super::backend::decode_list_fill(*sub_op, operands) {
+                read(list);
+                read(value);
+                read(count);
             }
         }
-        Instruction::Concat { a, b, .. }
-        | Instruction::BinaryI { a, b, .. }
-        | Instruction::BinaryF { a, b, .. }
-        | Instruction::CmpI { a, b, .. }
-        | Instruction::CmpF { a, b, .. }
-        | Instruction::JmpCmp { a, b, .. } => {
-            on_use(*a);
-            on_use(*b);
-        }
-        Instruction::Bitwise { op, a, b, .. } => {
-            on_use(*a);
-            if !matches!(op, BitwiseOp::Not) {
-                on_use(*b);
-            }
-        }
-        Instruction::Len { arr, .. } => {
-            on_use(*arr);
-        }
-        Instruction::GetE { arr, idx, .. } => {
-            on_use(*arr);
-            on_use(*idx);
+        Instruction::JmpCmp { a, b, .. } => {
+            read(*a);
+            read(*b);
         }
         Instruction::SetE { arr, idx, value } => {
-            on_use(*arr);
-            on_use(*idx);
-            on_use(*value);
+            read(*arr);
+            read(*idx);
+            read(*value);
         }
-        Instruction::GetF { obj, .. } => {
-            on_use(*obj);
-        }
-        Instruction::Call { args, .. } => {
-            for k in 0..u16::from(args.count) {
-                on_use(Reg(args.start.0.saturating_add(k)));
-            }
-        }
-        Instruction::JmpIf { cond, .. } | Instruction::JmpNot { cond, .. } => {
-            on_use(*cond);
-        }
+        Instruction::JmpIf { cond, .. } | Instruction::JmpNot { cond, .. } => read(*cond),
         _ => {}
     }
+    None
 }
 
 fn osr_merge_entry_kind(slot: &mut Option<OsrEntryKind>, req: OsrEntryKind) -> bool {
@@ -4350,13 +4307,10 @@ fn osr_chain_spans(
         if !has_addresses {
             return true;
         }
-        let exposed = |r: Reg| address_taken.contains(usize::from(r.0));
-        if osr_instr_def(op).is_some_and(exposed) {
-            return false;
-        }
+        let exposed = |r: Reg| r.0 >= MAX_JIT_REGISTERS || address_taken.contains(usize::from(r.0));
         let mut borrowed = false;
-        osr_instr_uses(op, |src| borrowed |= exposed(src));
-        !borrowed
+        let dst = osr_instr_flow(op, |src| borrowed |= exposed(src));
+        !borrowed && !dst.is_some_and(exposed)
     };
     let mut spans = List::new();
     let mut run: Option<(usize, usize, usize)> = None;

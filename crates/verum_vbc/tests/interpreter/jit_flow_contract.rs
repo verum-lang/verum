@@ -231,3 +231,160 @@ fn opaque_use_and_missing_handler_conservatively_keep_the_window() {
         }
     }
 }
+
+#[test]
+fn text_transfers_share_the_native_word_order_and_keep_aliased_inputs_live() {
+    use crate::instruction::TextSubOpcode as T;
+
+    let never = usize::MAX;
+    let cases: [(T, _, &'static [u16]); 7] = [
+        (T::Trim, vec![0x80, 128, 0x80, 128, 0x80, 255], &[128, 255]),
+        (T::Split, vec![0x80, 128, 63, 0x80, 128], &[63, 128]),
+        (T::Eq, vec![0x80, 128, 64, 64], &[64, 64]),
+        (T::HasPrefix, vec![0x80, 128, 63, 64], &[63, 64]),
+        (T::HasSuffix, vec![0x80, 128, 64, 63], &[64, 63]),
+        (T::ByteLen, vec![0x80, 128, 64], &[64]),
+        (T::IntToText, vec![0x80, 128, 0x80, 255], &[255]),
+    ];
+    for (op, payload, expected) in cases {
+        let instr = I::TextExtended {
+            sub_op: op as u8,
+            operands: payload,
+        };
+        let mut inputs = List::new();
+        let dst = osr_instr_flow(&instr, |r| inputs.push(r.0));
+        assert_eq!(dst, Some(Reg(128)));
+        assert_eq!(inputs.as_slice(), expected);
+        check(
+            &[
+                (instr, Some(128), Some(expected), None),
+                (I::Ret { value: Reg(128) }, None, Some(&[128]), None),
+            ],
+            &[],
+            &[64, 128, 129, 256],
+            &[(never, never), (never, 1), (0, never)],
+        );
+    }
+}
+
+#[test]
+fn rejected_text_envelopes_never_kill_registers_in_the_interpreter_fallback() {
+    use crate::instruction::TextSubOpcode as T;
+
+    for (sub_op, operands) in [
+        (T::ByteLen as u8, vec![0x80, 1, 2]), // overlong dst
+        (T::IntToText as u8, vec![1, 0x80, 2]), // overlong src
+        (T::Trim as u8, vec![1, 2, 0x80]), // truncated mode
+        (T::Split as u8, vec![1, 2, 3, 4]), // trailing operand
+        (T::FxHash as u8, vec![1, 2]), // no native transfer
+        (0xff, vec![1, 2, 3]),
+    ] {
+        let instr = I::TextExtended { sub_op, operands };
+        assert!(osr_assignment(&instr).is_none());
+        assert_eq!(osr_instr_flow(&instr, |_| panic!("partial read")), None);
+        check(&[(instr, None, None, None)], &[], &[4, 256], &[]);
+    }
+}
+
+#[test]
+fn conditional_reads_and_list_retirement_preserve_the_native_input_set() {
+    let list = I::DropTyped {
+        src: Reg(127),
+        type_ref: TypeRef::Instantiated {
+            base: TypeId::LIST,
+            args: vec![TypeRef::Concrete(TypeId::TEXT)],
+        },
+    };
+    // Both forms read the old owner. Only Text has a native slot write.
+    let text = I::DropTyped {
+        src: Reg(127),
+        type_ref: TypeRef::Concrete(TypeId::TEXT),
+    };
+    for (op, expected) in [(&list, None), (&text, Some(Reg(127)))] {
+        let mut read = List::new();
+        assert_eq!(osr_instr_flow(op, |r| read.push(r)), expected);
+        assert_eq!(read.as_slice(), &[Reg(127)]);
+    }
+    let never = usize::MAX;
+    let cases: [(BitwiseOp, &'static [u16]); 2] =
+        [(BitwiseOp::Not, &[1]), (BitwiseOp::And, &[1, 255])];
+    for (op, inputs) in cases {
+        check(
+            &[
+                (
+                    I::JmpCmp {
+                        op: CompareOp::Lt,
+                        a: Reg(63),
+                        b: Reg(64),
+                        offset: 3,
+                    },
+                    None,
+                    Some(&[63, 64]),
+                    Some(3),
+                ),
+                (
+                    I::Bitwise {
+                        op,
+                        dst: Reg(128),
+                        a: Reg(1),
+                        b: Reg(255),
+                    },
+                    Some(128),
+                    Some(inputs),
+                    None,
+                ),
+                (I::Ret { value: Reg(128) }, None, Some(&[128]), None),
+                (list.clone(), Some(127), Some(&[127]), None),
+                (I::RetV, None, Some(&[]), None),
+            ],
+            &[],
+            &[64, 65, 128, 129, 256],
+            &[(never, never), (never, 1), (never, 3), (3, never)],
+        );
+    }
+}
+
+#[test]
+fn call_inputs_cover_every_arity_without_wrapping_into_live_slots() {
+    let width = usize::from(MAX_JIT_REGISTERS);
+    let dst = Reg(128);
+    let inspect = |start: u16, count: u8| {
+        let call = I::Call {
+            dst,
+            func_id: 1,
+            args: RegRange::new(Reg(start), count),
+        };
+        // Synthetic ranges outside the wire domain exercise the transfer
+        // alone. They do not bypass validation to enter a native region.
+        let body = [(0, 1, call), (1, 2, I::Ret { value: dst })];
+        let mut seen = 0usize;
+        let written = osr_instr_flow(&body[0].2, |arg| {
+            let index = usize::from(start) + seen;
+            assert_eq!(arg.0, u16::try_from(index).unwrap_or(u16::MAX));
+            seen += 1;
+        });
+        assert_eq!(written, Some(dst));
+        assert_eq!(seen, usize::from(count));
+        let rows = compute_function_liveness(&body, &Map::new(), &[None; 2], width);
+        let header = loop_header_liveness(
+            &body,
+            &[[Some(1), None], [None, None]],
+            &[true; 2],
+            &[false; 2],
+            width,
+        );
+        assert_eq!(header, rows[0]);
+        let first = usize::from(start);
+        let range = first..first + usize::from(count);
+        for r in 0..width {
+            assert_eq!(header.contains(r), range.contains(&r), "{start}+{count} r{r}");
+        }
+    };
+    for count in 0..=u8::MAX {
+        // r128 is killed unless it is also an input.
+        inspect(1, count);
+    }
+    inspect(255, 2);
+    inspect(Reg::MAX, u8::MAX);
+    inspect(u16::MAX - 1, u8::MAX);
+}

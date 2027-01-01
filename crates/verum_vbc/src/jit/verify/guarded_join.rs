@@ -387,9 +387,9 @@ impl Contract {
                     continue;
                 }
                 let mut used = false;
-                osr_instr_uses(&i.instr, |u| used |= u == r);
+                let dst = osr_instr_flow(&i.instr, |u| used |= u == r);
                 if used
-                    || osr_instr_def(&i.instr) == Some(r)
+                    || dst == Some(r)
                     || matches!(i.instr,I::DropTyped{src,..} if src==r)
                 {
                     return None;
