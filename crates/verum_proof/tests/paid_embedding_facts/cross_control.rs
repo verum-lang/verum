@@ -20,7 +20,7 @@ fn choice(e: cross::Evidence<'_>, index: usize) -> [u8; 32] {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Change {
+pub(super) enum Change {
     Nothing,
     AnotherChoice,
     StaleTrace,
@@ -43,7 +43,6 @@ fn recorded(
     end: End,
     change: Change,
 ) -> Result<(), ErrAt> {
-    let start = FACT.len() + 1 + QUERY.len();
     let context = suffix::Context {
         owner: "long",
         pin: OFFER,
@@ -53,17 +52,34 @@ fn recorded(
         question_start: FACT.len() + 1,
         synthesize: false,
     };
+    let got = checked_record(frozen, registration_pin, context, raw, n, end, change)?;
+    assert!(matches!(got, Record::Copy {
+        slot:2, query, anchor, source, value:"a", ..
+    } if query==s(9,12) && anchor==s(7,10) && source==s(0,1)));
+    Ok(())
+}
+
+pub(super) fn checked_record<'a>(
+    frozen: Frozen<'a>,
+    registration_pin: [u8; 32],
+    context: suffix::Context<'_>,
+    raw: Option<&str>,
+    n: usize,
+    end: End,
+    change: Change,
+) -> Result<Record<'a>, ErrAt> {
+    let start = context.question_start + context.question.len();
     let reply = Reply {
-        pin: OFFER,
-        probe: PROBE,
+        pin: context.pin,
+        probe: context.probe,
         raw,
     };
     let mut events = [
         Event::Publish {
-            pin: OFFER,
-            probe: PROBE,
+            pin: context.pin,
+            probe: context.probe,
         },
-        Event::Ack { pin: OFFER },
+        Event::Ack { pin: context.pin },
         Event::Read(reply),
         Event::Record(reply),
     ];
@@ -77,17 +93,22 @@ fn recorded(
         });
     }
     let gap = if change == Change::Shift { "\t" } else { " " };
-    let source = format!("{FACT}{gap}{QUERY}{}", raw.unwrap_or(""));
-    let observed = (n == 4).then(|| sha((OFFER, PROBE, raw)));
+    let source = format!(
+        "{}{gap}{}{}",
+        context.fact,
+        context.question,
+        raw.unwrap_or("")
+    );
+    let observed = (n == 4).then(|| sha((context.pin, context.probe, raw)));
     let source_pin = observed.map(|hash| {
         let hex = blake3::Hash::from_bytes(hash).to_hex();
         sha((
             "gst.paid-source/1",
             hex.as_str(),
-            "long",
+            context.owner,
             &source,
             context.question_start,
-            false,
+            context.synthesize,
         ))
     });
     let record = if n != 4 {
@@ -135,7 +156,7 @@ fn recorded(
         life::trace_digest(approval, trace).unwrap()
     };
     let receipt = control::receipt(registration_pin, trace_blake3);
-    let got = frozen.observe(
+    frozen.observe(
         receipt,
         life::Approval {
             suffix: approval,
@@ -143,20 +164,12 @@ fn recorded(
         },
         evidence,
         trace,
-    )?;
-    assert!(matches!(got, Record::Copy {
-        slot:2, query, anchor, source, value:"a", ..
-    } if query==s(9,12) && anchor==s(7,10) && source==s(0,1)));
-    Ok(())
+    )
 }
 
-fn exercise(
+pub(super) fn with_scene(
     program: usize,
-    raw: Option<&str>,
-    n: usize,
-    end: End,
-    change: Change,
-    expected: Result<(), ErrAt>,
+    check: impl FnOnce(cross::Goal<'_>, Submission<'_>, cross::Evidence<'_>),
 ) {
     run(program, false, false, false, |_, mut goal, item, proof| {
         // Both rules now apply. Edge 0 reaches B and offset -2 reaches C.
@@ -191,6 +204,19 @@ fn exercise(
         e.joint.pin = verum_proof::paid_embedding_joint::pin(e.joint.facts.pin);
         e.ledger.pin = cross::pin(choice(e, program), e.joint.pin);
         e.ledger.records = &log;
+        check(goal, item, e);
+    });
+}
+
+fn exercise(
+    program: usize,
+    raw: Option<&str>,
+    n: usize,
+    end: End,
+    change: Change,
+    expected: Result<(), ErrAt>,
+) {
+    with_scene(program, |goal, item, e| {
         let reg = Registration {
             choice: choice(e, program),
             joint: e.joint.pin,

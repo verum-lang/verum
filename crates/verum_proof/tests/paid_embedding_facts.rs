@@ -551,3 +551,9 @@ mod cross {
 
 #[path = "paid_embedding_facts/cross_control.rs"]
 mod cross_control;
+
+#[path = "paid_embedding_facts/cross_continuation.rs"]
+mod cross_continuation;
+
+#[path = "paid_embedding_facts/cross_active.rs"]
+mod cross_active;
