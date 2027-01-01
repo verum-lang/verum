@@ -1904,6 +1904,83 @@ fn reader_edge_respects_arm_accounting_versions_and_late_guards() {
     assert_slots(s, &expected);
 }
 
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn reader_edge_rejects_a_dead_nan_and_a_late_budget_stop_before_retirement() {
+    use crate::instruction::{CompareOp, UnaryFloatOp};
+    use crate::interpreter::dispatch_table::handlers::borrowed_receiver;
+    let sequence = [
+        I::UnaryF {
+            op: UnaryFloatOp::Abs,
+            dst: Reg(12),
+            src: Reg(2),
+        },
+        I::UnaryF {
+            op: UnaryFloatOp::Neg,
+            dst: Reg(12),
+            src: Reg(2),
+        },
+        I::DropTyped {
+            src: Reg(12),
+            type_ref: TypeRef::Concrete(TypeId::FLOAT),
+        },
+        I::CmpF {
+            op: CompareOp::Eq,
+            dst: Reg(9),
+            a: Reg(2),
+            b: Reg(2),
+        },
+        I::JmpIf {
+            cond: Reg(9),
+            offset: 2,
+        },
+        I::Ret { value: Reg(2) },
+        I::LoadUnit { dst: Reg(9) },
+        I::Ref {
+            dst: Reg(17),
+            src: Reg(0),
+        },
+        I::Ret { value: Reg(2) },
+    ];
+    let mut vm = frame(&sequence);
+    let s = &mut vm.state;
+    s.config.max_instructions = 0;
+    s.set_reg(Reg(2), Value::from_f64(3.0));
+    s.set_reg(Reg(12), Value::from_f64(77.0));
+    let mut next = 0;
+    for _ in 0..7 {
+        decode_instruction(&s.module.bytecode, &mut next).unwrap();
+    }
+    let edge = super::ReaderEdge::link(&s.module, ID, 0, Reg(0), &[(Reg(2), 1)], (next as u32, 1))
+        .unwrap();
+    assert!(edge.pair_gate(&s.module).is_some());
+    let reference = borrowed_receiver(s, Reg(0)).unwrap().reference;
+    let bits = |f: f64| f.to_bits() as i64;
+    // Input, overwritten Abs, retired Neg, Unit and the condition.
+    let words = [bits(3.), bits(3.), bits(-3.), 0, 1];
+    let generation = s.registers.get_generation_epoch(12);
+    let before = slots(s);
+    let mut invalid = words;
+    invalid[1] = bits(f64::NAN);
+    for (count, raw) in [(1, invalid), (u64::MAX - 5, words)] {
+        s.global_instruction_count = count;
+        assert!(
+            edge.commit_values(s, ID, Reg(0), reference, Some(&raw))
+                .is_none()
+        );
+        assert_eq!((s.pc(), s.global_instruction_count), (0, count));
+        assert_eq!(s.registers.get_generation_epoch(12), generation);
+        assert_slots(s, &before);
+    }
+    s.global_instruction_count = 1;
+    edge.commit_values(s, ID, Reg(0), reference, Some(&words))
+        .unwrap();
+    assert_eq!((s.pc(), s.global_instruction_count), (next as u32, 7));
+    assert_eq!(s.registers.get_generation(12), generation.0 + 1);
+    assert_eq!(s.get_reg(Reg(9)), Value::unit());
+    assert_eq!(s.get_reg(Reg(12)), Value::unit());
+}
+
 #[test]
 fn reader_edge_checks_all_destinations_once_and_preserves_publication_order() {
     use crate::interpreter::dispatch_table::handlers::borrowed_receiver;

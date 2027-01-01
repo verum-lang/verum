@@ -1146,11 +1146,20 @@ fn reader_edge_late_fault_replays_only_the_unpaid_ref() {
 
 #[test]
 fn float_edge_commits_before_the_second_reader_replays_its_fault() {
+    check_float_edge_fault(false);
+}
+
+#[test]
+fn float_edge_retires_old_versions_and_publishes_the_arm_before_b_faults() {
+    check_float_edge_fault(true);
+}
+
+fn check_float_edge_fault(reuse: bool) {
     use super::tests::group;
     use crate::{
         TypeRef,
         bytecode::{decode_instruction, encode_instructions_with_fixup},
-        instruction::CompareOp,
+        instruction::{CompareOp, UnaryFloatOp},
         interpreter::dispatch_loop_table,
         jit::borrowed_run::execute,
         module::Constant,
@@ -1184,6 +1193,43 @@ fn float_edge_commits_before_the_second_reader_replays_its_fault() {
         },
         I::Ret { value: Reg(5) },
     ]);
+    if reuse {
+        // Preserve an alias across a retirement and reuse the same physical
+        // register twice. The late Unit assignment must leave -0 in R10.
+        let prefix = [
+            I::UnaryF {
+                op: UnaryFloatOp::Neg,
+                dst: Reg(8),
+                src: Reg(4),
+            },
+            I::Mov {
+                dst: Reg(9),
+                src: Reg(8),
+            },
+            I::UnaryF {
+                op: UnaryFloatOp::Abs,
+                dst: Reg(8),
+                src: Reg(8),
+            },
+            I::DropTyped {
+                src: Reg(8),
+                type_ref: TypeRef::Concrete(TypeId::FLOAT),
+            },
+            I::UnaryF {
+                op: UnaryFloatOp::Neg,
+                dst: Reg(8),
+                src: Reg(6),
+            },
+            I::Mov {
+                dst: Reg(10),
+                src: Reg(8),
+            },
+        ];
+        for (index, op) in prefix.into_iter().enumerate() {
+            ops.insert(6 + index, op);
+        }
+        ops.push(I::LoadUnit { dst: Reg(8) });
+    }
     ops.extend(group(WRAPPER, Reg(5)));
     ops.push(I::Ret { value: Reg(5) });
     let mut m = division_module(&ops);
@@ -1252,18 +1298,27 @@ fn float_edge_commits_before_the_second_reader_replays_its_fault() {
     };
     #[cfg(target_arch = "aarch64")]
     let initial = attempts(s);
+    let generation = s.registers.get_generation(base + 8);
     let charged = s.global_instruction_count;
     assert!(s.in_test_dispatch(|s| execute(s, ROOT, first).unwrap()));
     // A's Ref was already paid. Three more wire steps in A's window
-    // and three scalar steps commit. The next Ref is still unpaid.
+    // and three scalar steps commit. Reuse adds six prefix steps and
+    // a late assignment. The next Ref is still unpaid.
     assert_eq!(s.pc(), second);
-    assert_eq!(s.global_instruction_count, charged + 6);
+    let expected = charged + if reuse { 13 } else { 6 };
+    assert_eq!(s.global_instruction_count, expected);
     assert_eq!(s.stats.cbgr_stats.tier0_refs, before + 1);
     let committed = |s: &crate::interpreter::InterpreterState| {
         let get = |reg| s.registers.get(base, Reg(reg));
         assert_eq!(get(4).bits(), Value::from_f64(1.0).bits());
         assert_eq!(get(7).bits(), Value::from_bool(true).bits());
         assert_eq!(get(5).try_as_i64(), Some(73));
+        if reuse {
+            assert_eq!(get(8).bits(), Value::unit().bits());
+            assert_eq!(get(9).bits(), (-1.0_f64).to_bits());
+            assert_eq!(get(10).bits(), (-0.0_f64).to_bits());
+            assert_eq!(s.registers.get_generation(base + 8), generation + 1);
+        }
     };
     #[cfg(target_arch = "aarch64")]
     assert_eq!(attempts(s), initial + 1);
@@ -2127,6 +2182,81 @@ fn float_reader_checks_the_third_view_only_on_the_taken_edge() {
 }
 
 #[test]
+fn reader_pair_proves_intervening_writes_against_the_live_list() {
+    use crate::jit::borrowed_run::execute;
+
+    if !host_supports_native_jit() {
+        return;
+    }
+    let (bytes, pcs) = float_suffix_image();
+    let mut vm = machine(&bytes, JitPolicy::AllowNative);
+    for x in [1.5, 2.5, 3.5] {
+        let arg = float_suffix_owner(&mut vm, x, 2);
+        assert_eq!(
+            vm.execute_function_with_args(ROOT, &[arg])
+                .unwrap()
+                .as_f64(),
+            x + 5.0
+        );
+    }
+    let input = float_suffix_owner(&mut vm, 6.5, 2);
+    let s = &mut vm.state;
+    let width = s.module.get_function(ROOT).unwrap().register_count;
+    s.call_stack.push_frame(ROOT, width, 0, Reg(0)).unwrap();
+    s.registers.push_frame(width);
+    s.call_stack
+        .current_mut()
+        .unwrap()
+        .parameter_convention_checked = true;
+    s.set_reg(Reg(0), input);
+    for (slot, stop, steps, loans) in [
+        (9, 13, 10, 2), // independent list
+        (4, 1, 0, 0),   // A result
+        (6, 5, 3, 1),   // intervening LoadK
+        (7, 5, 3, 1),   // intervening CmpF
+        (5, 9, 6, 1),   // B result
+        (9, 13, 10, 2), // no cached refusal
+    ] {
+        for r in [4, 5, 6, 7, 9] {
+            s.set_reg(Reg(r), Value::unit());
+        }
+        s.set_pc(pcs[1]);
+        let count = s.global_instruction_count;
+        let refs = s.stats.cbgr_stats.tier0_refs;
+        #[cfg(target_arch = "aarch64")]
+        let attempts = |s: &crate::interpreter::InterpreterState| {
+            let group = s
+                .baseline_jit()
+                .unwrap()
+                .borrowed_group(ROOT, pcs[1])
+                .unwrap();
+            (group.paired_attempts(), group.suffix_attempts())
+        };
+        #[cfg(target_arch = "aarch64")]
+        let before = attempts(s);
+        s.in_test_dispatch(|s| {
+            s.with_sealed_test_list(Reg(slot), |s| {
+                assert_eq!(execute(s, ROOT, pcs[1]).unwrap(), stop != 1);
+            })
+        });
+        assert_eq!(s.pc(), pcs[stop], "owner R{slot}");
+        assert_eq!(s.global_instruction_count - count, steps);
+        assert_eq!(s.stats.cbgr_stats.tier0_refs - refs, loans);
+        #[cfg(target_arch = "aarch64")]
+        {
+            let admitted = u64::from(slot == 9);
+            assert_eq!(attempts(s), (before.0 + admitted, before.1 + admitted));
+        }
+        if stop >= 5 {
+            assert_eq!(s.get_reg(Reg(4)).as_f64(), 6.5);
+        }
+        if stop == 13 {
+            assert_eq!(s.get_reg(Reg(5)).as_f64(), 11.5);
+        }
+    }
+}
+
+#[test]
 fn warm_float_edge_obeys_the_same_live_stops_as_disabled_dispatch() {
     use super::tests::TEMP;
     use crate::interpreter::dispatch_loop_table;
@@ -2187,6 +2317,69 @@ fn warm_float_edge_obeys_the_same_live_stops_as_disabled_dispatch() {
             slots
         };
         assert_eq!(snapshot(&mut fast), snapshot(&mut slow), "budget {budget}");
+    }
+}
+
+#[test]
+fn first_reader_deopt_replays_the_parent_then_reenters_the_warm_pair() {
+    if !host_supports_native_jit() {
+        return;
+    }
+    let (bytes, pcs) = float_suffix_image();
+    let mut fast = machine(&bytes, JitPolicy::AllowNative);
+    let mut slow = machine(&bytes, JitPolicy::Disabled);
+    for x in [1.5, 2.5, 3.5] {
+        let input = float_suffix_owner(&mut fast, x, 2);
+        let value = fast.execute_function_with_args(ROOT, &[input]).unwrap();
+        assert_eq!(value.as_f64(), x + 5.0);
+    }
+
+    // Both views of A are valid. Its GetE rejects a boxed quiet NaN
+    // before the native predicate. Tier 0 must preserve the payload and
+    // take the false arm, even with a too-short array behind B.
+    let nan = f64::from_bits(0x7fff_0000_0000_0042);
+    assert!(
+        [nan, -nan]
+            .into_iter()
+            .all(|x| Value::from_f64(x).is_nan_float())
+    );
+    assert!(
+        fast.state
+            .baseline_jit()
+            .unwrap()
+            .borrowed_group(ROOT, pcs[1])
+            .is_some()
+    );
+    #[cfg(target_arch = "aarch64")]
+    let progress = |vm: &Interpreter| {
+        let cache = vm.state.baseline_jit().unwrap();
+        let group = cache.borrowed_group(ROOT, pcs[1]).unwrap();
+        (group.paired_attempts(), group.suffix_attempts())
+    };
+    for x in [nan, 6.5, -nan, 8.5] {
+        let taken = u64::from(!x.is_nan());
+        let run = |vm: &mut Interpreter| {
+            let input = float_suffix_owner(vm, x, 1 + taken as usize);
+            let refs = vm.state.stats.cbgr_stats.tier0_refs;
+            let result = vm.execute_function_with_args(ROOT, &[input]).unwrap();
+            assert!(vm.state.call_stack.is_empty());
+            assert_eq!(vm.state.stats.cbgr_stats.tier0_refs - refs, 1 + taken);
+            result.bits()
+        };
+        let expected = run(&mut slow);
+        assert_eq!(
+            expected,
+            Value::from_f64(if x.is_nan() { x } else { x + 5.0 }).bits()
+        );
+        let cache = fast.state.baseline_jit().unwrap();
+        let returned = cache.live_frame_exits().returned;
+        #[cfg(target_arch = "aarch64")]
+        let before = progress(&fast);
+        assert_eq!(run(&mut fast), expected);
+        let cache = fast.state.baseline_jit().unwrap();
+        assert_eq!(cache.live_frame_exits().returned - returned, 2 * taken);
+        #[cfg(target_arch = "aarch64")]
+        assert_eq!(progress(&fast), (before.0 + 1, before.1 + taken));
     }
 }
 

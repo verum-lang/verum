@@ -76,6 +76,63 @@ fn sealed_reader_group_must_be_disjoint_from_every_live_entry() {
     assert!(ledger.departing(1));
 }
 
+// Use real allocations and generations. Only the static owner-slot proof
+// is supplied by this fixture. No destructor or release is requested.
+impl super::InterpreterState {
+    pub(crate) fn with_sealed_test_list(
+        &mut self,
+        output: super::Reg,
+        run: impl FnOnce(&mut Self),
+    ) {
+        use super::{Allocation, DetachedSlots, LastBuffer, Value, slot_generation};
+        use crate::TypeId;
+        let caller = self.call_stack.current().unwrap().function;
+        let backing = self.heap.alloc_array(TypeId::LIST, 1).unwrap();
+        let fields = [
+            Value::from_i64(0),
+            Value::from_i64(1),
+            Value::from_ptr(backing.as_ptr()),
+        ];
+        let head = self
+            .heap
+            .alloc_with_init(TypeId::LIST, size_of_val(&fields), |bytes| {
+                for (slot, value) in bytes.chunks_exact_mut(8).zip(fields) {
+                    slot.copy_from_slice(&value.bits().to_ne_bytes());
+                }
+            })
+            .unwrap();
+        let value = Value::from_ptr(head.as_ptr());
+        self.set_reg(output, value);
+        let generation = slot_generation(self, 0, output).unwrap();
+        let mut slots = DetachedSlots::from_table(1u64 << output.0, output).unwrap();
+        slots.requires_entry = true;
+        let grant = LastBuffer {
+            caller,
+            output,
+            generation,
+            slots,
+            owner: Allocation::issued(&head),
+            buffer: Allocation::issued(&backing),
+            capacity: 1,
+            count: 0,
+            exports: None,
+        }
+        .transfer(self, value)
+        .unwrap();
+        let locals = &mut self.transient.local_lists;
+        locals.closed = Some(caller);
+        locals.detach.reserve(grant).unwrap();
+        assert!(!locals.permits_direct_return(1, None));
+        run(self);
+        assert_eq!(self.get_reg(output).bits(), value.bits());
+        assert_eq!(slot_generation(self, 0, output), Some(generation));
+        let [entry] = self.transient.local_lists.detach.entries.as_slice() else {
+            panic!("expected the sealed entry to survive")
+        };
+        assert!(entry.header(self, value, 0).is_some());
+    }
+}
+
 #[test]
 fn last_reader_only_shared_views_and_no_physical_exports() {
     use crate::{

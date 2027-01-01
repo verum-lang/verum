@@ -137,7 +137,13 @@ impl Paired {
     ) -> Maybe<(&'a handlers::ReaderEdge, &'a Group)> {
         let edge = a.edge.as_deref()?;
         let next = body.native_at(edge.next_pc, edge.next_index)?;
-        let high = edge.native_due(state, first.charged.checked_add(NATIVE_FUEL)?)?;
+        let high = edge.native_due(
+            state,
+            caller,
+            a.receiver,
+            first.reference,
+            first.charged.checked_add(NATIVE_FUEL)?,
+        )?;
         next.admit_from(state, caller, inputs, false, high)?;
         Some((edge, next))
     }

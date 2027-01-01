@@ -153,7 +153,7 @@ impl Plan {
         registers: &mut crate::interpreter::RegisterFile,
         base: u32,
         drops: &[Retirement],
-        values: &[Value; VALUES],
+        value: impl Fn(Id) -> Value,
     ) {
         // A trivial retirement changes the generation even if a later
         // write replaces Unit. No references to this frame can be followed
@@ -162,7 +162,7 @@ impl Plan {
             cbgr::retire_register(registers, base, reg);
         }
         for &(dst, id) in &self.outputs {
-            registers.set(base, dst, values[usize::from(id)]);
+            registers.set(base, dst, value(id));
         }
     }
 }
@@ -606,7 +606,11 @@ pub(super) fn run(
         }
         let flow = &state.transient.indexed_reads.graphs[index];
         let block = &flow.blocks[at];
-        block.plan.publish_frame(&mut state.registers, base, &block.drops, &values);
+        block
+            .plan
+            .publish_frame(&mut state.registers, base, &block.drops, |id| {
+                values[usize::from(id)]
+            });
         state.global_instruction_count = due;
         #[cfg(any(feature = "heap_census", feature = "dispatch_samples"))]
         if block.plan.stores != 0 {

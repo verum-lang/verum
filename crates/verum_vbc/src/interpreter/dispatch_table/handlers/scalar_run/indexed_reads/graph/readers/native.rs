@@ -81,13 +81,15 @@ impl ReaderEdge {
             suffix: false,
         })
     }
-    // An active local owner may require a proof specific to one PC.
-    pub(crate) fn native_due(&self, state: &InterpreterState, high: u64) -> Maybe<u64> {
-        if !state
-            .transient
-            .local_lists
-            .permits_direct_return(state.call_stack.depth(), None)
-            || state.config.typed_copy_limits.max_work == 0
+    pub(crate) fn native_due(
+        &self,
+        state: &InterpreterState,
+        caller: FunctionId,
+        receiver: Reg,
+        reference: Value,
+        high: u64,
+    ) -> Maybe<u64> {
+        if state.config.typed_copy_limits.max_work == 0
             || state.config.trace_enabled
             || state.turn_yielded
             || self.plan.values.iter().any(|node| {
@@ -97,46 +99,61 @@ impl ReaderEdge {
         {
             return None;
         }
+        // The two reader grants omit the intervening scalar writes. Check
+        // their full union now and again at publication after A commits.
+        self.checked_arm(|writes| can_commit_readers(state, caller, receiver, writes, reference))?;
         high.checked_add(u64::from(self.plan.steps) + u64::from(self.steps))
     }
 
-    // Every word represents one version in the original graph. Consume
-    // only on the taken path, after the first result was published.
-    pub(super) fn read_native(
-        &self,
+    // Check every word before any publication, even if its version was
+    // overwritten. Only the scratch and the immutable plan escape this check.
+    pub(super) fn read_native<'a>(
+        &'a self,
         state: &InterpreterState,
-        words: &[i64],
-        values: &mut [Value; VALUES],
-    ) -> Maybe<()> {
-        if words.len() != self.plan.values.len() {
+        words: &'a [i64],
+    ) -> Maybe<NativeValues<'a>> {
+        let nodes = self.plan.values.as_slice();
+        if words.len() != nodes.len() {
             return None;
         }
-        for (i, (&node, &raw)) in self.plan.values.iter().zip(words).enumerate() {
-            values[i] = match node {
-                ValueDef::Unit if raw == 0 => Value::unit(),
-                ValueDef::FloatTest(..) if matches!(raw, 0 | 1) => Value::from_bool(raw != 0),
-                ValueDef::Input(r) if state.get_reg(r).to_bits() == raw as u64 => state.get_reg(r),
-                ValueDef::FloatArithmetic(..) | ValueDef::NumericConstant(_) => {
-                    let f = f64::from_bits(raw as u64);
-                    if f.is_nan() {
-                        return None;
-                    }
-                    Value::from_f64(f)
-                }
+        for (&node, &raw) in nodes.iter().zip(words) {
+            match node {
+                ValueDef::Unit if raw == 0 => {}
+                ValueDef::FloatTest(..) if matches!(raw, 0 | 1) => {}
+                ValueDef::Input(r) if state.get_reg(r).to_bits() == raw as u64 => {}
+                ValueDef::FloatArithmetic(..) | ValueDef::NumericConstant(_)
+                    if !f64::from_bits(raw as u64).is_nan() => {}
                 _ => return None,
             }
         }
+        let lanes = NativeValues { nodes, words };
         #[cfg(debug_assertions)]
         {
             let mut check = [Value::unit(); VALUES];
             self.plan.evaluate(state, &mut check, None, 0, None)?;
-            debug_assert!(
-                check
-                    .iter()
-                    .zip(values.iter())
-                    .all(|(left, right)| left.to_bits() == right.to_bits())
-            );
+            for (i, expected) in check[..words.len()].iter().enumerate() {
+                debug_assert_eq!(expected.to_bits(), lanes.get(i as Id).to_bits());
+            }
         }
-        Some(())
+        Some(lanes)
+    }
+}
+
+pub(super) struct NativeValues<'a> {
+    nodes: &'a [ValueDef],
+    words: &'a [i64],
+}
+
+impl NativeValues<'_> {
+    #[inline]
+    pub(super) fn get(&self, id: Id) -> Value {
+        let i = usize::from(id);
+        match self.nodes[i] {
+            ValueDef::Unit => Value::unit(),
+            ValueDef::FloatTest(..) => Value::from_bool(self.words[i] != 0),
+            // Inputs already match the guest bits. Non-NaN arithmetic and
+            // constants have the same representation in both windows.
+            _ => Value::from_bits(self.words[i] as u64),
+        }
     }
 }

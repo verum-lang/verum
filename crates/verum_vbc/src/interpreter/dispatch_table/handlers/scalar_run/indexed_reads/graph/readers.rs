@@ -212,18 +212,35 @@ impl ReaderEdge {
         }
         let assignments = self
             .checked_arm(|writes| can_commit_readers(state, caller, receiver, writes, reference))?;
-        let mut values = [Value::unit(); VALUES];
-        match _words {
-            #[cfg(target_arch = "aarch64")]
-            Some(words) => self.read_native(state, words, &mut values)?,
-            _ => self.plan.evaluate(state, &mut values, None, 0, None)?,
+        #[cfg(target_arch = "aarch64")]
+        if let Some(words) = _words {
+            let lanes = self.read_native(state, words)?;
+            return self.publish_values(state, assignments, branch, due, |id| lanes.get(id));
         }
-        let condition = values[usize::from(self.test)];
+        let mut values = [Value::unit(); VALUES];
+        self.plan.evaluate(state, &mut values, None, 0, None)?;
+        self.publish_values(state, assignments, branch, due, |id| {
+            values[usize::from(id)]
+        })
+    }
+
+    // The linker retained final destinations, reaching drop sources and
+    // late arm assignments separately. All reads must refer to the same
+    // immutable versions even if the register has already been retired.
+    fn publish_values(
+        &self,
+        state: &mut InterpreterState,
+        assignments: &[(Reg, Id)],
+        branch: u64,
+        due: u64,
+        read: impl Fn(Id) -> Value,
+    ) -> Maybe<()> {
+        let condition = read(self.test);
         if !condition.is_bool() || condition.as_bool() != self.required {
             return None;
         }
         for drop in &self.drops {
-            let value = values[usize::from(drop.source?)];
+            let value = read(drop.source?);
             if !(if drop.float {
                 value.is_float()
             } else {
@@ -232,17 +249,17 @@ impl ReaderEdge {
                 return None;
             }
         }
-        if !may_publish(state, count, due) {
+        if !may_publish(state, state.global_instruction_count, due) {
             return None;
         }
         let base = state.reg_base();
         self.plan
-            .publish_frame(&mut state.registers, base, &self.drops, &values);
+            .publish_frame(&mut state.registers, base, &self.drops, &read);
         state.global_instruction_count = branch;
         state.call_stack.set_pc(self.arm_pc);
         transient::conditional_edge(state, self.plan.resume, self.arm_pc);
         for &(dst, id) in assignments {
-            data_movement::set_constant(state, dst, values[usize::from(id)]);
+            data_movement::set_constant(state, dst, read(id));
         }
         state.global_instruction_count = due;
         state.call_stack.set_pc(self.next_pc);
