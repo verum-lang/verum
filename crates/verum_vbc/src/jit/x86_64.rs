@@ -512,6 +512,13 @@ impl X86Assembler {
         patch_off
     }
 
+    /// All ordinary children return a u32 status. Upper RAX bits are
+    /// outside the entry ABI, including between two borrowed readers.
+    fn emit_child_failure_branch(&mut self) -> usize {
+        self.extend(&[0x85, 0xC0]); // test eax, eax
+        self.emit_jcc_rel32_placeholder(CC_NE)
+    }
+
     fn patch_rel32(&mut self, patch_off: usize, target_off: usize) {
         let rel = (target_off as i64)
             .checked_sub((patch_off as i64) + 4)
@@ -836,6 +843,8 @@ struct CheckedBound {
 /// guard actually triggers (zero hot-path store cost).
 #[derive(Default)]
 struct X86DeoptFlushState {
+    // Only a failed ordinary child still has an outgoing frame to release.
+    child_frame_bytes: i32,
     gprs: [(u16, u8); 5],
     gprs_len: usize,
     fps: [(u16, u8); 8],
@@ -846,7 +855,10 @@ struct X86DeoptFlushState {
 impl X86DeoptFlushState {
     #[inline]
     fn is_empty(&self) -> bool {
-        self.gprs_len == 0 && self.fps_len == 0 && self.consts.is_empty()
+        self.child_frame_bytes == 0
+            && self.gprs_len == 0
+            && self.fps_len == 0
+            && self.consts.is_empty()
     }
 }
 
@@ -3829,8 +3841,7 @@ fn emit_borrowed_group_for_abi(
         asm.emit_mov_i64(R11, reader.entry_ptr as i64);
         asm.emit_call_reg(R11);
         if index + 1 != readers.len() {
-            asm.extend(&[0x85, 0xC0]); // test eax, eax (status is u32)
-            exits.push(asm.emit_jcc_rel32_placeholder(CC_NE));
+            exits.push(asm.emit_child_failure_branch());
         }
     }
 
@@ -5828,22 +5839,26 @@ pub fn emit_region_for_abi(
                     asm.emit_mov_i64(RAX, nc.entry_ptr as i64);
                     asm.emit_call_reg(RAX);
                     cache.clear();
-                    asm.emit_load_i64(R10, RSP, out_off);
-                    asm.emit_add_imm(RSP, frame_bytes);
+                    // The fuel pointer is RBP-relative even with the outgoing
+                    // frame live. Synchronize before either return path.
                     if sync_fuel {
                         asm.emit_load_i64(R11, RBP, fuel_slot);
                         asm.emit_load_i64(R13, R11, 0);
                     }
-                    // Check status AFTER restoring RSP so any deopt jump reaches the
-                    // balanced epilogue cleanly.
-                    asm.emit_test_rr(RAX, RAX);
-                    let deopt_patch = asm.emit_jcc_rel32_placeholder(CC_NE);
+                    // Only normal return initializes out_off. The failure
+                    // stub restores RSP without reading the output slot.
+                    let deopt_patch = asm.emit_child_failure_branch();
                     deopt_stubs.push(DeoptStub {
                         patch_off: deopt_patch,
                         status: STATUS_DEOPT_TO_TIER0,
                         vbc_pc: item.pc,
-                        flush: X86DeoptFlushState::default(),
+                        flush: X86DeoptFlushState {
+                            child_frame_bytes: frame_bytes,
+                            ..Default::default()
+                        },
                     });
+                    asm.emit_load_i64(R10, RSP, out_off);
+                    asm.emit_add_imm(RSP, frame_bytes);
                     if let Some(phw) = cache.find_promoted_gpr(dst.0) {
                         asm.emit_mov_rr(phw, R10);
                     } else if matches!(
@@ -5940,6 +5955,9 @@ pub fn emit_region_for_abi(
     for stub in deopt_stubs.iter() {
         let stub_pos = asm.pos();
         asm.patch_rel32(stub.patch_off, stub_pos);
+        if stub.flush.child_frame_bytes != 0 {
+            asm.emit_add_imm(RSP, stub.flush.child_frame_bytes);
+        }
         let sidx = super::backend::record_deopt_pc(region, &mut seen, &mut deopt_pcs, stub.vbc_pc);
         // The common liveness pass must preserve every scalar restored at this PC.
         debug_assert!(region.instructions[sidx].in_slot_kinds.iter().enumerate().all(

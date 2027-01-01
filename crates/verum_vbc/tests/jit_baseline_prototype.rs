@@ -1518,9 +1518,33 @@ fn caller_loop_syncs_x23_fuel_across_looping_callee_and_handles_not_opcode() {
     assert_eq!(value, 20);
     assert_eq!(remaining_fuel, 75, "exact transitive fuel accounting across BLR");
 
-    // With tight fuel=10, inner loop exhausts fuel -> outer cleanly deopts at Call PC!
-    let exit = outer.execute(&[], 10).unwrap();
-    assert!(matches!(exit, NativeExit::DeoptToTier0 { .. }));
+    // Locate the actual Call independently of the native PC map and branch fixups.
+    let wire = &m.bytecode[s1 as usize..(s1 + l1) as usize];
+    let mut cursor = 0;
+    let call_pc = loop {
+        let pc = cursor as u32;
+        if matches!(
+            verum_vbc::bytecode::decode_instruction(wire, &mut cursor).unwrap(),
+            I::Call { .. }
+        ) {
+            break pc;
+        }
+    };
+    // Fail inside inner, including a partial run with a nonzero incoming budget.
+    // None of the failed iterations has added a child result to the caller's sum.
+    for (fuel, completed) in [(1, 0), (10, 2), (13, 2)] {
+        let NativeExit::DeoptToTier0 { vbc_pc, regs, remaining_fuel } =
+            outer.execute(&[], fuel).unwrap()
+        else {
+            panic!("expected deopt at outer Call with fuel {fuel}");
+        };
+        assert_eq!((vbc_pc, remaining_fuel), (call_pc, 0));
+        assert_eq!((regs[0], regs[2]), (completed, 4 * completed));
+    }
+    assert_eq!(
+        outer.execute(&[], 25).unwrap(),
+        NativeExit::Returned { value: 20, remaining_fuel: 0 }
+    );
 }
 
 #[cfg(all(

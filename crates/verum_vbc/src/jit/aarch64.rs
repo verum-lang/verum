@@ -150,6 +150,7 @@ enum PatchKind {
     BCond(u32),
     Cbz(u32),
     Cbnz(u32),
+    ChildFailed, // cbnz w0, ... (JitEntryFn returns a u32)
 }
 
 struct Patch {
@@ -167,6 +168,8 @@ struct EpiloguePatch {
 /// guard actually triggers (zero hot-path store cost).
 #[derive(Default)]
 struct DeoptFlushState {
+    // Only a failed ordinary child still has an outgoing frame to release.
+    child_frame_bytes: u32,
     gprs: [(u16, u32); 7],
     gprs_len: usize,
     fps: [(u16, u32); 8],
@@ -177,7 +180,10 @@ struct DeoptFlushState {
 impl DeoptFlushState {
     #[inline]
     fn is_empty(&self) -> bool {
-        self.gprs_len == 0 && self.fps_len == 0 && self.consts.is_empty()
+        self.child_frame_bytes == 0
+            && self.gprs_len == 0
+            && self.fps_len == 0
+            && self.consts.is_empty()
     }
 }
 
@@ -622,7 +628,7 @@ impl AArch64Assembler {
     ) -> Result<u32, JitCompileError> {
         let bits = match kind {
             PatchKind::B | PatchKind::Bl => 26,
-            PatchKind::BCond(_) | PatchKind::Cbz(_) | PatchKind::Cbnz(_) => 19,
+            PatchKind::BCond(_) | PatchKind::Cbz(_) | PatchKind::Cbnz(_) | PatchKind::ChildFailed => 19,
         };
         // Widen both indices before subtracting, including backward edges.
         let delta = target_word as i128 - source_word as i128;
@@ -641,6 +647,7 @@ impl AArch64Assembler {
             PatchKind::BCond(cond) => 0x5400_0000 | (field << 5) | (cond & 0xF),
             PatchKind::Cbz(rt) => 0xB400_0000 | (field << 5) | (rt & 0x1F),
             PatchKind::Cbnz(rt) => 0xB500_0000 | (field << 5) | (rt & 0x1F),
+            PatchKind::ChildFailed => 0x3500_0000 | (field << 5),
         })
     }
 
@@ -691,7 +698,7 @@ pub(super) fn emit_borrowed_group(
         }
     }
     for stop in stops {
-        asm.patch_branch(stop, asm.pos(), &PatchKind::Cbnz(X0))?;
+        asm.patch_branch(stop, asm.pos(), &PatchKind::ChildFailed)?;
     }
     asm.emit_ldp_off(X21, X22, SP, 32);
     asm.emit_ldp_off(X19, X20, SP, 16);
@@ -5146,8 +5153,8 @@ pub(super) fn emit_region(
                     asm.emit_mov_i64(X12, nc.entry_ptr as i64);
                     asm.emit_blr(X12);
                     cache.clear();
-                    asm.emit_ldr_x(X10, SP, out_slot);
-                    asm.emit_add_sp_imm(frame_bytes);
+                    // Both paths need the child's remaining fuel. Only normal
+                    // return initializes out_slot. The cold stub pops its own frame.
                     if sync_fuel {
                         asm.emit_ldr_x(X23, X20, 0);
                     }
@@ -5155,11 +5162,16 @@ pub(super) fn emit_region(
                     asm.emit(0);
                     deopt_stubs.push(DeoptStub {
                         branch_word_index: deopt_idx,
-                        branch_kind: PatchKind::Cbnz(X0),
+                        branch_kind: PatchKind::ChildFailed,
                         status: STATUS_DEOPT_TO_TIER0,
                         vbc_pc: item.pc,
-                        flush: DeoptFlushState::default(),
+                        flush: DeoptFlushState {
+                            child_frame_bytes: frame_bytes,
+                            ..Default::default()
+                        },
                     });
+                    asm.emit_ldr_x(X10, SP, out_slot);
+                    asm.emit_add_sp_imm(frame_bytes);
                     if let Some(phw) = cache.find_promoted_int(dst.0) {
                         asm.emit_mov_reg(phw, X10);
                     } else if let Some(dfw) = cache.find_promoted_float(dst.0) {
@@ -5268,6 +5280,9 @@ pub(super) fn emit_region(
     for stub in deopt_stubs.iter() {
         let stub_pos = asm.pos();
         asm.patch_branch(stub.branch_word_index, stub_pos, &stub.branch_kind)?;
+        if stub.flush.child_frame_bytes != 0 {
+            asm.emit_add_sp_imm(stub.flush.child_frame_bytes);
+        }
         let sidx = super::backend::record_deopt_pc(region, &mut seen, &mut deopt_pcs, stub.vbc_pc);
         // The common liveness pass must preserve every scalar restored at this PC.
         debug_assert!(region.instructions[sidx].in_slot_kinds.iter().enumerate().all(

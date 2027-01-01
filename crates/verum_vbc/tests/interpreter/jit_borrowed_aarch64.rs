@@ -54,7 +54,7 @@ fn borrowed_group_aarch64_preserves_full_offsets_and_exits_from_every_reader() {
         let next = pc + 1;
         if seen < readers.len() {
             let branch = words[next];
-            assert_eq!(branch & 0x7f00_001f, 0x3500_0000); // cbnz w0 or x0
+            assert_eq!(branch & 0xff00_001f, 0x3500_0000); // cbnz w0, status is u32
             assert_eq!(next + ((branch >> 5) & 0x7ffff) as usize, exit);
         } else {
             assert_eq!(next, exit);

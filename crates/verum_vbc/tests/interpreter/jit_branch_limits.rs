@@ -21,6 +21,7 @@ fn every_branch_encoding_rejects_both_signed_overflows() {
         (PatchKind::BCond(9), 19, 5, 0x5400_0009),
         (PatchKind::Cbz(11), 19, 5, 0xB400_000B),
         (PatchKind::Cbnz(13), 19, 5, 0xB500_000D),
+        (PatchKind::ChildFailed, 19, 5, 0x3500_0000),
     ] {
         let span = 1_usize << (bits - 1);
         for (src, dst, field) in [(span, 0, span), (0, span - 1, span - 1), (0, 0, 0)] {
@@ -65,6 +66,10 @@ const CHILD: FunctionId = FunctionId(1);
 const ARITY: u8 = 128;
 
 fn image(calls: usize, child_regs: u16) -> VbcModule {
+    call_image(calls, child_regs, false)
+}
+
+fn call_image(calls: usize, child_regs: u16, backedge: bool) -> VbcModule {
     let mut m = VbcModule::new("jit_branch_limits".into());
     for (id, name, regs) in [
         (CALLER, "caller", u16::from(ARITY) + 1),
@@ -94,6 +99,14 @@ fn image(calls: usize, child_regs: u16) -> VbcModule {
         } else {
             Reg(0)
         };
+        if backedge {
+            body.push(I::JmpCmp {
+                op: crate::instruction::CompareOp::Lt,
+                a: Reg(0),
+                b: Reg(1),
+                offset: -1,
+            });
+        }
         body.push(I::Ret { value });
         f.bytecode_offset = m.bytecode.len() as u32;
         f.bytecode_length = encode_instructions_with_fixup(&body, &mut m.bytecode) as u32;
@@ -124,6 +137,408 @@ fn verify(m: &VbcModule, nc: VerifiedNativeCall) -> Result<VerifiedScalarRegion,
         assert_eq!(id, CHILD);
         CalleeResolution::Native(nc)
     })
+}
+
+// No synthetic target is executed. Check the second call so the recovery PC
+// must identify the caller's actual Call rather than the start of either body.
+#[test]
+fn child_failure_releases_the_outgoing_frame_before_recovering_the_call() {
+    use crate::jit::{X86CallingConv, x86_64};
+
+    let mut layouts = List::new();
+    for tracked in [false, true] {
+        let nc = VerifiedNativeCall {
+            callee_has_backedge: tracked,
+            ..nomination()
+        };
+        let m = call_image(2, nc.callee_reg_count, tracked);
+        let region = verify(&m, nc).unwrap();
+        assert_eq!(region.has_backedge, tracked);
+        let pc = region.instructions[1].pc;
+        assert_ne!(pc, 0);
+        layouts.push((region, pc, u32::from(ARITY) * 8, tracked));
+    }
+    // Lower the same two call sites as the native re-entry test, even
+    // when neither x86 ABI can be executed on this host. The forwarder
+    // only passes the pointer, while the driver owns a local fuel counter.
+    let m = nested_image();
+    for (caller, callee, index, tracked, steps) in [
+        (FORWARD, LEAF, 1, false, 6),
+        (DRIVER, FORWARD, 3, true, 10),
+    ] {
+        let slots = m.get_function(callee).unwrap().register_count;
+        let region = verify_scalar_region_with_callees(&m, caller, &m.typed_facts, false, &mut |id| {
+            assert_eq!(id, callee);
+            CalleeResolution::Native(VerifiedNativeCall {
+                callee_reg_count: slots,
+                callee_has_backedge: true,
+                callee_max_segment_steps: steps,
+                ..nomination()
+            })
+        }).unwrap();
+        assert_eq!(region.has_backedge, tracked);
+        let pc = pcs(&m, caller)[index];
+        assert_eq!(region.instructions[index].pc, pc);
+        layouts.push((region, pc, (u32::from(slots) * 8 + 15) & !15, tracked));
+    }
+    for (region, pc, regs, tracked) in layouts {
+        let arm = emit_aarch64(&region).unwrap();
+        assert!(arm.deopt_pcs.contains(&pc));
+        let words = List::from_iter(
+            arm.code
+                .as_slice()
+                .chunks_exact(4)
+                .map(|b| u32::from_le_bytes(b.try_into().unwrap())),
+        );
+        let words = words.as_slice();
+        let mut pos = words.iter().rposition(|&w| w == 0xd63f_0180).unwrap() + 1; // blr x12
+        if tracked {
+            assert_eq!(words[pos], 0xf940_0297); // ldr x23,[x20]
+            pos += 1;
+        }
+        let branch = words[pos];
+        assert_eq!(branch & !0x00ff_ffe0, 0x3500_0000); // cbnz w0
+        let mut cold = pos + ((branch >> 5) & 0x7ffff) as usize;
+        let pop = 0x9100_03ff | ((regs + 16) << 10);
+        assert_eq!(words[pos + 1], 0xf940_03ea | ((regs / 8) << 10)); // ldr x10,[sp,#regs]
+        assert_eq!(words[pos + 2], pop);
+        assert!(cold > pos + 2);
+        assert_eq!(words[cold], pop);
+        cold += 1;
+        if tracked {
+            assert_eq!(words[cold], 0xf900_0297); // str x23,[x20]
+            cold += 1;
+        }
+        assert_eq!(
+            &words[cold..cold + 3],
+            &[0xd280_000a | (pc << 5), 0xb900_02ca, 0xd280_0060,]
+        ); // mov x10,#pc; str w10,[x22]; mov x0,#3
+
+        for abi in [X86CallingConv::SysV, X86CallingConv::Win64] {
+            let native = x86_64::emit_region_for_abi(&region, false, abi);
+            assert!(native.deopt_pcs.contains(&pc));
+            let code = native.code.as_slice();
+            let (home, fuel, deopt) = match abi {
+                X86CallingConv::SysV => (0, 0xd0, 0xc0),
+                X86CallingConv::Win64 => (48, 0xc0, 0xb0),
+            };
+            let call = [0xb8, 0, 0x10, 0, 0, 0xff, 0xd0]; // mov eax,0x1000; call rax
+            let mut pos = code.windows(call.len()).rposition(|b| b == call).unwrap() + call.len();
+            if tracked {
+                assert_eq!(
+                    &code[pos..pos + 7],
+                    &[0x4c, 0x8b, 0x5d, fuel, 0x4d, 0x8b, 0x2b]
+                );
+                pos += 7;
+            }
+            assert_eq!(&code[pos..pos + 4], &[0x85, 0xc0, 0x0f, 0x85]); // test eax,eax; jne
+            let rel = i32::from_le_bytes(code[pos + 4..pos + 8].try_into().unwrap());
+            let mut cold = pos + 8 + usize::try_from(rel).unwrap();
+            pos += 8;
+            let out = regs + home;
+            if out + 16 <= 127 {
+                // disp8 and sign-extended imm8 for the small frames.
+                assert_eq!(&code[pos..pos + 5], &[0x4c, 0x8b, 0x54, 0x24, out as u8]);
+                assert!(cold >= pos + 9);
+                for release in [pos + 5, cold] {
+                    assert_eq!(&code[release..release + 4], &[0x48, 0x83, 0xc4, (out + 16) as u8]);
+                }
+                cold += 4;
+            } else {
+                assert_eq!(&code[pos..pos + 4], &[0x4c, 0x8b, 0x94, 0x24]); // mov r10,[rsp+disp32]
+                assert_eq!(code[pos + 4..pos + 8], out.to_le_bytes());
+                assert!(cold >= pos + 15);
+                for release in [pos + 8, cold] {
+                    assert_eq!(&code[release..release + 3], &[0x48, 0x81, 0xc4]);
+                    assert_eq!(code[release + 3..release + 7], (out + 16).to_le_bytes());
+                }
+                cold += 7;
+            }
+            if tracked {
+                assert_eq!(
+                    &code[cold..cold + 7],
+                    &[0x4c, 0x8b, 0x5d, fuel, 0x4d, 0x89, 0x2b]
+                );
+                cold += 7;
+            }
+            assert_eq!(
+                &code[cold..cold + 6],
+                &[0x4c, 0x8b, 0x5d, deopt, 0x41, 0xba]
+            );
+            assert_eq!(code[cold + 6..cold + 10], pc.to_le_bytes());
+            assert_eq!(
+                &code[cold + 10..cold + 18],
+                &[0x45, 0x89, 0x13, 0xb8, 3, 0, 0, 0]
+            );
+        }
+    }
+}
+
+const LEAF: FunctionId = FunctionId(0);
+const FORWARD: FunctionId = FunctionId(1);
+const DRIVER: FunctionId = FunctionId(2);
+
+// The middle frame has no local backedge. It forwards the same fuel
+// pointer and overwrites an argument only after a successful child call.
+// Its odd number of slots also exercises rounding of the outgoing frame.
+fn nested_image() -> VbcModule {
+    use crate::instruction::{BinaryIntOp, CompareOp, UnaryIntOp};
+
+    let mut m = VbcModule::new("child_returns".into());
+    let mut add = |id, name: &str, regs, body: &[I]| {
+        let mut f = FunctionDescriptor::new(m.intern_string(name));
+        f.id = id;
+        f.register_count = regs;
+        for param in ["n", "divisor"] {
+            f.params.push(ParamDescriptor {
+                name: m.intern_string(param),
+                type_ref: TypeRef::Concrete(TypeId::INT),
+                ..Default::default()
+            });
+        }
+        f.return_type = TypeRef::Concrete(TypeId::INT);
+        f.bytecode_offset = m.bytecode.len() as u32;
+        f.bytecode_length = encode_instructions_with_fixup(body, &mut m.bytecode) as u32;
+        m.add_function(f);
+    };
+    let small = |r, value| I::LoadSmallI { dst: Reg(r), value };
+    let inc = |r| I::UnaryI {
+        op: UnaryIntOp::Inc,
+        dst: Reg(r),
+        src: Reg(r),
+    };
+    let call = |id: FunctionId, r| I::Call {
+        dst: Reg(r),
+        func_id: id.0,
+        args: RegRange::new(Reg(0), 2),
+    };
+    add(
+        LEAF,
+        "leaf",
+        4,
+        &[
+            small(2, 0),
+            I::JmpCmp {
+                op: CompareOp::Ge,
+                a: Reg(2),
+                b: Reg(0),
+                offset: 3,
+            },
+            inc(2),
+            I::Jmp { offset: -2 },
+            I::BinaryI {
+                op: BinaryIntOp::Div,
+                dst: Reg(3),
+                a: Reg(2),
+                b: Reg(1),
+            },
+            I::Ret { value: Reg(3) },
+        ],
+    );
+    add(
+        FORWARD,
+        "forward",
+        5,
+        &[
+            small(2, 17),
+            call(LEAF, 1),
+            I::BinaryI {
+                op: BinaryIntOp::Add,
+                dst: Reg(3),
+                a: Reg(2),
+                b: Reg(1),
+            },
+            I::Ret { value: Reg(3) },
+        ],
+    );
+    add(
+        DRIVER,
+        "driver",
+        5,
+        &[
+            small(2, 2),
+            small(3, 0),
+            small(4, 37),
+            call(FORWARD, 4),
+            inc(3),
+            I::JmpCmp {
+                op: CompareOp::Lt,
+                a: Reg(3),
+                b: Reg(2),
+                offset: -2,
+            },
+            I::Ret { value: Reg(4) },
+        ],
+    );
+    m.header.function_table_count = 3;
+    m.typed_facts = TypedExecutionFacts::derive_for_module(&m);
+    m
+}
+
+// Decode relative PCs from the actual VBC, independently of either emitter.
+fn pcs(m: &VbcModule, id: FunctionId) -> List<u32> {
+    let f = m.get_function(id).unwrap();
+    let start = f.bytecode_offset as usize;
+    let wire = &m.bytecode[start..start + f.bytecode_length as usize];
+    let mut cursor = 0;
+    let mut pcs = List::new();
+    while cursor < wire.len() {
+        pcs.push(cursor as u32);
+        crate::bytecode::decode_instruction(wire, &mut cursor).unwrap();
+    }
+    pcs
+}
+
+#[test]
+fn nested_status_preserves_the_caller_across_failure_and_reentry() {
+    use crate::{
+        interpreter::InterpreterError,
+        jit::{
+            JitCache, NativeExit, execute_tier0_with_args, host_supports_native_jit,
+            resume_typed_in_tier0,
+        },
+    };
+    use std::sync::Arc;
+
+    if !host_supports_native_jit() {
+        return;
+    }
+    let m = Arc::new(nested_image());
+    let driver_pc = pcs(&m, DRIVER)[3];
+    let forward_pc = pcs(&m, FORWARD)[1];
+    let div_pc = pcs(&m, LEAF)[4];
+    assert_ne!(driver_pc, forward_pc);
+    assert_ne!(driver_pc, div_pc);
+    let mut cache = JitCache::new(&m, 3);
+    let expected = execute_tier0_with_args(Arc::clone(&m), DRIVER, &[4, 2]).unwrap();
+    assert_eq!(expected.try_as_i64(), Some(19));
+    assert!(matches!(
+        execute_tier0_with_args(Arc::clone(&m), DRIVER, &[4, 0]),
+        Err(InterpreterError::DivisionByZero)
+    ));
+
+    let outer = cache.get_or_compile(&m, DRIVER).unwrap();
+    assert_eq!(outer.nested_frames, 2);
+    assert_eq!(outer.nested_registers, 9);
+    assert_eq!(outer.slot_kinds_at_pc(driver_pc), &[ScalarSlotKind::Int; 5]);
+    let ok = |fuel| NativeExit::Returned {
+        value: 19,
+        remaining_fuel: fuel,
+    };
+    assert_eq!(outer.execute(&[4, 2], 15).unwrap(), ok(6));
+    // The caller's taken branch targets the same Call as a child failure.
+    // At fuel 4 the first child has already returned and the parent stops.
+    let NativeExit::FuelExhausted { vbc_pc, regs } = outer.execute(&[4, 2], 4).unwrap() else {
+        panic!("expected caller backedge");
+    };
+    assert_eq!(vbc_pc, driver_pc);
+    assert_eq!(regs.as_slice(), &[4, 2, 2, 1, 19]);
+    for (divisor, fuel, remaining, iterations, previous) in [
+        (0, 15, 11, 0, 37), // division guard after four child backedges
+        (2, 2, 0, 0, 37),   // first child out of fuel
+        (2, 6, 0, 1, 19),   // second child out of fuel
+    ] {
+        let NativeExit::DeoptToTier0 {
+            vbc_pc,
+            regs,
+            remaining_fuel,
+        } = outer.execute(&[4, divisor], fuel).unwrap()
+        else {
+            panic!("expected failed child at fuel {fuel}");
+        };
+        assert_eq!((vbc_pc, remaining_fuel), (driver_pc, remaining));
+        assert_eq!(regs.as_slice(), &[4, divisor, 2, iterations, previous]);
+        let resumed = resume_typed_in_tier0(
+            Arc::clone(&m),
+            DRIVER,
+            vbc_pc,
+            regs.as_slice(),
+            outer.slot_kinds_at_pc(vbc_pc),
+        );
+        if divisor == 0 {
+            assert!(matches!(resumed, Err(InterpreterError::DivisionByZero)));
+        } else {
+            assert_eq!(resumed.unwrap().bits(), expected.bits());
+        }
+        assert_eq!(outer.execute(&[4, 2], 9).unwrap(), ok(0));
+    }
+
+    let middle = cache.get_or_compile(&m, FORWARD).unwrap();
+    assert!(
+        middle.has_backedge(),
+        "transitive fuel must reach the driver"
+    );
+    let NativeExit::DeoptToTier0 {
+        vbc_pc,
+        regs,
+        remaining_fuel,
+    } = middle.execute(&[4, 0], 15).unwrap()
+    else {
+        panic!("expected failed leaf");
+    };
+    assert_eq!((vbc_pc, remaining_fuel), (forward_pc, 11));
+    assert_eq!(&regs.as_slice()[..3], &[4, 0, 17]);
+    assert_eq!(middle.execute(&[4, 2], 15).unwrap(), ok(11));
+}
+
+#[test]
+fn metered_reentry_keeps_calls_separate_and_retires_only_completed_steps() {
+    use crate::jit::{JitCache, NativeExit, execute_native_entry, host_supports_native_jit};
+    use std::sync::Arc;
+
+    if !host_supports_native_jit() {
+        return;
+    }
+    let m = Arc::new(nested_image());
+    let mut cache = JitCache::new(&m, 3);
+    assert_eq!(cache.get_or_compile(&m, DRIVER).unwrap().nested_frames, 2);
+    cache.select_metering(true);
+    assert!(cache.get_or_compile(&m, DRIVER).is_none());
+    assert!(cache.get_or_compile(&m, FORWARD).is_none());
+    let leaf = cache.get_or_compile(&m, LEAF).unwrap();
+    let pc = pcs(&m, LEAF);
+    let run = |divisor, fuel, expected| {
+        let mut retired = 0;
+        let exit = execute_native_entry(
+            leaf.entry_ptr(),
+            2,
+            leaf.register_count(),
+            &[4, divisor],
+            &[],
+            fuel,
+            &mut retired,
+        )
+        .unwrap();
+        assert_eq!(retired, expected);
+        exit
+    };
+    // One initialization + four triples (test, increment, jump).
+    let NativeExit::FuelExhausted { vbc_pc, regs } = run(2, 3, 13) else {
+        panic!("expected leaf backedge");
+    };
+    assert_eq!((vbc_pc, regs[2]), (pc[1], 4));
+    // The final test retires, but a failing Div stays at its own PC.
+    let NativeExit::DivisionByZero { vbc_pc, regs } = run(0, 4, 14) else {
+        panic!("expected division guard");
+    };
+    assert_eq!((vbc_pc, regs[2]), (pc[4], 4));
+    assert_eq!(
+        run(2, 4, 16),
+        NativeExit::Returned {
+            value: 2,
+            remaining_fuel: 0
+        }
+    );
+    cache.select_metering(false);
+    let outer = cache.get_or_compile(&m, DRIVER).unwrap();
+    assert_eq!(outer.nested_frames, 2);
+    assert_eq!(
+        outer.execute(&[4, 2], 9).unwrap(),
+        NativeExit::Returned {
+            value: 19,
+            remaining_fuel: 0
+        }
+    );
 }
 
 #[test]
