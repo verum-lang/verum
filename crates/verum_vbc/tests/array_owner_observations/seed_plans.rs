@@ -89,6 +89,101 @@ fn rebinding_an_identical_site_drops_the_plan_but_keeps_exported_backings() {
 }
 
 #[test]
+fn changing_one_opcode_through_make_mut_cannot_reuse_a_warm_fill() {
+    use std::sync::Arc;
+    use verum_vbc::{bytecode::decode_instruction, instruction::Opcode};
+
+    for mut vm in module_machines(body(0)).into_iter().skip(1) {
+        vm.state.config.jit_policy = JitPolicy::Disabled;
+        vm.state.config.timeout_ms = 0;
+        vm.state.config.max_instructions = 0;
+        let original = call(&mut vm, 49);
+        let elided = vm.state.heap.stats().elided_allocs;
+        assert_eq!(elided, 2);
+        let id = Arc::as_ptr(&vm.state.module);
+        let code = &vm.state.module.bytecode;
+        let mut pc = vm.state.module.get_function(ID).unwrap().bytecode_offset as usize;
+        assert!(matches!(
+            decode_instruction(code, &mut pc).unwrap(),
+            I::NewList { dst: ARRAY, .. }
+        ));
+        let site = pc;
+        assert!(matches!(
+            decode_instruction(code, &mut pc).unwrap(),
+            I::LoadI {
+                dst: Reg(4),
+                value: 0
+            }
+        ));
+        // Zero and r0 share the same wire operand. Keep every PC and
+        // descriptor unchanged. Hold no second strong Arc in this test.
+        Arc::make_mut(&mut vm.state.module).bytecode[site] = Opcode::Mov.to_byte();
+        assert_ne!(Arc::as_ptr(&vm.state.module), id);
+        let mut changed_pc = site;
+        assert!(matches!(
+            decode_instruction(&vm.state.module.bytecode, &mut changed_pc).unwrap(),
+            I::Mov {
+                dst: Reg(4),
+                src: Reg(0)
+            }
+        ));
+        assert_eq!(changed_pc, pc);
+        let changed = call(&mut vm, 49);
+        let changed_limit = call(&mut vm, 17);
+        Arc::make_mut(&mut vm.state.module).bytecode[site] = Opcode::LoadI.to_byte();
+        let restored = call(&mut vm, 49);
+        assert_eq!(vm.state.heap.stats().elided_allocs, elided);
+        for (data, count, word) in [
+            (original, 49, 0),
+            (changed, 49, 49),
+            (changed_limit, 17, 17),
+            (restored, 49, 0),
+        ] {
+            let buffer = vm.state.heap.get_object(data).expect("exported backing");
+            let bytes = &buffer.data_slice()[..count * size_of::<Value>()];
+            for slot in bytes.chunks_exact(size_of::<Value>()) {
+                assert_eq!(slot, Value::from_i64(word).to_bits().to_ne_bytes());
+            }
+        }
+    }
+}
+
+#[test]
+fn a_nested_host_entry_cannot_publish_the_outer_frames_warm_fill() {
+    for mut vm in module_machines(body(73)).into_iter().skip(1) {
+        let old = warm(&mut vm);
+        let start = vm.state.global_instruction_count;
+        vm.state.config.max_instructions = start;
+        let limit = Value::from_i64(49);
+        assert!(matches!(
+            vm.execute_function_with_args(ID, &[limit]),
+            Err(InterpreterError::InstructionLimitExceeded { count, .. }) if count == start + 1
+        ));
+        assert_eq!(vm.state.call_stack.depth(), 1);
+        assert_eq!(vm.state.pc(), 0);
+        vm.state.config.max_instructions = 0;
+        vm.state.global_instruction_count = start;
+        let before = vm.state.heap.stats().elided_allocs;
+        let inner = call(&mut vm, 17);
+        assert_eq!(vm.state.call_stack.depth(), 1);
+        assert_eq!(vm.state.pc(), 0);
+        assert_eq!(vm.state.heap.stats().elided_allocs, before);
+
+        // A nested host call returns into the suspended frame's r0.
+        // Restore its bound before ordinary top-level dispatch resumes.
+        vm.state.set_reg(Reg(0), limit);
+        let result = dispatch_loop_table(&mut vm.state).unwrap();
+        let outer = result.try_as_i64().unwrap() as *mut u8;
+        assert_eq!(vm.state.call_stack.depth(), 0);
+        assert_eq!(vm.state.heap.stats().elided_allocs - before, 2);
+        assert_ne!(outer, old);
+        assert_contents(&vm, old, 64, 49);
+        assert_contents(&vm, inner, 32, 17);
+        assert_contents(&vm, outer, 64, 49);
+    }
+}
+
+#[test]
 fn a_warm_limit_may_be_negative_indirect_or_expired() {
     for mut vm in module_machines(body(73)).into_iter().skip(1) {
         let first = warm(&mut vm);
