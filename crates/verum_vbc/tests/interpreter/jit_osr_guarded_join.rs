@@ -468,3 +468,166 @@ fn fuel_is_shared_between_backedges_and_written_back_at_the_side_exit() {
         }
     }
 }
+
+#[test]
+fn guarded_views_validate_the_entire_head_and_recheck_each_loan() {
+    use crate::interpreter::dispatch_table::handlers::jit_views::{
+        GuardedViews, resolve_guarded_views, resolve_live_view_table,
+    };
+
+    let mut vm = InterpreterImage::from_linked(image(Case::Shared).0)
+        .unwrap()
+        .instantiate(InterpreterConfig {
+            cbgr_enabled: true,
+            ..Default::default()
+        })
+        .unwrap();
+    let first = vm.alloc_list(&[Value::from_f64(3.0)]).unwrap();
+    let second = vm.alloc_list(&[Value::from_f64(5.0); 2]).unwrap();
+    let s = &mut vm.state;
+    let base = s.call_stack.push_frame(ENTRY, 9, 0, Reg(0)).unwrap();
+    assert_eq!(s.registers.push_frame(9), base);
+    let params = [0u8, 1].map(|view_idx| VerifiedArrayViewParam {
+        param_idx: 3 + u16::from(view_idx),
+        view_idx,
+        kind: verify::ViewKind::DynamicArray {
+            elem: verify::ArrayElemKind::Float,
+        },
+        writable: false,
+    });
+    let mut actual = [JitArrayView::default(); 2];
+    let check = |s: &InterpreterState, out: &mut [JitArrayView], expected| {
+        let mut ordinary = [JitArrayView::default(); 2];
+        let valid = resolve_live_view_table(s, base, &params, &mut ordinary);
+        assert_eq!(resolve_guarded_views(s, base, &params, out), expected);
+        assert_eq!(valid, expected != GuardedViews::Rejected);
+        if valid {
+            for (a, b) in ordinary.iter().zip(out) {
+                assert_eq!((a.data, a.len), (b.data, b.len));
+            }
+        }
+    };
+    s.set_reg(Reg(3), first);
+    s.set_reg(Reg(4), second);
+    check(s, &mut actual, GuardedViews::Joined);
+    assert_eq!((actual[0].len, actual[1].len), (1, 2));
+
+    // Losing the join on the first register must not skip the CBGR
+    // generation guard of the second. No stale table can be reused.
+    s.set_reg(Reg(7), first);
+    s.set_reg(Reg(8), second);
+    let loan = |s: &InterpreterState, r: u32| {
+        Value::cbgr_regref(base + r, s.registers.get_generation(base + r), false)
+    };
+    s.set_reg(Reg(3), loan(s, 7));
+    s.set_reg(Reg(4), loan(s, 8));
+    check(s, &mut actual, GuardedViews::HeadOnly);
+    s.registers.bump_generation(base + 8);
+    check(s, &mut actual, GuardedViews::Rejected);
+    s.set_reg(Reg(8), first);
+    s.set_reg(Reg(4), loan(s, 8));
+    check(s, &mut actual, GuardedViews::HeadOnly);
+    s.set_reg(Reg(3), second);
+    s.set_reg(Reg(4), first);
+    check(s, &mut actual, GuardedViews::Joined);
+    assert_eq!((actual[0].len, actual[1].len), (2, 1));
+    assert_eq!(
+        resolve_guarded_views(s, base, &params, &mut actual[..1]),
+        GuardedViews::Rejected
+    );
+}
+
+#[test]
+fn guarded_side_exit_revalidates_the_new_owner_at_the_tail() {
+    if !host_supports_native_jit() {
+        return;
+    }
+    let (m, pc) = image(Case::Shared);
+    for budget in [0, 128] {
+        let mut vm = InterpreterImage::from_linked(m.clone())
+            .unwrap()
+            .instantiate(InterpreterConfig {
+                jit_policy: JitPolicy::AllowNative,
+                max_instructions: budget,
+                timeout_ms: 0,
+                count_instructions: false,
+                cbgr_enabled: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let first = vm.alloc_list(&[Value::from_f64(3.0)]).unwrap();
+        let second = vm.alloc_list(&[Value::from_f64(7.0)]).unwrap();
+        let args = [
+            Value::from_i64(1),
+            Value::from_i64(0),
+            Value::from_f64(2.5),
+            first,
+        ];
+        vm.execute_function_with_args(ENTRY, &args).unwrap();
+        let s = &mut vm.state;
+        let base = s.call_stack.push_frame(ENTRY, 9, 0, Reg(0)).unwrap();
+        assert_eq!(s.registers.push_frame(9), base);
+        s.set_pc(pc[2]);
+        s.set_reg(N, args[0]);
+        s.set_reg(SUM, args[2]);
+        s.set_reg(IDX, Value::from_i64(0));
+        s.global_instruction_count = 1;
+        let joined = s.baseline_jit().unwrap().joined_osr_exits();
+        let at = |s: &mut InterpreterState, index: usize| {
+            try_execute_live_osr_loop(s, ENTRY, pc[index], budget, None).unwrap()
+        };
+        // A valid loan is sufficient for the short head only. It must
+        // fall through before the private drop, even on the taken path.
+        s.set_reg(Reg(8), first);
+        let loan = Value::cbgr_regref(base + 8, s.registers.get_generation(base + 8), false);
+        s.set_reg(CELLS, loan);
+        s.set_reg(GATE, Value::from_i64(1));
+        let old = s.registers.get_generation(base + u32::from(TEMP.0));
+        assert!(matches!(at(s, 2), LiveJitStep::Deopted));
+        assert_eq!(s.call_stack.current().unwrap().pc, pc[7]);
+        assert_eq!(s.get_reg(SUM).try_as_f64(), Some(5.5));
+        assert_eq!(s.global_instruction_count, if budget == 0 { 2 } else { 6 });
+        assert_eq!(s.registers.get_generation(base + u32::from(TEMP.0)), old);
+
+        s.set_pc(pc[2]);
+        s.set_reg(SUM, args[2]);
+        s.set_reg(GATE, args[1]);
+        s.set_reg(CELLS, first);
+        s.set_reg(IDX, Value::from_i64(0));
+        s.global_instruction_count = 1;
+        assert!(matches!(at(s, 2), LiveJitStep::Deopted));
+        assert_eq!(s.call_stack.current().unwrap().pc, pc[11]);
+        assert_eq!(
+            s.registers.get_generation(base + u32::from(TEMP.0)),
+            old + 1
+        );
+        assert_eq!(s.get_reg(SUM).try_as_f64(), Some(5.5));
+        let head = if budget == 0 { 6 } else { 10 };
+        assert_eq!(s.global_instruction_count, head);
+
+        // Model the three interpreted operations on the side arm, then
+        // dispatch a fresh tail entry through a different register owner.
+        s.set_reg(SUM, Value::from_f64(-5.5));
+        s.set_reg(IDX, Value::from_i64(0));
+        s.set_reg(Reg(8), second);
+        let generation = s.registers.get_generation(base + 8);
+        s.set_reg(CELLS, Value::cbgr_regref(base + 8, generation, false));
+        s.registers.bump_generation(base + 8);
+        s.set_pc(pc[14]);
+        s.global_instruction_count = head + 4;
+        assert!(matches!(at(s, 14), LiveJitStep::Skipped));
+        assert_eq!(s.call_stack.current().unwrap().pc, pc[14]);
+        assert_eq!(s.global_instruction_count, head + 4);
+        assert_eq!(s.get_reg(SUM).try_as_f64(), Some(-5.5));
+
+        s.set_reg(CELLS, second);
+        assert!(matches!(at(s, 14), LiveJitStep::Deopted));
+        assert_eq!(s.call_stack.current().unwrap().pc, pc[19]);
+        assert_eq!(s.get_reg(SUM).try_as_f64(), Some(1.5));
+        assert_eq!(
+            s.global_instruction_count,
+            head + 3 + if budget == 0 { 2 } else { 6 }
+        );
+        assert_eq!(s.baseline_jit().unwrap().joined_osr_exits(), joined);
+    }
+}

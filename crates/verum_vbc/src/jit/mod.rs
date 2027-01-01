@@ -2494,43 +2494,51 @@ pub(crate) fn try_execute_live_osr_loop(
             return Ok(LiveJitStep::Skipped);
         }
 
-        let view_params = loop_entry.view_params.as_slice();
-        let mut stack_views = [JitArrayView::default(); MAX_JIT_VIEWS];
-        if !crate::interpreter::dispatch_table::handlers::jit_views::resolve_live_view_table(
-            state,
-            reg_base,
-            view_params,
-            &mut stack_views,
-        ) {
-            return Ok(LiveJitStep::Skipped);
-        }
-        let before = state.global_instruction_count.saturating_sub(1);
-        // Keep the head active when any extra loan or owner check fails.
-        // Only the newly appended slots need resolution. No write to the
-        // verified prefix or to the guest frame occurs before selection.
+        use crate::interpreter::dispatch_table::handlers::jit_views::{self, GuardedViews};
+
         let short = loop_entry;
-        let mut loop_entry = loop_entry.for_budget(allowance, before, |chain| {
-            use crate::interpreter::dispatch_table::handlers::jit_views;
-            // A later call can require a deeper stack or a wider register
-            // window. Keep the admitted head if the extra demand cannot fit.
-            if (chain.nested_frames > loop_entry.nested_frames
-                || chain.nested_registers > loop_entry.nested_registers)
+        let before = state.global_instruction_count.saturating_sub(1);
+        // Decide the budget and call-room constraints before resolving views.
+        // An absent or ineligible chain needs only the ordinary head check.
+        let mut loop_entry = short.for_budget(allowance, before, |chain| {
+            if (chain.nested_frames > short.nested_frames
+                || chain.nested_registers > short.nested_registers)
                 && !has_room(chain)
             {
                 return false;
             }
-            let params = chain.view_params.as_slice();
             if let OsrNormalExits::Guarded(gap) = &chain.exits {
-                // Only a direct owner can survive the suppressed boundary.
-                // The head has already checked its complete heap layout.
                 return !state.config.count_instructions
-                    && (gap.branch.retired.is_none() || state.config.typed_copy_limits.max_work != 0)
-                    && jit_views::stable_osr_owners(state, reg_base, params);
+                    && (gap.branch.retired.is_none()
+                        || state.config.typed_copy_limits.max_work != 0);
             }
-            let views = &mut stack_views[..params.len()];
-            jit_views::resolve_chain_owners(state, reg_base, params, view_params.len(), views)
-                && chain_views_disjoint(params, views)
+            true
         });
+        let mut stack_views = [JitArrayView::default(); MAX_JIT_VIEWS];
+        let head = short.view_params.as_slice();
+        let extended = !std::ptr::eq(loop_entry, short);
+        if extended && matches!(loop_entry.exits, OsrNormalExits::Guarded(_)) {
+            // Installation proved the two layouts identical. Validate every
+            // owner once, even if a prior owner already ruled out the join.
+            match jit_views::resolve_guarded_views(state, reg_base, head, &mut stack_views) {
+                GuardedViews::Joined => {}
+                GuardedViews::HeadOnly => loop_entry = short,
+                GuardedViews::Rejected => return Ok(LiveJitStep::Skipped),
+            }
+        } else {
+            if !jit_views::resolve_live_view_table(state, reg_base, head, &mut stack_views) {
+                return Ok(LiveJitStep::Skipped);
+            }
+            if extended {
+                let params = loop_entry.view_params.as_slice();
+                let views = &mut stack_views[..params.len()];
+                if !jit_views::resolve_chain_owners(state, reg_base, params, head.len(), views)
+                    || !chain_views_disjoint(params, views)
+                {
+                    loop_entry = short;
+                }
+            }
+        }
 
         let mut storage = EMPTY_WINDOW;
         let mut buf = register_window(&mut storage, loop_entry.window_words)?;

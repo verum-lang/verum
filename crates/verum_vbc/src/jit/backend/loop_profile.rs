@@ -1,5 +1,52 @@
 //! Shared baseline JIT loop weights and register liveness at loop headers.
 
+use super::ViewKind;
+
+/// A fixed extent reaches Len as a literal on both native targets. An
+/// indexed access may still need a length register for the bounds guard.
+#[derive(Clone, Copy, Default)]
+pub(super) struct ViewScore {
+    pub(super) data: u32,
+    pub(super) len: u32,
+    literal_len: bool,
+    short_bound: bool,
+}
+
+#[inline]
+pub(super) fn extent(kind: &ViewKind) -> Option<u64> {
+    match *kind {
+        ViewKind::FixedArray { length, .. } => Some(length),
+        ViewKind::RecordFieldArray { fixed_len, .. } => fixed_len,
+        _ => None,
+    }
+}
+
+impl ViewScore {
+    pub(super) fn new(kind: &ViewKind) -> Self {
+        let n = extent(kind);
+        Self {
+            literal_len: n.is_some_and(|n| i64::try_from(n).is_ok()),
+            short_bound: n.is_some_and(|n| n < 4096),
+            ..Self::default()
+        }
+    }
+
+    #[inline]
+    pub(super) fn length(&mut self, weight: u32) {
+        if !self.literal_len {
+            self.len = self.len.saturating_add(weight);
+        }
+    }
+
+    #[inline]
+    pub(super) fn indexed(&mut self, weight: u32) {
+        self.data = self.data.saturating_add(weight);
+        if !self.short_bound {
+            self.len = self.len.saturating_add(weight);
+        }
+    }
+}
+
 /// Both output slices start at zero. The verifier supplies at most one
 /// backedge per instruction. The weights count intervals, including every
 /// branch to a shared header, whereas live-ins are a set union.

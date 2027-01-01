@@ -78,3 +78,88 @@ fn deep_nest_unwinds_from_saturation_in_one_visit_per_instruction() {
 fn empty_program_never_queries_a_branch() {
     assert!(!summarize(&mut [], |_| unreachable!(), 0, &[], &mut []));
 }
+
+#[test]
+fn literal_lengths_and_index_bounds_have_different_costs() {
+    use super::{ViewScore, extent};
+    use crate::jit::verify::{ArrayElemKind, ViewKind};
+    let elem = ArrayElemKind::Float;
+    for len in [None, Some(0), Some(4095), Some(4096), Some(i64::MAX as u64), Some(u64::MAX)] {
+        let layout = ViewKind::RecordFieldArray {
+            owner_view_idx: 0, field_idx: 3, elem, fixed_len: len,
+        };
+        assert_eq!(extent(&layout), len);
+        let mut scores = ViewScore::new(&layout);
+        scores.length(8);
+        let literal = len.is_some_and(|n| n <= i64::MAX as u64);
+        let expected = if literal { 0 } else { 8 };
+        assert_eq!((scores.data, scores.len), (0, expected));
+        scores.indexed(64);
+        let cost = if len.is_some_and(|n| n < 4096) { 0 } else { 64 };
+        assert_eq!((scores.data, scores.len), (64, expected + cost));
+        scores.indexed(u32::MAX);
+        assert_eq!(scores.data, u32::MAX);
+        assert_eq!(scores.len, if cost == 0 { 0 } else { u32::MAX });
+    }
+}
+
+#[test]
+fn fixed_len_literal_leaves_the_dynamic_float_view_eligible() {
+    use crate::{
+        bytecode::encode_instructions_with_fixup,
+        instruction::{CompareOp, Instruction as I, Reg, UnaryIntOp},
+        jit::{
+            backend::{LoopGprAlloc, compute_loop_reg_plan, view_fixed_len},
+            verify::verify_scalar_region,
+        },
+        module::{FunctionDescriptor, ParamDescriptor, VbcModule},
+        typed_facts::TypedExecutionFacts,
+        types::{CbgrTier, Mutability, TypeId, TypeRef},
+    };
+    use verum_common::{Heap, List};
+    let mut m = VbcModule::new("view_weights".into());
+    let mut f = FunctionDescriptor::new(m.intern_string("sum"));
+    let float = TypeRef::Concrete(TypeId::FLOAT);
+    let mut semantic = List::new();
+    let fixed = TypeRef::Array { element: Heap::new(float.clone()), length: 4096 };
+    let list = TypeRef::Instantiated { base: TypeId::LIST, args: vec![float.clone()] };
+    for (name, ty) in [("bounds", fixed), ("data", list)] {
+        semantic.push(Some(TypeRef::reference(
+            ty.clone(), Mutability::Immutable, CbgrTier::Tier0,
+        )));
+        f.params.push(ParamDescriptor {
+            name: m.intern_string(name), type_ref: ty, ..Default::default()
+        });
+    }
+    f.semantic_params = Some(semantic);
+    f.register_count = 6;
+    f.return_type = float;
+    f.bytecode_length = encode_instructions_with_fixup(&[
+        I::LoadI { dst: Reg(2), value: 0 },
+        I::Len { dst: Reg(3), arr: Reg(0), type_hint: 1 },
+        I::GetE { dst: Reg(4), arr: Reg(1), idx: Reg(2) },
+        I::UnaryI { op: UnaryIntOp::Inc, dst: Reg(2), src: Reg(2) },
+        I::CmpI { op: CompareOp::Lt, dst: Reg(5), a: Reg(2), b: Reg(3) },
+        I::JmpIf { cond: Reg(5), offset: -4 },
+        I::Ret { value: Reg(4) },
+    ], &mut m.bytecode) as u32;
+    let id = m.add_function(f);
+    m.finalize_header();
+    let facts = TypedExecutionFacts::derive_for_module(&m);
+    let mut region = verify_scalar_region(&m, id, &facts).unwrap();
+    assert_eq!(view_fixed_len(&region, 0), Some(4096));
+    assert_eq!(view_fixed_len(&region, 1), None);
+    assert_eq!(view_fixed_len(&region, 2), None);
+    let plan = compute_loop_reg_plan(&region, None, None, 8, 8);
+    assert!(!plan.gprs.contains(&LoopGprAlloc::ViewLen(0)));
+    assert!(plan.gprs.contains(&LoopGprAlloc::ViewData(1)));
+    assert!(plan.gprs.contains(&LoopGprAlloc::ViewLen(1)));
+    region.has_runtime_ops = true;
+    let plan = compute_loop_reg_plan(&region, None, None, 8, 8);
+    assert!(!plan.gprs.contains(&LoopGprAlloc::ViewData(1)));
+    assert!(!plan.gprs.contains(&LoopGprAlloc::ViewLen(1)));
+    region.view_params.as_mut_slice().swap(0, 1);
+    assert_eq!(view_fixed_len(&region, 0), None);
+    assert_eq!(view_fixed_len(&region, 1), None);
+    assert!(compute_loop_reg_plan(&region, None, None, 8, 8).gprs.is_empty());
+}

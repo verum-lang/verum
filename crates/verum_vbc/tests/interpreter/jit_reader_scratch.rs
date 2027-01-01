@@ -181,3 +181,150 @@ fn poisoned_scratch_cannot_change_a_branch_or_a_nested_reader() {
         }
     }
 }
+
+/// The scalar edge retires a temporary, then a wider reader receives
+/// the same loan. Each fresh invocation must bind the current owner and
+/// generation, even if the previous invocation stopped at the second Ref.
+#[test]
+fn reader_inputs_survive_an_unrelated_drop_only_until_dispatch() {
+    use crate::{
+        Value,
+        instruction::{CompareOp, UnaryIntOp},
+        interpreter::{Interpreter, InterpreterConfig, InterpreterError, InterpreterImage},
+        jit::{JitPolicy, NATIVE_FUEL, borrowed_run::execute, host_supports_native_jit},
+    };
+    if !host_supports_native_jit() {
+        return;
+    }
+    let mut module = readers(false, [true, true]);
+    const DIVIDE: FunctionId = FunctionId(2);
+    const ROOT: FunctionId = FunctionId(3);
+    let mut divide = module.get_function(FIRST).unwrap().clone();
+    divide.id = DIVIDE;
+    divide.name = module.intern_string("divide");
+    divide.register_count = 32;
+    divide.bytecode_offset = module.bytecode.len() as u32;
+    divide.bytecode_length = encode_instructions_with_fixup(&[
+        I::GetF { dst: Reg(1), obj: Reg(0), field_idx: 0 },
+        I::UnaryI { op: UnaryIntOp::Dec, dst: Reg(1), src: Reg(1) },
+        I::LoadI { dst: Reg(2), value: 12 },
+        I::BinaryI { op: BinaryIntOp::Div, dst: Reg(31), a: Reg(2), b: Reg(1) },
+        I::Ret { value: Reg(31) },
+    ], &mut module.bytecode) as u32;
+    assert_eq!(module.add_function(divide), DIVIDE);
+    let code = [
+        I::Nop,
+        I::Ref { dst: Reg(1), src: Reg(0) },
+        I::Mov { dst: Reg(2), src: Reg(1) },
+        I::Call { dst: Reg(1), func_id: FIRST.0, args: RegRange::new(Reg(2), 1) },
+        I::Mov { dst: Reg(4), src: Reg(1) },
+        I::LoadI { dst: Reg(6), value: 0 },
+        I::CmpI { op: CompareOp::Ne, dst: Reg(7), a: Reg(4), b: Reg(6) },
+        I::DropTyped { src: Reg(6), type_ref: TypeRef::Concrete(TypeId::INT) },
+        I::JmpIf { cond: Reg(7), offset: 2 },
+        I::Ret { value: Reg(4) },
+        I::Ref { dst: Reg(1), src: Reg(0) },
+        I::Mov { dst: Reg(3), src: Reg(1) },
+        I::Call { dst: Reg(1), func_id: DIVIDE.0, args: RegRange::new(Reg(3), 1) },
+        I::Mov { dst: Reg(5), src: Reg(1) },
+        I::Ret { value: Reg(5) },
+    ];
+    let mut root = module.get_function(FIRST).unwrap().clone();
+    root.id = ROOT;
+    root.name = module.intern_string("caller");
+    root.semantic_params = None;
+    root.register_count = 8;
+    let start = module.bytecode.len();
+    root.bytecode_offset = start as u32;
+    root.bytecode_length = encode_instructions_with_fixup(&code, &mut module.bytecode) as u32;
+    let mut cursor = 0;
+    let pcs = code.map(|_| {
+        let pc = cursor as u32;
+        crate::bytecode::decode_instruction(&module.bytecode[start..], &mut cursor).unwrap();
+        pc
+    });
+    assert_eq!(module.add_function(root), ROOT);
+    module.finalize_header();
+    module.typed_facts = TypedExecutionFacts::derive_for_module(&module);
+    let bytes = crate::serialize::serialize_interpreter_cache(&mut module).unwrap();
+    let make = |jit_policy| {
+        let mut image = InterpreterImage::decode_cache(&bytes).unwrap();
+        image.prepare_dispatch();
+        image.instantiate(InterpreterConfig {
+            jit_policy, max_instructions: 0, timeout_ms: 0, count_instructions: false,
+            cancel_flag: None, ..Default::default()
+        }).unwrap()
+    };
+    let row = |vm: &mut Interpreter, n| {
+        let bits = Value::from_i64(n).to_bits().to_ne_bytes();
+        let obj = vm.state.heap.alloc_with_init(ROW, bits.len(), |data| data.copy_from_slice(&bits)).unwrap();
+        Value::from_ptr(obj.as_ptr())
+    };
+    let [mut ordinary, mut native] = [JitPolicy::Disabled, JitPolicy::AllowNative].map(make);
+    for n in [3, 4, 5, 0, 7] {
+        for vm in [&mut ordinary, &mut native] {
+            let owner = row(vm, n);
+            let before = vm.state.stats.cbgr_stats.tier0_refs;
+            let out = vm.execute_function_with_args(ROOT, &[owner]).unwrap();
+            assert_eq!(out.try_as_i64(), Some(if n == 0 { 0 } else { 12 / (n - 1) }));
+            assert_eq!(vm.state.stats.cbgr_stats.tier0_refs - before, if n == 0 { 1 } else { 2 });
+        }
+    }
+    let base = native.state.call_stack.push_frame(ROOT, 8, 0, Reg(0)).unwrap();
+    native.state.registers.push_frame(8);
+    native.state.call_stack.current_mut().unwrap().parameter_convention_checked = true;
+    let exact = u64::MAX - NATIVE_FUEL;
+    // Three outstanding steps in the first reader, four on the edge and
+    // four in the tail. The second Ref is unpaid on a refused tail.
+    for (n, count, limit, stop, steps, loans) in [
+        (3, 8, 0, 14, 11, 2),
+        (3, 8, 9, 1, 0, 0),
+        (0, 8, 0, 5, 3, 1),
+        (1, 8, 0, 10, 7, 1),
+        (4, exact - 11, 0, 10, 7, 1),
+        (5, exact - 12, 0, 14, 11, 2),
+    ] {
+        let input = row(&mut native, n);
+        let s = &mut native.state;
+        s.registers.bump_generation(base);
+        let generation = s.registers.get_generation(base);
+        let temp = s.registers.get_generation(base + 6);
+        s.set_reg(Reg(0), input);
+        for i in 1..8 {
+            s.set_reg(Reg(i), Value::unit());
+        }
+        s.set_pc(pcs[1]);
+        s.global_instruction_count = count;
+        s.config.max_instructions = limit;
+        let before = s.stats.cbgr_stats.tier0_refs;
+        assert_eq!(s.in_test_dispatch(|s| execute(s, ROOT, pcs[1]).unwrap()), loans > 0);
+        assert_eq!(s.pc(), pcs[stop]);
+        assert_eq!(s.global_instruction_count, count + steps);
+        assert_eq!(s.stats.cbgr_stats.tier0_refs - before, loans);
+        assert_eq!(s.get_reg(Reg(0)).bits(), input.bits());
+        assert_eq!(s.registers.get_generation(base), generation);
+        assert_eq!(s.registers.get_generation(base + 6) != temp, stop >= 10);
+        assert_eq!(s.get_reg(Reg(4)).try_as_i64(), (loans > 0).then_some(n));
+        assert_eq!(s.get_reg(Reg(5)).try_as_i64(), (loans == 2).then(|| 12 / (n - 1)));
+        for (i, r) in [Reg(2), Reg(3)].into_iter().enumerate() {
+            let actual = s.get_reg(r);
+            if (i as u64) < loans {
+                assert!(actual.is_cbgr_regref() && !actual.cbgr_regref_is_mut());
+                assert_eq!(actual.cbgr_regref_abs(), base);
+                assert_eq!(actual.cbgr_regref_generation(), generation);
+            } else {
+                assert!(actual.is_unit());
+            }
+        }
+    }
+    native.state.call_stack.pop_frame().unwrap();
+    native.state.registers.pop_frame(base);
+    native.state.global_instruction_count = 0;
+    for vm in [&mut ordinary, &mut native] {
+        let input = row(vm, 1);
+        assert!(matches!(
+            vm.execute_function_with_args(ROOT, &[input]), Err(InterpreterError::DivisionByZero)
+        ));
+    }
+    assert_eq!(native.state.call_stack.stack_trace(), ordinary.state.call_stack.stack_trace());
+}

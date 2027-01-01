@@ -207,13 +207,7 @@ fn resolve_table<const GROUP: bool>(
                 )
             }
             ViewKind::DynamicArray { .. } => {
-                let val = read_param(vp.param_idx);
-                list_storage::resolve_live_indexed_view::<false>(
-                    state,
-                    val,
-                    ViewStorage::Array { length: None },
-                    vp.writable,
-                )
+                dynamic_view(state, read_param(vp.param_idx), vp.writable)
             }
             ViewKind::Record {
                 type_id,
@@ -349,19 +343,57 @@ pub(crate) fn resolve_chain_owners(
     true
 }
 
-/// Shared entries have a single validated read-only layout. An interior
-/// reference could point through a slot written between its two uses.
-pub(crate) fn stable_osr_owners(
+#[inline]
+fn dynamic_view(state: &InterpreterState, owner: Value, writable: bool) -> Option<(*mut u64, u64)> {
+    list_storage::resolve_live_indexed_view::<false>(
+        state,
+        owner,
+        ViewStorage::Array { length: None },
+        writable,
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GuardedViews {
+    Rejected,
+    HeadOnly,
+    Joined,
+}
+
+/// A guarded pair shares exactly the head's read-only dynamic views.
+/// Resolve each register once for this invocation. An indirect loan can
+/// still run the head, but must be checked again after its normal exit.
+pub(crate) fn resolve_guarded_views(
     state: &InterpreterState,
     base: u32,
     params: &[VerifiedArrayViewParam],
-) -> bool {
-    state.registers.direct_access()
-        && params.iter().enumerate().all(|(slot, p)| {
-            let v = state.registers.get(base, Reg(p.param_idx));
-            !p.writable
-                && usize::from(p.view_idx) == slot
-                && v.is_regular_ptr()
-                && !state.cbgr_mutable_ptrs.contains(&v.as_ptr::<u8>().addr())
-        })
+    out: &mut [JitArrayView],
+) -> GuardedViews {
+    if params.len() > out.len() {
+        return GuardedViews::Rejected;
+    }
+    let mut direct = state.registers.direct_access();
+    for (slot, (p, view)) in params.iter().zip(out).enumerate() {
+        if p.writable
+            || usize::from(p.view_idx) != slot
+            || !matches!(p.kind, ViewKind::DynamicArray { .. })
+        {
+            return GuardedViews::Rejected;
+        }
+        let owner = state.registers.get(base, Reg(p.param_idx));
+        let Some((data, len)) = dynamic_view(state, owner, false) else {
+            return GuardedViews::Rejected;
+        };
+        *view = JitArrayView { data, len };
+        direct = direct
+            && owner.is_regular_ptr()
+            && !state
+                .cbgr_mutable_ptrs
+                .contains(&owner.as_ptr::<u8>().addr());
+    }
+    if direct {
+        GuardedViews::Joined
+    } else {
+        GuardedViews::HeadOnly
+    }
 }

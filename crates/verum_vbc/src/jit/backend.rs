@@ -355,16 +355,13 @@ pub(crate) extern "C" fn jit_f64_to_i64_round(x: f64) -> i64 {
 /// checks (`cmp ridx, #N`) without loading or pinning `JitArrayView.len`.
 #[inline]
 pub(crate) fn view_fixed_len(region: &VerifiedScalarRegion, view_idx: u8) -> Option<u64> {
-    region.view_params.iter().find_map(|vp| {
-        if vp.view_idx != view_idx {
-            return None;
-        }
-        match vp.kind {
-            ViewKind::FixedArray { length, .. } => Some(length),
-            ViewKind::RecordFieldArray { fixed_len, .. } => fixed_len,
-            _ => None,
-        }
-    })
+    // Slots are ABI indices assigned by the verifier. A mismatched
+    // descriptor cannot authorize substituting an immediate bound.
+    let view = region.view_params.get(usize::from(view_idx))?;
+    if view.view_idx != view_idx {
+        return None;
+    }
+    loop_profile::extent(&view.kind)
 }
 
 /// True iff `region` qualifies for the zero-frame, register-only Float fast
@@ -955,10 +952,18 @@ pub(crate) fn compute_loop_reg_plan(
     }
 
     let num_views = region.view_params.len();
-    let mut view_data_score: List<u32> = List::with_capacity(num_views);
-    view_data_score.resize(num_views, 0);
-    let mut view_len_score: List<u32> = List::with_capacity(num_views);
-    view_len_score.resize(num_views, 0);
+    // One bounded table for the whole scan. Decode each view exactly
+    // once, independently of how many GetE/SetE operations use it.
+    let mut views = [loop_profile::ViewScore::default(); super::verify::MAX_JIT_VIEWS];
+    if num_views > views.len() {
+        return LoopRegPlan::default();
+    }
+    for (i, view) in region.view_params.iter().enumerate() {
+        if usize::from(view.view_idx) != i {
+            return LoopRegPlan::default();
+        }
+        views[i] = loop_profile::ViewScore::new(&view.kind);
+    }
 
     let disqualify_all = |iok: &mut List<bool>, fok: &mut List<bool>| {
         for r in 0..reg_count {
@@ -1257,10 +1262,8 @@ pub(crate) fn compute_loop_reg_plan(
                 if let ScalarSlotKind::ArrayView { view_idx, .. } = kind_of(arr.0)
                     && in_loop
                     && usize::from(view_idx) < num_views
-                    && !view_fixed_len(region, view_idx).is_some_and(|n| n < 4096)
                 {
-                    view_len_score[usize::from(view_idx)] =
-                        view_len_score[usize::from(view_idx)].saturating_add(w);
+                    views[usize::from(view_idx)].length(w);
                 }
                 disq!(arr.0);
                 def_int!(dst.0, true);
@@ -1270,11 +1273,7 @@ pub(crate) fn compute_loop_reg_plan(
                 use_int!(idx_reg.0);
                 if let ScalarSlotKind::ArrayView { view_idx, elem, .. } = kind_of(arr.0) {
                     if in_loop && usize::from(view_idx) < num_views {
-                        let vi = usize::from(view_idx);
-                        view_data_score[vi] = view_data_score[vi].saturating_add(w);
-                        if !view_fixed_len(region, view_idx).is_some_and(|n| n < 4096) {
-                            view_len_score[vi] = view_len_score[vi].saturating_add(w);
-                        }
+                        views[usize::from(view_idx)].indexed(w);
                     }
                     match elem {
                         ArrayElemKind::Float => def_float!(dst.0),
@@ -1290,11 +1289,7 @@ pub(crate) fn compute_loop_reg_plan(
                 use_int!(idx_reg.0);
                 if let ScalarSlotKind::ArrayView { view_idx, elem, .. } = kind_of(arr.0) {
                     if in_loop && usize::from(view_idx) < num_views {
-                        let vi = usize::from(view_idx);
-                        view_data_score[vi] = view_data_score[vi].saturating_add(w);
-                        if !view_fixed_len(region, view_idx).is_some_and(|n| n < 4096) {
-                            view_len_score[vi] = view_len_score[vi].saturating_add(w);
-                        }
+                        views[usize::from(view_idx)].indexed(w);
                     }
                     match elem {
                         ArrayElemKind::Float => use_float!(value.0),
@@ -1312,13 +1307,13 @@ pub(crate) fn compute_loop_reg_plan(
                     match item.resolved_field_kind {
                         Some(ScalarSlotKind::Float) => {
                             if in_loop && vi < num_views {
-                                view_data_score[vi] = view_data_score[vi].saturating_add(w);
+                                views[vi].data = views[vi].data.saturating_add(w);
                             }
                             def_float!(dst.0);
                         }
                         Some(ScalarSlotKind::Int | ScalarSlotKind::Bool) => {
                             if in_loop && vi < num_views {
-                                view_data_score[vi] = view_data_score[vi].saturating_add(w);
+                                views[vi].data = views[vi].data.saturating_add(w);
                             }
                             def_int!(dst.0, true);
                         }
@@ -1333,7 +1328,7 @@ pub(crate) fn compute_loop_reg_plan(
                 if let ScalarSlotKind::RecordView { view_idx, .. } = kind_of(obj.0) {
                     let vi = usize::from(view_idx);
                     if in_loop && vi < num_views {
-                        view_data_score[vi] = view_data_score[vi].saturating_add(w);
+                        views[vi].data = views[vi].data.saturating_add(w);
                     }
                     match item.resolved_field_kind {
                         Some(ScalarSlotKind::Float) => use_float!(value.0),
@@ -1440,12 +1435,12 @@ pub(crate) fn compute_loop_reg_plan(
                 // hoist their data/len fields into loop-invariant GPRs.
                 continue;
             }
-            if view_data_score[v] >= 8 {
-                let score = view_data_score[v].saturating_mul(2);
+            if views[v].data >= 8 {
+                let score = views[v].data.saturating_mul(2);
                 gpr_cands.push((score, 1, v as u16, LoopGprAlloc::ViewData(v as u8)));
             }
-            if view_len_score[v] >= 8 {
-                let score = view_len_score[v].saturating_mul(2);
+            if views[v].len >= 8 {
+                let score = views[v].len.saturating_mul(2);
                 gpr_cands.push((score, 2, v as u16, LoopGprAlloc::ViewLen(v as u8)));
             }
         }

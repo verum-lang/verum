@@ -445,7 +445,7 @@ impl JitCache {
 
 /// One uninterrupted dispatch in a validated guest frame. The borrow
 /// ends before the cache returns to dispatch, even on a failed transfer.
-/// A fresh loan, room and fuel checks still belong to each reader.
+/// No live binding survives a return to the dispatcher.
 struct ReaderFrame<'a> {
     state: &'a mut InterpreterState,
     caller: FunctionId,
@@ -463,8 +463,19 @@ impl<'a> ReaderFrame<'a> {
     }
 }
 
-struct Admission {
+/// One binding for an uninterrupted invocation. `Body::read` excludes the
+/// receiver from every reader write. `ReaderEdge::link` also excludes it
+/// from both scalar output sets, including destinations of trivial drops.
+/// No edge can switch frames, invoke guest code or mutate heap storage.
+/// Capacity is invariant, but demand and publication rights are per group.
+struct ReaderInputs {
     loan: handlers::ReaderLoan,
+    frames: usize,
+    registers: usize,
+}
+
+struct Admission {
+    reference: Value,
     charged: u64,
 }
 
@@ -527,28 +538,29 @@ impl Group {
         &self,
         state: &InterpreterState,
         caller: FunctionId,
+        inputs: &ReaderInputs,
         ref_charged: bool,
     ) -> Option<Admission> {
         let operations = self.operations.checked_sub(u32::from(ref_charged))?;
         let charged = state
             .global_instruction_count
             .checked_add(u64::from(operations))?;
-        if !state.call_stack.can_push_frames(self.frames)
-            || self.room > state.registers.frame_room()
+        if self.frames > inputs.frames
+            || self.room > inputs.registers
             || super::needs_exact_counter(charged)
             || !fits_unmetered(charged, self.segments, self.loops)
         {
             return None;
         }
-        let loan = handlers::borrowed_receiver(state, self.receiver)?;
+        let reference = inputs.loan.reference;
         handlers::can_commit_readers(
             state,
             caller,
             self.receiver,
             self.writes.as_slice(),
-            loan.reference,
+            reference,
         )
-        .then_some(Admission { loan, charged })
+        .then_some(Admission { reference, charged })
     }
 
     #[inline(never)]
@@ -559,10 +571,18 @@ impl Group {
         returned: &mut u64,
     ) -> InterpreterResult<bool> {
         let ReaderFrame { state, caller } = frame;
-        let Some(first) = self.admit(state, caller, true) else {
+        let Some(loan) = handlers::borrowed_receiver(state, self.receiver) else {
             return Ok(false);
         };
-        let reference = first.loan.reference;
+        let inputs = ReaderInputs {
+            loan,
+            frames: state.call_stack.frame_room(),
+            registers: state.registers.frame_room(),
+        };
+        let Some(first) = self.admit(state, caller, &inputs, true) else {
+            return Ok(false);
+        };
+        let reference = first.reference;
         // Most readers share a single layout. Initialize only the live
         // layout windows. Their offsets match those used by the emitter.
         const EMPTY: [JitArrayView; MAX_VIEWS] = [JitArrayView {
@@ -620,12 +640,15 @@ impl Group {
             {
                 break;
             }
-            let Some(admission) = next.admit(state, caller, false) else {
+            // The old loan is a local proof, never a cache entry. Keep a
+            // debug cross-check against fresh resolution if the edge
+            // language or its allowed side effects change in the future.
+            debug_assert_eq!(next.receiver, self.receiver);
+            debug_assert!(handlers::borrowed_receiver(state, next.receiver)
+                .is_some_and(|loan| inputs.loan.same_binding(&loan)));
+            let Some(admission) = next.admit(state, caller, &inputs, false) else {
                 break;
             };
-            if !first.loan.same_binding(&admission.loan) {
-                break;
-            }
             let window_views = &mut views[..next.views.slots];
             // Compare to the immediate predecessor. A shorter view may
             // separate longer layouts with entirely different suffixes.
@@ -635,7 +658,7 @@ impl Group {
                 if !handlers::jit_views::resolve_reader_views(
                     state,
                     base,
-                    Some(admission.loan.reference),
+                    Some(admission.reference),
                     0,
                     &checks[prefix..],
                     window_views,
@@ -674,7 +697,7 @@ impl Group {
         window: &mut [i64],
         returned: &mut u64,
     ) -> InterpreterResult<bool> {
-        let reference = admission.loan.reference;
+        let reference = admission.reference;
         let charged = admission.charged;
         debug_assert_eq!(window.len(), self.window.slots(self.results.len()));
         let exit = run_native_window(
