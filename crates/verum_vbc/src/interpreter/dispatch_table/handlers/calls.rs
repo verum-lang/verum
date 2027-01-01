@@ -97,6 +97,22 @@ fn direct_call(state: &mut InterpreterState) -> InterpreterResult<DispatchResult
         && let Some(body) = state.direct_calls.lookup(site)
         && state.intercept_verdicts.get(body.target.0 as usize) == Some(&IV_NONE)
     {
+        // Scalar batching may already have retired the staging Mov.
+        // Enter only at the exact ordinary Call, before changing its PC
+        // or suspending any local ownership permissions. A miss leaves the
+        // already charged call and all of its ordinary checks intact.
+        if body.args.count == 1
+            && state.baseline_jit().is_some()
+            && state.cbgr_deref_source.is_none()
+            && let Some(frame) = state.call_stack.current()
+            && frame.operand_end == u32::MAX
+            && body.args.start.0 < frame.reg_count
+            && state.get_reg(body.args.start).is_regular_ptr()
+            && let Some((caller, pc)) = frame.pc.checked_sub(1).map(|pc| (frame.function, pc))
+            && crate::jit::borrowed_run::execute(state, caller, pc)?
+        {
+            return Ok(DispatchResult::Continue);
+        }
         state.set_pc(body.resume);
         state.transient.local_lists.begin_cached_frame(depth);
         let result = enter_body(state, body);

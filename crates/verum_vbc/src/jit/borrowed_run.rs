@@ -3,7 +3,7 @@
 //! None of the children can publish a write, call the runtime, or depend on
 //! an earlier result. Only the common receiver and this invocation's view
 //! table are live on entry. A side exit discards the scratch window, leaving
-//! dispatch at its already charged Ref. On success publish the final binding
+//! dispatch at its already charged Ref or Call. On success publish the final binding
 //! of every destination, including surviving loans and temporaries.
 use super::{
     FunctionId, InterpreterResult, InterpreterState, JitArrayView, JitCache, List, MAX_JIT_VIEWS,
@@ -218,6 +218,7 @@ pub(super) struct Group {
     #[cfg(all(feature = "heap_census", feature = "dispatch_samples"))]
     callee: FunctionId,
     receiver: Reg,
+    staged: Option<Reg>,
     resume: u32,
     operations: u32,
     frames: usize,
@@ -232,7 +233,7 @@ pub(super) struct Group {
     loans: u8,
     views: ViewPlan,
     results: List<ValueRep>,
-    // 0 = shared loan, 1.. = one-based result in native order.
+    // 0 = guest receiver carrier, 1.. = one-based result in native order.
     writes: List<(Reg, u8)>,
     slots: handlers::ReaderSlots,
     edge: Option<verum_common::Heap<handlers::ReaderEdge>>,
@@ -277,12 +278,18 @@ impl JitCache {
         pc: u32,
     ) -> Option<u16> {
         let sequence = self.borrowed_sequence(&state.module, caller, pc)?;
-        let reference = handlers::borrowed_receiver(state, sequence.receiver)?.reference;
+        let loan = handlers::borrowed_receiver(state, sequence.receiver)?;
+        let argument_value = if sequence.staged.is_some() {
+            state.get_reg(sequence.receiver)
+        } else {
+            loan.reference
+        };
         let mut group = Group {
             entry: 0,
             #[cfg(all(feature = "heap_census", feature = "dispatch_samples"))]
             callee: caller,
             receiver: sequence.receiver,
+            staged: sequence.staged,
             resume: sequence.resume_pc(sequence.len())?,
             operations: u32::try_from(sequence.len()).ok()?,
             frames: 0,
@@ -307,11 +314,16 @@ impl JitCache {
         let mut layouts: [&[VerifiedArrayViewParam]; MAX_READERS] = [&[]; MAX_READERS];
         let mut bindings = [None; STACK_REG_WINDOW];
         let mut refs = 0;
+        let mut owners = usize::from(sequence.staged.is_some());
         for i in 0..sequence.len() {
             let step = sequence.step(i)?;
             let (dst, binding) = match step.operation {
                 Operation::Ref { dst } => {
                     refs += 1;
+                    (dst, 0)
+                }
+                Operation::Mov { dst, src } if src == sequence.receiver && sequence.staged.is_some() => {
+                    owners += 1;
                     (dst, 0)
                 }
                 Operation::Mov { dst, src } => (dst, bindings[usize::from(src.0)]?),
@@ -322,7 +334,8 @@ impl JitCache {
                     entry,
                 } => {
                     if group.results.len() == MAX_READERS
-                        || bindings[usize::from(argument.0)] != Some(0)
+                        || (bindings[usize::from(argument.0)] != Some(0)
+                            && !(i == 0 && sequence.staged == Some(argument)))
                         || entry.view_params().first()?.kind != sequence.required
                     {
                         return None;
@@ -335,7 +348,7 @@ impl JitCache {
                         dst,
                         argument,
                         step.next_pc,
-                        reference,
+                        argument_value,
                     ) {
                         self.defer_borrowed_group(caller, pc, step.pc);
                         return None;
@@ -365,7 +378,10 @@ impl JitCache {
             };
             bindings[usize::from(dst.0)] = Some(binding);
         }
-        if refs != readers.len() + usize::from(sequence.prepares_call) || readers.is_empty() {
+        if refs + owners != readers.len() + usize::from(sequence.prepares_call)
+            || (owners > 0 && refs > 0)
+            || readers.is_empty()
+        {
             return None;
         }
         group.loans = u8::try_from(refs).ok()?;
@@ -377,7 +393,13 @@ impl JitCache {
                 group.writes.push((Reg(i as u16), *id));
             }
         }
-        group.slots = handlers::ReaderSlots::link(group.receiver, &group.writes);
+        // The first staged argument is a live input, not another write.
+        // Include its slot in every sealed-local conflict check.
+        let staged = group.staged.map(|arg| (arg, 0));
+        group.slots = handlers::ReaderSlots::link(
+            group.receiver,
+            group.writes.iter().chain(staged.iter()),
+        );
         // The sole parameter is an immutable view. Its register is the
         // zero placeholder in the native window. No wrapper or RX allocation
         // is needed, and no view address survives the invocation.
@@ -676,6 +698,13 @@ impl Group {
         let Some(loan) = handlers::borrowed_receiver(state, self.receiver) else {
             return Ok(false);
         };
+        // A branch can enter at Call and bypass the apparent staging move.
+        // Check the actual argument on every entry before resolving views.
+        if let Some(arg) = self.staged
+            && state.get_reg(arg).bits() != state.get_reg(self.receiver).bits()
+        {
+            return Ok(false);
+        }
         let inputs = ReaderInputs {
             loan,
             frames: state.call_stack.frame_room(),
@@ -854,7 +883,13 @@ impl Group {
         returned: &mut u64,
         exit: super::WindowExit,
     ) -> bool {
-        let reference = admission.reference;
+        // The internal loan is only for validation. A guest Mov must leave
+        // an exact copy of its source, without creating a guest reference.
+        let carrier = if self.staged.is_some() {
+            state.get_reg(self.receiver)
+        } else {
+            admission.reference
+        };
         let charged = admission.charged;
         if exit.status != STATUS_NORMAL_RETURN {
             return false;
@@ -867,11 +902,11 @@ impl Group {
             let Some(result) = scalar_result(*rep, exit.value) else {
                 return false;
             };
-            single = [reference, result];
+            single = [carrier, result];
             &single
         } else {
             group = [Value::unit(); MAX_READERS + 1];
-            group[0] = reference;
+            group[0] = carrier;
             let results = &window[self.window.registers()..];
             for (i, (&rep, &raw)) in self.results.iter().zip(results).enumerate() {
                 let Some(value) = scalar_result(rep, raw) else {

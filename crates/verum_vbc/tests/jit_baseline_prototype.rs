@@ -3864,16 +3864,18 @@ fn run_loop(n: Int) -> Float {
         );
         let stats = vm.state.heap.stats();
         assert_eq!(stats.total_allocs - allocs, stats.total_frees - frees);
-        let exits = vm
-            .state
-            .baseline_jit()
-            .map(|c| c.live_frame_exits())
-            .unwrap_or_default();
-        (nz, first, out, live, exits)
+        let native = vm.state.baseline_jit().map(|cache| {
+            (
+                cache.live_frame_exits(),
+                cache.borrowed_sequence_exits(),
+                cache.borrowed_sequence_calls(),
+            )
+        }).unwrap_or_default();
+        (nz, first, out, live, native)
     };
 
     let (nz_t0, first_t0, out_t0, live_t0, _) = run(JitPolicy::Disabled, 60);
-    let (nz_jit, first_jit, out_jit, live_jit, exits) = run(JitPolicy::AllowNative, 60);
+    let (nz_jit, first_jit, out_jit, live_jit, native) = run(JitPolicy::AllowNative, 60);
     assert_eq!(first_jit.to_bits(), first_t0.to_bits(), "cold run_loop parity");
     assert_eq!(nz_t0.to_bits(), 0.0f64.to_bits(), "Tier-0 (-0.0).abs() == +0.0");
     assert_eq!(nz_jit.to_bits(), 0.0f64.to_bits(), "JIT (-0.0).abs() == +0.0");
@@ -3887,10 +3889,16 @@ fn run_loop(n: Int) -> Float {
     any(target_os = "macos", target_os = "linux", target_os = "freebsd", target_os = "windows")
 ))]
     {
-        assert!(exits.returned >= 300, "expected >= 300 native returns, got {exits:?}");
+        let (exits, groups, calls) = native;
+        // Each warm iteration has five distinct scalar methods on rho.
+        // A committed window contributes one physical return to the ledger.
+        // Check native coverage and dispatch reduction independently.
+        assert_eq!(groups, 60, "one shared receiver window per warm iteration");
+        assert_eq!(calls, 5 * groups, "each window must execute all five calls");
+        assert!(exits.returned >= groups && exits.returned < calls, "{native:?}");
         assert_eq!(exits.deoptimized, 0, "expected zero deopts, got {exits:?}");
     }
-    let _ = exits;
+    let _ = native;
 }
 
 #[cfg(feature = "codegen")]

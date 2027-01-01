@@ -47,6 +47,8 @@ pub(crate) struct Sequence<'a> {
     pub receiver: Reg,
     pub required: ViewKind,
     pub(super) prepares_call: bool,
+    // If present, this argument already holds the owner. Enter at Call.
+    pub(super) staged: Option<Reg>,
     steps: &'a [Wire],
     slots: &'a [JitSlot],
 }
@@ -125,7 +127,7 @@ enum Ready {
     Waiting(u16),
     // The direct-site interface cannot encode this operand in this image.
     Unaddressable,
-    // Seal the physical Ref once, together with the image-local entry.
+    // Seal the physical entry opcode together with the image-local entry.
     // Neither a cold wire nor an ordinal alone authorizes execution.
     Native {
         pc: u32,
@@ -162,6 +164,7 @@ struct Group {
     // Exclusive interval of one reader, including any preparation for
     // an adjacent ordinary call. Never includes that call or its result.
     prepares_call: bool,
+    staged: bool,
     begin: u16,
     end: u16,
     // Group indices. The next child to link and the first incompatible
@@ -176,7 +179,13 @@ struct Group {
 
 impl Group {
     fn same_root(&self, other: &Self) -> bool {
-        self.receiver == other.receiver && self.required() == other.required()
+        self.staged == other.staged
+            && self.receiver == other.receiver
+            && self.required() == other.required()
+    }
+
+    fn entry(&self, steps: &[Wire]) -> u32 {
+        steps[usize::from(self.begin) + usize::from(self.staged)].pc
     }
 
     fn accepts(&self, module: &VbcModule, child: &CompiledEntry) -> bool {
@@ -243,6 +252,7 @@ impl Body {
         let mut cursor = 0;
         let mut complete = 0;
         let mut flow = None;
+        let mut last_move = None;
         for _ in 0..MAX_JIT_INSTRUCTIONS {
             if cursor == body.len() {
                 break;
@@ -250,6 +260,24 @@ impl Body {
             let pc = cursor as u32;
             let op = decode_instruction(body, &mut cursor).ok()?;
             let next_pc = cursor as u32;
+            // A direct Call may follow a single receiver move with no guest
+            // Ref. Never reinterpret a loan move or a previous scalar result.
+            let previous = last_move.take();
+            if let Instruction::Mov { dst, src } = op {
+                last_move = Some((pc, dst, src));
+            }
+            if flow.is_none()
+                && let Some((start, dst, src)) = previous
+                && let Instruction::Call { args, .. } = op
+                && args.count == 1 && args.start == dst
+                && src != dst && src.0 < desc.register_count && dst.0 < desc.register_count
+            {
+                plan.steps.truncate(complete);
+                flow = Some(Flow {
+                    receiver: src, active: dst, begin: complete as u16, borrowing: true,
+                });
+                plan.steps.push(Wire { pc: start, next_pc: pc, dst, op: Op::Mov(src) });
+            }
             if let Instruction::Ref { dst, src } = op {
                 plan.steps.truncate(complete);
                 flow = None;
@@ -312,6 +340,30 @@ impl Body {
                     if root.writable {
                         continue;
                     }
+                    let staged = matches!(plan.steps[usize::from(chain.begin)].op, Op::Mov(_));
+                    if staged {
+                        // Keep the exact semantic Tier-0 borrow. The ABI may
+                        // retain it or erase only this outer reference, as in
+                        // classify_view_param and ordinary positional calls.
+                        use crate::types::{CbgrTier, Mutability, TypeRef};
+                        let Some([Some(semantic)]) = target.semantic_parameter_types() else {
+                            continue;
+                        };
+                        let abi = &target.params[0].type_ref;
+                        if !is_scalar_rep(cf.return_rep)
+                            || !matches!(
+                                semantic,
+                                TypeRef::Reference {
+                                    inner,
+                                    tier: CbgrTier::Tier0,
+                                    mutability: Mutability::Immutable,
+                                } if **inner == TypeRef::Concrete(type_id)
+                                    && (abi == semantic || abi == inner.as_ref())
+                            )
+                        {
+                            continue;
+                        }
+                    }
                     if !is_scalar_rep(cf.return_rep) {
                         // Only the existing Flow has proved the reference and
                         // its moves. Keep that prefix on physical fallthrough
@@ -319,6 +371,7 @@ impl Body {
                         // the next Ref to dispatch. No callee effects move.
                         let first = usize::from(chain.begin);
                         if let Some(previous) = plan.groups.last_mut()
+                            && !previous.staged
                             && previous.end == chain.begin
                             && previous.receiver == chain.receiver
                             && previous.required() == root.kind
@@ -337,6 +390,7 @@ impl Body {
                         fields: field_count,
                         callee,
                         prepares_call: false,
+                        staged,
                         begin: chain.begin,
                         end: 0,
                         linked: index,
@@ -371,7 +425,7 @@ impl Body {
         if plan.groups.len() > 1 {
             plan.by_pc.reserve(plan.groups.len());
             plan.by_pc
-                .insert(plan.steps[usize::from(plan.groups[0].begin)].pc, 0);
+                .insert(plan.groups[0].entry(&plan.steps), 0);
         }
         // Only physically adjacent sites share one native invocation.
         // Across a gap the two sites reuse their own compiled entries,
@@ -381,7 +435,7 @@ impl Body {
             let previous = &mut left[i - 1];
             let next = &mut right[0];
             plan.by_pc
-                .insert(plan.steps[usize::from(next.begin)].pc, i as u16);
+                .insert(next.entry(&plan.steps), i as u16);
             if !previous.same_root(next) {
                 continue;
             }
@@ -390,7 +444,7 @@ impl Body {
                 == plan.steps[usize::from(next.begin)].pc
             {
                 previous.limit = next.limit;
-            } else {
+            } else if !previous.staged {
                 previous.unary = true;
                 // A longer entry on the right always retains priority.
                 next.unary = usize::from(next.limit) == i + 1;
@@ -403,7 +457,7 @@ impl Body {
     // still require the image-local index of a possible multi-site body.
     fn wire_index(&self, pc: u32) -> Option<u16> {
         if let [only] = self.groups.as_slice() {
-            return (self.steps[usize::from(only.begin)].pc == pc).then_some(0);
+            return (only.entry(&self.steps) == pc).then_some(0);
         }
         self.by_pc.get(&pc).copied()
     }
@@ -544,7 +598,7 @@ impl Body {
     }
 
     // Dispatch and every linked edge carry a local ordinal. Check its
-    // exact Ref against the sealed entry without chasing head.begin into
+    // exact PC against the sealed entry without chasing head.begin into
     // the cold operand stream or retaining any live register binding.
     #[inline]
     pub(super) fn native_at(&self, pc: u32, index: u16) -> Option<&super::borrowed_run::Group> {
@@ -567,12 +621,14 @@ impl Body {
             return None;
         }
         let last = &self.groups[usize::from(head.linked) - 1];
+        let begin = usize::from(head.begin);
         Some(Sequence {
             caller,
             receiver: head.receiver,
             required: head.required(),
             prepares_call: last.prepares_call,
-            steps: &self.steps.as_slice()[usize::from(head.begin)..usize::from(last.end)],
+            staged: head.staged.then(|| self.steps[begin].dst),
+            steps: &self.steps.as_slice()[begin + usize::from(head.staged)..usize::from(last.end)],
             slots,
         })
     }
@@ -699,8 +755,18 @@ impl JitCache {
         let body = self.borrowed_plans.get_mut(&caller)?.as_deref_mut()?;
         let &index = body.by_pc.get(&pc)?;
         let head = body.groups.get_mut(usize::from(index))?;
-        let first = body.steps.get(usize::from(head.begin))?;
-        if first.pc != pc || !matches!(first.op, Op::Ref) {
+        let begin = usize::from(head.begin);
+        let first = body.steps.get(begin)?;
+        if head.staged {
+            let call = body.steps.get(begin + 1)?;
+            if call.pc != pc
+                || !matches!(first.op, Op::Mov(src) if src == head.receiver)
+                || first.next_pc != call.pc
+                || !matches!(call.op, Op::Call(arg, id) if arg == first.dst && id == head.callee)
+            {
+                return None;
+            }
+        } else if first.pc != pc || !matches!(first.op, Op::Ref) {
             return None;
         }
         let plan = head.ready.as_deref_mut()?;

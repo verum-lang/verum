@@ -3248,3 +3248,348 @@ fn installed_reader_group_survives_refused_arena_extension() {
     assert_eq!(hits(&vm), (before.0 + 1, before.1 + 2));
     assert_eq!(vm.state.baseline_jit().unwrap().arena_code_bytes(), original.0);
 }
+
+#[test]
+fn staged_views_accept_a_retained_shared_reference_but_not_a_weaker_abi() {
+    use crate::types::{CbgrTier, TypeRef};
+    if !host_supports_native_jit() {
+        return;
+    }
+    let ops = [
+        I::Nop,
+        I::Mov { dst: Reg(11), src: Reg(0) },
+        I::Call { dst: Reg(2), func_id: LEAF.0, args: RegRange::new(Reg(11), 1) },
+        I::Mov { dst: Reg(12), src: Reg(0) },
+        I::Call { dst: Reg(3), func_id: LEAF.0, args: RegRange::new(Reg(12), 1) },
+        I::BinaryI { op: BinaryIntOp::Add, dst: Reg(4), a: Reg(2), b: Reg(3) },
+        I::Ret { value: Reg(4) },
+    ];
+    for tier in [CbgrTier::Tier0, CbgrTier::Tier1] {
+        let mut m = division_module(&ops);
+        let leaf = &mut m.functions[LEAF.0 as usize];
+        let formal = TypeRef::reference(TypeRef::Concrete(ROW), Mutability::Immutable, tier);
+        leaf.params[0].type_ref = formal.clone();
+        leaf.semantic_params.as_mut().unwrap()[0] = Some(formal);
+        m.typed_facts = crate::typed_facts::TypedExecutionFacts::derive_for_module(&m);
+        let bytes = crate::serialize::serialize_interpreter_cache(&mut m).unwrap();
+        let mut vm = machine(&bytes, JitPolicy::AllowNative);
+        for x in [3, 4, 5] {
+            let arg = row(&mut vm, ROW, x);
+            let refs = vm.state.stats.cbgr_stats.tier0_refs;
+            let value = vm.execute_function_with_args(ROOT, &[arg]).unwrap();
+            assert_eq!(value.try_as_i64(), Some(2 * x));
+            assert_eq!(vm.state.stats.cbgr_stats.tier0_refs, refs);
+        }
+        assert_eq!(hits(&vm).0 > 0, tier == CbgrTier::Tier0);
+    }
+}
+
+#[test]
+fn staged_shared_calls_keep_raw_owners_and_replay_the_failing_child() {
+    if !host_supports_native_jit() {
+        return;
+    }
+    // A value carrier for a semantic shared reference. At the first Call
+    // the first Mov has retired, including any effects on the argument slot.
+    let ops = [
+        I::Nop,
+        I::Mov { dst: ARG, src: Reg(0) },
+        I::Call { dst: Reg(2), func_id: LEAF.0, args: RegRange::new(ARG, 1) },
+        I::Mov { dst: Reg(4), src: Reg(2) },
+        I::Mov { dst: Reg(128), src: Reg(0) },
+        I::Call { dst: Reg(3), func_id: WRAPPER.0, args: RegRange::new(Reg(128), 1) },
+        // A second, independent fault after both results are published.
+        I::LoadI { dst: Reg(6), value: 7 },
+        I::BinaryI { op: BinaryIntOp::Sub, dst: Reg(6), a: Reg(4), b: Reg(6) },
+        I::BinaryI { op: BinaryIntOp::Div, dst: Reg(7), a: Reg(3), b: Reg(6) },
+        I::Ret { value: Reg(7) },
+    ];
+    let bytes = image_for(&ops);
+    let pc: u32 = ops[..2].iter().map(|op| {
+        crate::bytecode::encode_instruction(op, &mut Default::default()) as u32
+    }).sum();
+    for fault in [1, 7] {
+        let mut tier0 = machine(&bytes, JitPolicy::Disabled);
+        let mut native = machine(&bytes, JitPolicy::AllowNative);
+        for vm in [&mut tier0, &mut native] {
+            for x in [3, 4, 5] {
+                let input = row(vm, ROW, x);
+                let refs = vm.state.stats.cbgr_stats.tier0_refs;
+                let value = vm.execute_function_with_args(ROOT, &[input]).unwrap();
+                assert_eq!(value.try_as_i64(), Some(12 / (x - 1) / (x - 7)));
+                assert_eq!(vm.state.stats.cbgr_stats.tier0_refs, refs);
+            }
+        }
+        let before = hits(&native);
+        assert!(before.0 > 0);
+        assert_eq!(before.1, 2 * before.0);
+        // An independently entered Call can have a different source with
+        // the very same record shape. Reject before executing either child.
+        let width = native.state.module.get_function(ROOT).unwrap().register_count;
+        native.state.call_stack.push_frame(ROOT, width, 0, Reg(0)).unwrap();
+        native.state.registers.push_frame(width);
+        native.state.call_stack.current_mut().unwrap().parameter_convention_checked = true;
+        let owner = row(&mut native, ROW, 3);
+        let other = row(&mut native, ROW, 4);
+        native.state.set_reg(Reg(0), owner);
+        native.state.set_reg(ARG, other);
+        native.state.set_reg(Reg(4), Value::from_i64(-9));
+        native.state.call_stack.set_pc(pc + 1);
+        let count = native.state.global_instruction_count;
+        assert!(!crate::jit::borrowed_run::execute(&mut native.state, ROOT, pc).unwrap());
+        assert_eq!(native.state.pc(), pc + 1);
+        assert_eq!(native.state.global_instruction_count, count);
+        assert_eq!(native.state.get_reg(Reg(4)).try_as_i64(), Some(-9));
+        assert_eq!(native.state.get_reg(ARG).bits(), other.bits());
+        assert_eq!(hits(&native), before);
+        let frame = native.state.call_stack.pop_frame().unwrap();
+        native.state.registers.pop_frame(frame.reg_base);
+
+        for vm in [&mut tier0, &mut native] {
+            let input = row(vm, ROW, fault);
+            let refs = vm.state.stats.cbgr_stats.tier0_refs;
+            assert!(matches!(
+                vm.execute_function_with_args(ROOT, &[input]),
+                Err(InterpreterError::DivisionByZero)
+            ));
+            let stack = &vm.state.call_stack;
+            assert_eq!(stack.current().unwrap().function, if fault == 1 { WRAPPER } else { ROOT });
+            assert_eq!(vm.state.stats.cbgr_stats.tier0_refs, refs);
+            let caller = stack.iter().next().unwrap();
+            let get = |reg| vm.state.registers.get(caller.reg_base, reg);
+            assert_eq!(get(ARG).bits(), input.bits());
+            assert_eq!(get(Reg(128)).bits(), input.bits());
+            assert_eq!(get(Reg(4)).try_as_i64(), Some(fault));
+            if fault == 7 {
+                assert_eq!(get(Reg(3)).try_as_i64(), Some(2));
+            }
+        }
+        assert_eq!(native.state.call_stack.stack_trace(), tier0.state.call_stack.stack_trace());
+        let retired = u64::from(fault == 7);
+        assert_eq!(hits(&native), (before.0 + retired, before.1 + 2 * retired));
+    }
+}
+
+fn staged_consumer_image() -> (verum_common::List<u8>, [u32; 12]) {
+    let ops = [
+        I::Nop,
+        I::LoadI { dst: Reg(12), value: -12 },
+        I::Mov { dst: Reg(11), src: Reg(0) },
+        I::Call { dst: Reg(2), func_id: LEAF.0, args: RegRange::new(Reg(11), 1) },
+        I::Mov { dst: Reg(4), src: Reg(2) },
+        I::Mov { dst: Reg(12), src: Reg(0) },
+        I::Call { dst: Reg(3), func_id: LEAF.0, args: RegRange::new(Reg(12), 1) },
+        I::Mov { dst: Reg(5), src: Reg(3) },
+        // A normal consumer reads the carrier of B after the return.
+        I::GetF { dst: Reg(13), obj: Reg(12), field_idx: 0 },
+        I::BinaryI { op: BinaryIntOp::Add, dst: Reg(14), a: Reg(4), b: Reg(5) },
+        I::BinaryI { op: BinaryIntOp::Add, dst: Reg(15), a: Reg(14), b: Reg(13) },
+        I::Ret { value: Reg(15) },
+    ];
+    let mut cursor = 0;
+    let pcs = ops.each_ref().map(|op| {
+        let pc = cursor;
+        cursor += crate::bytecode::encode_instruction(op, &mut Default::default()) as u32;
+        pc
+    });
+    (image_for(&ops), pcs)
+}
+
+#[test]
+fn staged_readers_preserve_paid_boundaries_and_the_consumers_argument() {
+    use crate::{interpreter::dispatch_loop_table, jit::borrowed_run::execute};
+    if !host_supports_native_jit() {
+        return;
+    }
+    let (bytes, pcs) = staged_consumer_image();
+    let warm = |policy| {
+        let mut vm = machine(&bytes, policy);
+        for x in [3, 5, 8] {
+            let input = row(&mut vm, ROW, x);
+            let result = vm.execute_function_with_args(ROOT, &[input]).unwrap();
+            assert_eq!(result.try_as_i64(), Some(3 * x));
+        }
+        vm
+    };
+    // Each leaf executes GetF and Ret. Stop before Call A, before the
+    // second Mov, before Call B, then before the consumer's GetF.
+    for (budget, stop) in [(3, 3), (7, 5), (8, 6), (12, 8)] {
+        // Enter each case from the same unmetered, already linked image.
+        let mut slow = warm(JitPolicy::Disabled);
+        let mut fast = warm(JitPolicy::AllowNative);
+        assert!(hits(&fast).0 > 0);
+        let snapshot = |vm: &mut Interpreter| {
+            let input = row(vm, ROW, 17);
+            let limit = vm.state.global_instruction_count + budget;
+            let refs = vm.state.stats.cbgr_stats.tier0_refs;
+            vm.state.config.max_instructions = limit;
+            assert!(matches!(
+                vm.execute_function_with_args(ROOT, &[input]),
+                Err(InterpreterError::InstructionLimitExceeded { count, limit: cap })
+                    if cap == limit && count == limit + 1
+            ));
+            let s = &mut vm.state;
+            let frame = s.call_stack.current().unwrap();
+            assert_eq!((s.call_stack.depth(), frame.function, frame.pc), (1, ROOT, pcs[stop]));
+            assert_eq!(s.get_reg(Reg(11)).bits(), input.bits());
+            if stop < 6 {
+                assert_eq!(s.get_reg(Reg(12)).try_as_i64(), Some(-12));
+            } else {
+                assert_eq!(s.get_reg(Reg(12)).bits(), input.bits());
+            }
+            if stop >= 5 {
+                assert_eq!(s.get_reg(Reg(4)).try_as_i64(), Some(17));
+            }
+            if stop == 8 {
+                assert_eq!(s.get_reg(Reg(5)).try_as_i64(), Some(17));
+            }
+            let generations = [0, 2, 3, 4, 5, 11, 12, 13].map(|r| {
+                s.registers.get_generation_epoch(frame.reg_base + r)
+            });
+            s.config.max_instructions = 0;
+            assert_eq!(dispatch_loop_table(s).unwrap().try_as_i64(), Some(51));
+            assert!(s.call_stack.is_empty());
+            assert_eq!(s.stats.cbgr_stats.tier0_refs, refs);
+            generations
+        };
+        assert_eq!(snapshot(&mut slow), snapshot(&mut fast), "budget {budget}");
+    }
+
+    // Protect B's argument slot, then just the subsequent consumer's
+    // destination. A real conflict must reject the whole group atomically.
+    for slot in [12, 13] {
+        let mut vm = warm(JitPolicy::AllowNative);
+        let input = row(&mut vm, ROW, 17);
+        let s = &mut vm.state;
+        let width = s.module.get_function(ROOT).unwrap().register_count;
+        let base = s.call_stack.push_frame(ROOT, width, 0, Reg(0)).unwrap();
+        s.registers.push_frame(width);
+        s.call_stack.current_mut().unwrap().parameter_convention_checked = true;
+        s.set_reg(Reg(0), input);
+        s.set_reg(Reg(11), input);
+        s.set_reg(Reg(4), Value::from_i64(-4));
+        s.set_reg(Reg(5), Value::from_i64(-5));
+        s.set_pc(pcs[3] + 1);
+        let refs = s.stats.cbgr_stats.tier0_refs;
+        let paid = s.global_instruction_count;
+        // Four additional operations would reach the exact-count boundary.
+        let charged = u64::MAX - crate::jit::NATIVE_FUEL - 4;
+        s.global_instruction_count = charged;
+        assert!(!s.in_test_dispatch(|s| execute(s, ROOT, pcs[3]).unwrap()));
+        assert_eq!((s.pc(), s.global_instruction_count), (pcs[3] + 1, charged));
+        assert_eq!(s.get_reg(Reg(4)).try_as_i64(), Some(-4));
+        assert_eq!(s.get_reg(Reg(5)).try_as_i64(), Some(-5));
+        s.global_instruction_count = paid;
+        s.in_test_dispatch(|s| {
+            s.with_sealed_test_list(Reg(slot), |s| {
+                let accepted = slot == 13;
+                assert_eq!(execute(s, ROOT, pcs[3]).unwrap(), accepted);
+                assert_eq!(s.global_instruction_count - paid, if accepted { 4 } else { 0 });
+                assert_eq!(s.pc(), if accepted { pcs[8] } else { pcs[3] + 1 });
+                if accepted {
+                    assert_eq!(s.get_reg(Reg(12)).bits(), input.bits());
+                }
+                for r in [4, 5] {
+                    let expected = if accepted { 17 } else { -i64::from(r) };
+                    assert_eq!(s.get_reg(Reg(r)).try_as_i64(), Some(expected));
+                }
+                assert_eq!(s.stats.cbgr_stats.tier0_refs, refs);
+            });
+        });
+        s.call_stack.pop_frame().unwrap();
+        s.registers.pop_frame(base);
+    }
+}
+
+#[test]
+fn resumed_staged_reader_observes_the_actual_argument_and_its_generation() {
+    use crate::interpreter::{CbgrTarget, CbgrViolationKind, dispatch_loop_table};
+    if !host_supports_native_jit() {
+        return;
+    }
+    let (bytes, pcs) = staged_consumer_image();
+    let after_get = crate::bytecode::encode_instruction(
+        &I::GetF { dst: Reg(1), obj: Reg(0), field_idx: 0 },
+        &mut Default::default(),
+    ) as u32;
+    for warm in [false, true] {
+        // Stop just before B, at its GetF, and immediately before its Ret.
+        for (budget, stale) in [(8, false), (8, true), (9, false), (10, false)] {
+            let inspect = |policy| {
+                let mut vm = machine(&bytes, policy);
+                if warm {
+                    for x in [3, 4, 5] {
+                        let arg = row(&mut vm, ROW, x);
+                        assert_eq!(
+                            vm.execute_function_with_args(ROOT, &[arg]).unwrap().try_as_i64(),
+                            Some(3 * x)
+                        );
+                    }
+                    if policy == JitPolicy::AllowNative {
+                        assert!(hits(&vm).0 > 0);
+                    }
+                }
+                let input = row(&mut vm, ROW, 17);
+                let other = row(&mut vm, ROW, 23);
+                let limit = vm.state.global_instruction_count + budget;
+                let refs = vm.state.stats.cbgr_stats.tier0_refs;
+                vm.state.config.max_instructions = limit;
+                assert!(matches!(
+                    vm.execute_function_with_args(ROOT, &[input]),
+                    Err(InterpreterError::InstructionLimitExceeded { count, limit: cap })
+                        if cap == limit && count == limit + 1
+                ));
+                let s = &mut vm.state;
+                let parent = s.call_stack.iter().next().unwrap();
+                let base = parent.reg_base;
+                assert_eq!(parent.pc, pcs[if budget == 8 { 6 } else { 7 }]);
+                assert_eq!(s.registers.get(base, Reg(4)).try_as_i64(), Some(17));
+                assert_eq!(s.registers.get(base, Reg(12)).bits(), input.bits());
+                let stop = s.call_stack.stack_trace();
+                s.config.max_instructions = 0;
+                if budget == 8 {
+                    assert_eq!(s.call_stack.depth(), 1);
+                    // The caller may now carry a different live place. Retain
+                    // the exact pointer in that place when retiring its loan.
+                    let slot = base + 21;
+                    s.set_reg(Reg(21), other);
+                    let issued = s.registers.get_generation(slot);
+                    let alias = Value::cbgr_regref(slot, issued, false);
+                    s.set_reg(Reg(12), alias);
+                    if stale {
+                        s.registers.bump_generation(slot);
+                        let current = s.registers.get_generation(slot);
+                        let failure = match dispatch_loop_table(s) {
+                            Err(InterpreterError::CbgrPanic { failure, .. }) => failure,
+                            result => panic!("expected a stale argument, got {result:?}"),
+                        };
+                        assert_eq!(failure.kind, CbgrViolationKind::GenerationMismatch);
+                        assert_eq!(failure.target, CbgrTarget::Register(slot));
+                        assert_eq!(failure.expected, Some(u64::from(issued)));
+                        assert_eq!(failure.actual, Some(u64::from(current)));
+                        assert_eq!(s.call_stack.depth(), 2);
+                        assert_eq!(s.call_stack.current().unwrap().function, LEAF);
+                        assert_eq!(s.pc(), after_get);
+                        assert_eq!(s.registers.get(base, Reg(4)).try_as_i64(), Some(17));
+                        assert_eq!(s.registers.get(base, Reg(12)).bits(), alias.bits());
+                        assert_eq!(s.stats.cbgr_stats.tier0_refs, refs);
+                        return (stop, s.call_stack.stack_trace());
+                    }
+                } else {
+                    assert_eq!(s.call_stack.depth(), 2);
+                    assert_eq!(s.call_stack.current().unwrap().function, LEAF);
+                    assert_eq!(s.pc(), if budget == 9 { 0 } else { after_get });
+                    if budget == 10 {
+                        assert_eq!(s.get_reg(Reg(1)).try_as_i64(), Some(17));
+                    }
+                }
+                let result = dispatch_loop_table(s).unwrap().try_as_i64();
+                assert_eq!(result, Some(if budget == 8 { 17 + 23 + 23 } else { 51 }));
+                assert!(s.call_stack.is_empty());
+                assert_eq!(s.stats.cbgr_stats.tier0_refs, refs);
+                (stop, s.call_stack.stack_trace())
+            };
+            assert_eq!(inspect(JitPolicy::Disabled), inspect(JitPolicy::AllowNative));
+        }
+    }
+}
