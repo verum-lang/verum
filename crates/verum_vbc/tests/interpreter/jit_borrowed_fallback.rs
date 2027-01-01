@@ -731,11 +731,22 @@ fn warm_group_tail_and_singleton_stop_before_the_gap_and_roll_back() {
                 vm.state.set_reg(reg, Value::unit());
             }
             let before = snapshot(&vm);
+            #[cfg(feature = "dispatch_samples")]
+            let physical = vm.state.baseline_jit().unwrap().native_window_returns();
             assert_eq!(
                 execute(&mut vm.state, ROOT, pc).unwrap(),
                 accept,
                 "pc={pc}, charged={charged}, limit={limit}"
             );
+            #[cfg(feature = "dispatch_samples")]
+            {
+                // A wide return fails publication *after* the native call.
+                // All other denials here occur during admission.
+                let delta = u64::from(accept || input.bits() == wide.bits());
+                let after = vm.state.baseline_jit().unwrap().native_window_returns();
+                assert_eq!(after.readers - physical.readers, delta);
+                assert_eq!(after.total() - physical.total(), delta);
+            }
             if !accept {
                 assert_eq!(snapshot(&vm), before);
                 continue;
@@ -929,6 +940,11 @@ fn writable_deopt_after_inline_mutation_keeps_only_the_guest_frame() {
         "two private inline registers"
     );
     assert_eq!(cache.live_frame_exits().deoptimized, 1);
+    #[cfg(feature = "dispatch_samples")]
+    {
+        let physical = cache.native_window_returns();
+        assert_eq!((physical.direct, physical.total()), (1, 1));
+    }
     let frame = state.call_stack.current().unwrap();
     assert_eq!((frame.function, frame.pc), (WRAPPER, div));
     assert_eq!(state.get_reg(Reg(0)).bits(), loan.bits());
@@ -2113,6 +2129,8 @@ fn late_reader_conflict_preserves_both_returns_and_stops_before_the_third_ref() 
                 .load(Ordering::Relaxed)
         };
         let before = transfers(cache);
+        #[cfg(feature = "dispatch_samples")]
+        let logical = cache.function_exit_breakdown().unwrap();
         #[cfg(target_arch = "aarch64")]
         let pairs = cache.borrowed_group(ROOT, pcs[1]).unwrap().paired_attempts();
         s.in_test_dispatch(|s| {
@@ -2129,6 +2147,16 @@ fn late_reader_conflict_preserves_both_returns_and_stops_before_the_third_ref() 
         let cache = s.baseline_jit().unwrap();
         assert_eq!(cache.live_frame_exits().returned - returned, 2 + third);
         assert_eq!(transfers(cache) - before, third);
+        #[cfg(feature = "dispatch_samples")]
+        {
+            // C is unpaired and counted only on publication.
+            let paired = u64::from(cfg!(target_arch = "aarch64"));
+            let after = cache.function_exit_breakdown().unwrap();
+            assert_eq!(after.ordinary, logical.ordinary);
+            assert_eq!(after.pair_first - logical.pair_first, paired);
+            assert_eq!(after.pair_second - logical.pair_second, paired);
+            assert_eq!(after.readers - logical.readers, 2 * (1 - paired) + third);
+        }
         #[cfg(target_arch = "aarch64")]
         assert_eq!(
             cache.borrowed_group(ROOT, pcs[1]).unwrap().paired_attempts(),
@@ -2396,6 +2424,8 @@ fn float_reader_checks_the_third_view_only_on_the_taken_edge() {
         s.set_reg(Reg(0), input);
         s.set_reg(Reg(5), Value::unit());
         s.set_reg(Reg(7), Value::unit());
+        #[cfg(feature = "dispatch_samples")]
+        let logical = s.baseline_jit().unwrap().function_exit_breakdown().unwrap();
         s.set_pc(pcs[1]);
         #[cfg(target_arch = "aarch64")]
         let progress = |state: &crate::interpreter::InterpreterState| {
@@ -2405,6 +2435,8 @@ fn float_reader_checks_the_third_view_only_on_the_taken_edge() {
         };
         #[cfg(target_arch = "aarch64")]
         let (inputs, projections) = progress(s);
+        #[cfg(feature = "dispatch_samples")]
+        let physical = s.baseline_jit().unwrap().native_window_returns();
         let count = s.global_instruction_count;
         let refs = s.stats.cbgr_stats.tier0_refs;
         assert!(s.in_test_dispatch(|s| execute(s, ROOT, pcs[1]).unwrap()));
@@ -2413,6 +2445,17 @@ fn float_reader_checks_the_third_view_only_on_the_taken_edge() {
         assert_eq!(s.pc(), pcs[stop]);
         assert_eq!(s.global_instruction_count, count + steps);
         let published = u64::from(stop == 13);
+        #[cfg(feature = "dispatch_samples")]
+        {
+            // The optional suffix callback never returns the native window.
+            // The two independent entries on x86 return separately.
+            let paired = u64::from(cfg!(target_arch = "aarch64"));
+            let separate = (1 - paired) * (1 + published);
+            let after = s.baseline_jit().unwrap().native_window_returns();
+            assert_eq!(after.pairs - physical.pairs, paired);
+            assert_eq!(after.readers - physical.readers, separate);
+            assert_eq!(after.total() - physical.total(), paired + separate);
+        }
         assert_eq!(s.stats.cbgr_stats.tier0_refs - refs, 1 + published);
         assert_eq!(s.get_reg(Reg(4)).bits(), Value::from_f64(x).bits());
         let test = if stop == 5 {
@@ -2427,6 +2470,16 @@ fn float_reader_checks_the_third_view_only_on_the_taken_edge() {
         };
         assert_eq!(s.get_reg(Reg(7)), test);
         assert_eq!(s.get_reg(Reg(5)), b);
+        #[cfg(feature = "dispatch_samples")]
+        {
+            // Neither declining the arm nor rejecting its extra view publishes B.
+            let paired = u64::from(cfg!(target_arch = "aarch64"));
+            let after = s.baseline_jit().unwrap().function_exit_breakdown().unwrap();
+            assert_eq!(after.ordinary, logical.ordinary);
+            assert_eq!(after.pair_first - logical.pair_first, paired);
+            assert_eq!(after.pair_second - logical.pair_second, paired * published);
+            assert_eq!(after.readers - logical.readers, (1 - paired) * (1 + published));
+        }
         let result = dispatch_loop_table(s);
         if x > 0.0 && n == 1 {
             assert!(matches!(

@@ -342,7 +342,17 @@ fn recheck_extra_input_owner_and_work_before_crossing_each_time() {
             s.set_reg(TEMP, Value::from_i64(41));
             let before = s.registers.get_generation(u32::from(TEMP.0));
             let joined = s.baseline_jit().unwrap().joined_osr_exits();
+            #[cfg(feature = "dispatch_samples")]
+            let physical = s.baseline_jit().unwrap().native_window_returns();
             let step = try_execute_live_osr_loop(s, ENTRY, pc[2], budget, None).unwrap();
+            #[cfg(feature = "dispatch_samples")]
+            {
+                // The original head, a side exit and the entire chain all
+                // cross the outer ABI exactly once.
+                let after = s.baseline_jit().unwrap().native_window_returns();
+                assert_eq!(after.osr - physical.osr, 1);
+                assert_eq!(after.total() - physical.total(), 1);
+            }
             assert!(matches!(step, LiveJitStep::Deopted));
             assert_eq!(s.call_stack.current().unwrap().pc, pc[expected_pc]);
             assert_eq!(s.get_reg(SUM).try_as_f64(), Some(sum));

@@ -221,13 +221,26 @@ impl OsrSamples {
     }
 }
 
+/// Disjoint logical contributions to [`JitCache::whole_function_exits`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FunctionExitBreakdown {
+    /// Direct calls and ordinary frames, including root invocations.
+    pub ordinary: LiveFrameExits,
+    /// Single readers outside a paired entry, including group continuations.
+    pub readers: u64,
+    /// First and second results committed by paired entries, respectively.
+    pub pair_first: u64,
+    pub pair_second: u64,
+}
+
 impl JitCache {
     pub fn osr_samples(&self) -> &OsrSamples {
         &self.osr_samples
     }
 
-    /// Exclude OSR and shared-reader groups from the combined totals. A saturated or inconsistent
-    /// total does not support exact attribution.
+    /// Exclude OSR and multi-reader groups. Each published unary reader,
+    /// including either half of a native pair, counts as a whole function.
+    /// A saturated or inconsistent total does not support exact attribution.
     pub fn whole_function_exits(&self) -> Maybe<LiveFrameExits> {
         let total = self.live_frame_exits();
         if total.returned == u64::MAX || total.deoptimized == u64::MAX {
@@ -240,6 +253,24 @@ impl JitCache {
                 .deoptimized
                 .checked_sub(osr.deoptimized)?
                 .checked_sub(osr.entry_guards)?,
+        })
+    }
+
+    /// Partition the same totals by publication path. A native entry that
+    /// exits without publishing its result adds no reader to this ledger.
+    pub fn function_exit_breakdown(&self) -> Maybe<FunctionExitBreakdown> {
+        let mut ordinary = self.whole_function_exits()?;
+        let p = self.reader_publications;
+        if p.pair_second > p.pair_first {
+            return None;
+        }
+        let unary = p.windows.checked_sub(self.borrowed_sequence_exits())?;
+        ordinary.returned = ordinary.returned.checked_sub(unary)?;
+        Some(FunctionExitBreakdown {
+            ordinary,
+            readers: unary.checked_sub(p.pair_first)?.checked_sub(p.pair_second)?,
+            pair_first: p.pair_first,
+            pair_second: p.pair_second,
         })
     }
 }

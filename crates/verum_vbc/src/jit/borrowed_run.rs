@@ -10,7 +10,7 @@ use super::{
     NATIVE_FUEL, NativeViews, Reg, STACK_REG_WINDOW, STATUS_NORMAL_RETURN, Value, ValueRep,
     VerifiedArrayViewParam,
     borrowed_calls::{BorrowedRoute, Operation},
-    fits_unmetered, live_allowance, run_native_window,
+    fits_unmetered, live_allowance, run_counted_window,
 };
 use crate::interpreter::dispatch_table::handlers;
 use crate::value::{MAX_SMALL_INT, MIN_SMALL_INT};
@@ -242,6 +242,14 @@ pub(super) struct Group {
     pub(super) transfer_attempts: std::sync::atomic::AtomicU64,
 }
 
+#[cfg(feature = "dispatch_samples")]
+#[derive(Default, Clone, Copy)]
+pub(super) struct ReaderPublications {
+    pub(super) windows: u64,
+    pub(super) pair_first: u64,
+    pub(super) pair_second: u64,
+}
+
 impl JitCache {
     /// Successfully committed shared-receiver groups.
     pub fn borrowed_sequence_exits(&self) -> u64 {
@@ -439,10 +447,25 @@ impl JitCache {
         };
         let count = group.results.len() as u64;
         let mut returned = 0;
-        let result = group.invoke(frame, body, &mut returned);
+        #[cfg(feature = "dispatch_samples")]
+        let mut physical = self.native_returns;
+        #[cfg(feature = "dispatch_samples")]
+        let mut published = self.reader_publications;
+        let result = group.invoke(
+            frame,
+            body,
+            &mut returned,
+            #[cfg(feature = "dispatch_samples")]
+            &mut physical,
+            #[cfg(all(feature = "dispatch_samples", target_arch = "aarch64"))]
+            &mut published,
+        );
         #[cfg(feature = "dispatch_samples")]
         {
-            // Only invoke_window increments returned, after publication.
+            self.native_returns = physical;
+            published.windows = published.windows.saturating_add(returned);
+            self.reader_publications = published;
+            // Only publish_window increments returned, after publication.
             self.borrowed_window_transfers = self
                 .borrowed_window_transfers
                 .saturating_add(returned.saturating_sub(1));
@@ -651,6 +674,9 @@ impl Group {
         frame: ReaderFrame<'_>,
         body: &'body super::borrowed_calls::Body,
         returned: &mut u64,
+        #[cfg(feature = "dispatch_samples")] physical: &mut super::NativeWindowReturns,
+        #[cfg(all(feature = "dispatch_samples", target_arch = "aarch64"))]
+        published: &mut ReaderPublications,
     ) -> InterpreterResult<bool> {
         let ReaderFrame { state, caller } = frame;
         let Some(loan) = handlers::borrowed_receiver(state, self.receiver) else {
@@ -690,7 +716,19 @@ impl Group {
         #[cfg(target_arch = "aarch64")]
         if let Some(pair) = &self.paired {
             match pair.invoke(
-                self, body, state, caller, &inputs, &first, views, scratch, returned,
+                self,
+                body,
+                state,
+                caller,
+                &inputs,
+                &first,
+                views,
+                scratch,
+                returned,
+                #[cfg(feature = "dispatch_samples")]
+                physical,
+                #[cfg(feature = "dispatch_samples")]
+                published,
             )? {
                 pair::Attempt::Separate => {}
                 pair::Attempt::Resume(progress) => return Ok(progress),
@@ -705,6 +743,8 @@ impl Group {
                 &views[..slots],
                 &mut scratch[..len],
                 returned,
+                #[cfg(feature = "dispatch_samples")]
+                physical,
             )?
         {
             return Ok(false);
@@ -782,6 +822,8 @@ impl Group {
                 window_views,
                 &mut scratch[..next.window.registers()],
                 returned,
+                #[cfg(feature = "dispatch_samples")]
+                physical,
             )? {
                 break;
             }
@@ -798,14 +840,17 @@ impl Group {
         views: &[JitArrayView],
         window: &mut [i64],
         returned: &mut u64,
+        #[cfg(feature = "dispatch_samples")] physical: &mut super::NativeWindowReturns,
     ) -> InterpreterResult<bool> {
         debug_assert_eq!(window.len(), self.window.slots(self.results.len()));
-        let exit = run_native_window(
+        let exit = run_counted_window(
             self.entry,
             window,
             NativeViews::Fixed(views),
             NATIVE_FUEL,
             &mut 0,
+            #[cfg(feature = "dispatch_samples")]
+            &mut physical.readers,
         )?;
         Ok(self.publish_window(state, _caller, admission, window, returned, exit))
     }

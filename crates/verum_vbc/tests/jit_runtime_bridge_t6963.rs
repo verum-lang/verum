@@ -306,6 +306,12 @@ fn live_parity_zero_inplace_and_relocating_fill_with_exact_telemetry() {
         assert_eq!(res.as_f64(), 25.0, "iter={iter}");
     }
     let stats = jit.state.baseline_jit().expect("jit cache").runtime_bridge_stats();
+    #[cfg(feature = "dispatch_samples")]
+    {
+        // The callback resumes native execution inside the same entry.
+        let physical = jit.state.baseline_jit().unwrap().native_window_returns();
+        assert_eq!((physical.frame, physical.total()), (33, 33));
+    }
     assert_eq!(stats.runtime_calls, 33);
     assert_eq!(stats.native_continuations, 33);
     assert_eq!(stats.reentries, 0);

@@ -56,11 +56,21 @@ records the verified function range before dispatch adds wrappers.
 * Two neighbouring sites in the reader plan can use the same receiver
   register and record layout with intervening instructions. A single
   reader at such a boundary can reuse its compiled entry with the
-  ordinary scalar return ABI. The VM executes the gap normally. Each
-  entry checks the current loan and rebuilds the view table, so rebinding
-  the receiver in the gap takes effect. No native wrapper is emitted.
-  Truncating a group after a child fails verification cannot create a
-  single-reader entry.
+  ordinary scalar return ABI. Truncating a group after a child fails
+  verification cannot create a single-reader entry.
+* A [checked scalar branch](../../crates/verum_vbc/src/interpreter/dispatch_table/handlers/scalar_run/indexed_reads/graph/readers.rs)
+  can connect a committed group of two to fifteen readers to one more
+  reader. The branch may read only surviving scalar results of the group.
+  The successor must use the same receiver and pass a fresh check of
+  its destination slots and views. If admission fails, the published
+  results remain visible and dispatch resumes at the unpaid instruction.
+  This path stops after the successor, even if the successor has its own
+  outgoing branch. Independently linked single readers can form longer
+  chains within the same sixteen-reader limit.
+* Dispatch executes other gaps normally. A group can prepare the loan
+  and argument move of an ordinary call, leaving the call itself unpaid.
+  A subsequent reader checks the current binding again, so replacing a
+  receiver across that call takes effect.
 
 The dispatch loop uses one byte-indexed table to select candidate
 scalar runs, OSR headers and reader groups. A `Len` can try both OSR
@@ -73,8 +83,17 @@ For a successful group, `live_frame_exits().returned` increases by one.
 `borrowed_sequence_exits()` counts these returns and
 `borrowed_sequence_calls()` counts the guest calls they completed.
 With `dispatch_samples`, subtract clean OSR exits and successful groups
-from the total to get whole-function returns. With `heap_census` also
-enabled, `jit_direct_return` identifies a direct call at its call opcode.
+from the total to get whole-function returns. The `function_exit_breakdown()`
+projection splits that figure into ordinary frame and direct-call returns
+(`ordinary.returned`), individual readers outside paired entries (`readers`),
+and each published half of a pair (`pair_first`, `pair_second`). An early
+exit after publishing only the first result contributes only to `pair_first`.
+The projection returns `None` for saturated or inconsistent totals.
+`native_window_returns().total()` counts physical returns from outer JIT
+entries, including discarded attempts. A pair returns once even when it
+publishes both results. Nested native calls and callbacks stay inside the
+outer entry. With `heap_census` also enabled, `jit_direct_return` identifies
+a direct call at its call opcode.
 `jit_reader_return` identifies a single reader at its initial `Ref` PC
 and names the actual callee. This counts as one whole-function return
 and leaves both group counters unchanged. `jit_shared_readers` uses the

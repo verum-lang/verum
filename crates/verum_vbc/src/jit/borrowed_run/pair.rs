@@ -56,7 +56,7 @@ impl Suffix<'_> {
 // children have a null context. The first has returned, the second cannot
 // start until this exclusive descriptor update succeeds.
 pub(in crate::jit) unsafe extern "C" fn resolve_suffix(ptr: *mut c_void) -> u32 {
-    // SAFETY: run_native_window supplied this live, invocation-local Suffix.
+    // SAFETY: run_counted_window supplied this live, invocation-local Suffix.
     let Some(ctx) = (unsafe { ptr.cast::<Suffix<'_>>().as_mut() }) else {
         return 0;
     };
@@ -160,6 +160,8 @@ impl Paired {
         views: &mut [JitArrayView],
         scratch: &mut [i64],
         returned: &mut u64,
+        #[cfg(feature = "dispatch_samples")] physical: &mut super::super::NativeWindowReturns,
+        #[cfg(feature = "dispatch_samples")] published: &mut ReaderPublications,
     ) -> InterpreterResult<Attempt<'a>> {
         let Some((edge, b)) = self.eligible(a, body, state, caller, inputs, first) else {
             return Ok(Attempt::Separate);
@@ -178,12 +180,14 @@ impl Paired {
         #[cfg(test)]
         self.invocations
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let mut exit = run_native_window(
+        let mut exit = run_counted_window(
             self.entry,
             &mut scratch[..self.words],
             NativeViews::Reader(&mut suffix),
             NATIVE_FUEL,
             &mut 0,
+            #[cfg(feature = "dispatch_samples")]
+            &mut physical.pairs,
         )?;
         let raw = &scratch[self.start..self.words];
         let phase = raw[0];
@@ -200,6 +204,10 @@ impl Paired {
         };
         if !a.publish_window(state, caller, first, &[], returned, first_exit) {
             return Ok(Attempt::Resume(false));
+        }
+        #[cfg(feature = "dispatch_samples")]
+        {
+            published.pair_first = published.pair_first.saturating_add(1);
         }
         if phase == 1
             || edge
@@ -222,6 +230,10 @@ impl Paired {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         exit.value = raw[3];
         if b.publish_window(state, caller, &second, &[], returned, exit) {
+            #[cfg(feature = "dispatch_samples")]
+            {
+                published.pair_second = published.pair_second.saturating_add(1);
+            }
             Ok(Attempt::Completed(b))
         } else {
             Ok(Attempt::Resume(true))

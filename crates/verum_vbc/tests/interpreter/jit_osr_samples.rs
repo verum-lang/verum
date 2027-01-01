@@ -164,6 +164,13 @@ mod live {
         let cache = vm.state.baseline_jit().unwrap();
         assert_eq!(cache.whole_function_exits(), Some(whole));
         assert_eq!(
+            cache.function_exit_breakdown(),
+            Some(FunctionExitBreakdown {
+                ordinary: whole,
+                ..Default::default()
+            })
+        );
+        assert_eq!(
             cache.live_frame_exits(),
             LiveFrameExits {
                 returned: 3,
@@ -188,6 +195,21 @@ mod live {
         }
         assert_eq!(rows.next(), None);
         assert_eq!(cache.osr_samples().unattributed(), OsrExits::default());
+    }
+
+    #[test]
+    fn reader_breakdown_declines_inconsistent_or_saturated_ledgers() {
+        let mut vm = machine();
+        let cache = vm.state.baseline_jit.as_mut().unwrap();
+        cache.reader_publications.windows = 1;
+        assert_eq!(cache.function_exit_breakdown(), None);
+        cache.exits.returned = 1;
+        assert_eq!(cache.function_exit_breakdown().unwrap().readers, 1);
+        cache.reader_publications.pair_second = 1;
+        assert_eq!(cache.function_exit_breakdown(), None);
+        cache.reader_publications.pair_second = 0;
+        cache.exits.returned = u64::MAX;
+        assert_eq!(cache.function_exit_breakdown(), None);
     }
 
     #[test]

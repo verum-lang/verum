@@ -269,6 +269,9 @@ fn direct_and_shared_reader_sites_partition_the_native_exits() {
         assert_eq!(cache.joined_osr_exits(), 0);
         assert_eq!(cache.osr_samples().totals(), Default::default());
         assert_eq!(cache.osr_samples().rows().count(), 0);
+        let split = cache.function_exit_breakdown().unwrap();
+        assert_eq!(split.ordinary.returned, direct);
+        assert_eq!((split.readers, split.pair_first, split.pair_second), (0, 0, 0));
         assert_eq!(
             cache.whole_function_exits(),
             Some(LiveFrameExits {
@@ -340,6 +343,16 @@ fn separated_readers_rebind_without_emitting_or_counting_a_group() {
         assert_eq!(hits(&vm), (0, 0));
         let cache = vm.state.baseline_jit().unwrap();
         assert_eq!(cache.live_frame_exits().returned, 2 * round);
+        #[cfg(feature = "dispatch_samples")]
+        {
+            // The first two calls dispatch directly. Only later entries
+            // use the installed readers, with the same combined total.
+            let split = cache.function_exit_breakdown().unwrap();
+            assert_eq!(cache.whole_function_exits().unwrap().returned, 2 * round);
+            assert_eq!(split.ordinary.returned, 2);
+            assert_eq!(split.readers, 2 * (round - 1));
+            assert_eq!((split.pair_first, split.pair_second), (0, 0));
+        }
         assert_eq!(
             *compiled.get_or_insert(cache.arena_code_bytes()),
             cache.arena_code_bytes()

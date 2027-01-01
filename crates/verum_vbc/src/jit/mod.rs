@@ -49,7 +49,7 @@ pub use backend::{
     host_native_arch, host_supports_native_jit, EmittedCode, NativeArch, PcMapEntry, X86CallingConv,
 };
 #[cfg(feature = "dispatch_samples")]
-pub use osr_samples::{AdmissionSample, OsrExits, OsrSample, OsrSamples};
+pub use osr_samples::{AdmissionSample, FunctionExitBreakdown, OsrExits, OsrSample, OsrSamples};
 pub use runtime_bridge::RuntimeBridgeStats;
 
 use crate::instruction::Reg;
@@ -1053,13 +1053,41 @@ enum CompileSlotOutcome {
     Rejected,
 }
 
-/// Completed native transitions from the live VM, per image. Compiling a
-/// function, invoking a standalone entry or declining a view counts neither.
+/// Logical transitions published to the live VM, per image. A paired
+/// reader entry may publish two windows. A discarded probe publishes none.
 /// A native-to-native call belongs to its outer frame.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct LiveFrameExits {
     pub returned: u64,
     pub deoptimized: u64,
+}
+
+/// Physical returns from outer native entries into the live VM, per image.
+/// Count before validating the status or publishing any guest results. This
+/// includes guard failures and discarded speculation. Standalone invocations,
+/// native children, callbacks and declined admissions contribute nothing.
+#[cfg(feature = "dispatch_samples")]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NativeWindowReturns {
+    pub direct: u64,
+    pub frame: u64,
+    /// One per OSR invocation, including a chain with any number of regions.
+    pub osr: u64,
+    /// Single readers and contiguous multi-reader groups.
+    pub readers: u64,
+    /// One per paired entry regardless of which children published.
+    pub pairs: u64,
+}
+
+#[cfg(feature = "dispatch_samples")]
+impl NativeWindowReturns {
+    pub fn total(self) -> u64 {
+        self.direct
+            .saturating_add(self.frame)
+            .saturating_add(self.osr)
+            .saturating_add(self.readers)
+            .saturating_add(self.pairs)
+    }
 }
 
 /// Per-image W^X code cache owned by [`InterpreterState`] when opted into
@@ -1076,6 +1104,10 @@ pub struct JitCache {
     slots: List<JitSlot>,
     loop_groups: List<List<CompiledOsrLoop>>,
     exits: LiveFrameExits,
+    #[cfg(feature = "dispatch_samples")]
+    native_returns: NativeWindowReturns,
+    #[cfg(feature = "dispatch_samples")]
+    reader_publications: borrowed_run::ReaderPublications,
     joined_osr_exits: u64,
     borrowed_plans: borrowed_calls::Plans,
     borrowed_exits: u64,
@@ -1103,6 +1135,10 @@ impl JitCache {
             slots,
             loop_groups: List::new(),
             exits: LiveFrameExits::default(),
+            #[cfg(feature = "dispatch_samples")]
+            native_returns: NativeWindowReturns::default(),
+            #[cfg(feature = "dispatch_samples")]
+            reader_publications: borrowed_run::ReaderPublications::default(),
             joined_osr_exits: 0,
             borrowed_plans: borrowed_calls::Plans::default(),
             borrowed_exits: 0,
@@ -1160,6 +1196,11 @@ impl JitCache {
 
     pub fn live_frame_exits(&self) -> LiveFrameExits {
         self.exits
+    }
+
+    #[cfg(feature = "dispatch_samples")]
+    pub fn native_window_returns(&self) -> NativeWindowReturns {
+        self.native_returns
     }
 
     pub fn runtime_bridge_stats(&self) -> RuntimeBridgeStats {
@@ -1874,6 +1915,8 @@ pub(crate) fn try_execute_direct_call(
 
     // Only the pre-entry guards and read-only deopts may restart at pc 0.
     // Every error after a writable entry is terminal for this invocation.
+    #[cfg(feature = "dispatch_samples")]
+    let mut physical = cache.native_returns.direct;
     let outcome = (|| -> InterpreterResult<DirectOutcome> {
         cache.select_metering(false);
         let Some(entry) = cache.get_or_compile(&state.module, func_id) else {
@@ -1920,12 +1963,14 @@ pub(crate) fn try_execute_direct_call(
             return Ok(DirectOutcome::Fallback);
         }
 
-        let exit = run_native_window(
+        let exit = run_counted_window(
             entry.entry_ptr,
             regs,
             NativeViews::Fixed(active_views),
             NATIVE_FUEL,
             &mut 0,
+            #[cfg(feature = "dispatch_samples")]
+            &mut physical,
         )?;
         if exit.status != STATUS_NORMAL_RETURN && !view_params.iter().any(|vp| vp.writable) {
             return Ok(DirectOutcome::Fallback);
@@ -1986,6 +2031,10 @@ pub(crate) fn try_execute_direct_call(
         }
         Ok(DirectOutcome::Fallback) | Err(_) => {}
     }
+    #[cfg(feature = "dispatch_samples")]
+    {
+        cache.native_returns.direct = physical;
+    }
     state.baseline_jit = Some(cache);
     Ok(!matches!(outcome?, DirectOutcome::Fallback))
 }
@@ -2042,6 +2091,8 @@ fn execute_live_frame(
 
     let mut bridge = None;
     let mut deferred_error: Option<InterpreterError> = None;
+    #[cfg(feature = "dispatch_samples")]
+    let mut physical = cache.native_returns.frame;
     let step_result = (|| -> InterpreterResult<LiveJitStep> {
         let metered = allowance.is_some();
         cache.select_metering(metered);
@@ -2122,14 +2173,18 @@ fn execute_live_frame(
                 allowance,
                 timeout_deadline,
                 &mut bridge,
+                #[cfg(feature = "dispatch_samples")]
+                &mut physical,
             )?
         } else {
-            run_native_window(
+            run_counted_window(
                 entry.entry_ptr,
                 regs,
                 NativeViews::Fixed(active_views),
                 fuel,
                 &mut retired,
+                #[cfg(feature = "dispatch_samples")]
+                &mut physical,
             )?
         };
 
@@ -2196,6 +2251,10 @@ fn execute_live_frame(
             cache.exits.deoptimized = cache.exits.deoptimized.saturating_add(1);
         }
         Ok(LiveJitStep::Skipped) | Err(_) => {}
+    }
+    #[cfg(feature = "dispatch_samples")]
+    {
+        cache.native_returns.frame = physical;
     }
     state.baseline_jit = Some(cache);
     step_result
@@ -2284,6 +2343,7 @@ fn run_bridged_window(
     allowance: Option<u64>,
     deadline: Option<Instant>,
     completed: &mut Option<BridgeExit>,
+    #[cfg(feature = "dispatch_samples")] physical: &mut u64,
 ) -> InterpreterResult<WindowExit> {
     let mut ctx = runtime_bridge::JitRuntimeContext::new(
         state,
@@ -2295,12 +2355,14 @@ fn run_bridged_window(
         allowance.is_some(),
         deadline,
     );
-    let exit = run_native_window(
+    let exit = run_counted_window(
         entry_ptr,
         buf,
         NativeViews::Refreshable(&mut ctx),
         fuel,
         retired,
+        #[cfg(feature = "dispatch_samples")]
+        physical,
     )?;
     *completed = Some(BridgeExit {
         stats: ctx.stats,
@@ -2311,6 +2373,7 @@ fn run_bridged_window(
     Ok(exit)
 }
 
+// Standalone execution and backend probes have no live VM to charge.
 #[inline]
 fn run_native_window(
     entry_ptr: usize,
@@ -2318,6 +2381,26 @@ fn run_native_window(
     views: NativeViews<'_>,
     fuel: u64,
     retired: &mut u64,
+) -> InterpreterResult<WindowExit> {
+    run_counted_window(
+        entry_ptr,
+        buf,
+        views,
+        fuel,
+        retired,
+        #[cfg(feature = "dispatch_samples")]
+        &mut 0,
+    )
+}
+
+#[inline]
+fn run_counted_window(
+    entry_ptr: usize,
+    buf: &mut [i64],
+    views: NativeViews<'_>,
+    fuel: u64,
+    retired: &mut u64,
+    #[cfg(feature = "dispatch_samples")] physical: &mut u64,
 ) -> InterpreterResult<WindowExit> {
     #[allow(unused_mut)]
     let mut rem_fuel = fuel;
@@ -2351,7 +2434,7 @@ fn run_native_window(
         // SAFETY: ordinary entries initialize the whole frame. OSR entries
         // initialize every slot accessed by the selected region and all its
         // exits. Output cells are disjoint and views/ctx outlive this call.
-        unsafe {
+        let status = unsafe {
             entry(
                 buf.as_mut_ptr(),
                 &mut rem_fuel,
@@ -2361,10 +2444,17 @@ fn run_native_window(
                 retired_ptr,
                 ctx_ptr,
             )
+        };
+        #[cfg(feature = "dispatch_samples")]
+        {
+            *physical = physical.saturating_add(1);
         }
+        status
     };
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     let status = {
+        #[cfg(feature = "dispatch_samples")]
+        let _ = physical;
         let _ = (entry_ptr, buf, views_ptr, retired_ptr, ctx_ptr, &mut out_val);
         STATUS_DEOPT_TO_TIER0
     };
@@ -2469,6 +2559,8 @@ pub(crate) fn try_execute_live_osr_loop(
     let mut joined_exits = 0;
     let mut bridge = None;
     let mut deferred_error: Option<InterpreterError> = None;
+    #[cfg(feature = "dispatch_samples")]
+    let mut physical = cache.native_returns.osr;
     let step_result = (|| -> InterpreterResult<LiveJitStep> {
         let allowance = live_allowance(state, max_instructions);
         let metered = allowance.is_some();
@@ -2593,14 +2685,18 @@ pub(crate) fn try_execute_live_osr_loop(
                 allowance,
                 timeout_deadline,
                 &mut bridge,
+                #[cfg(feature = "dispatch_samples")]
+                &mut physical,
             )?
         } else {
-            run_native_window(
+            run_counted_window(
                 loop_entry.entry_ptr,
                 buf,
                 NativeViews::Fixed(active_views),
                 fuel,
                 &mut retired,
+                #[cfg(feature = "dispatch_samples")]
+                &mut physical,
             )?
         };
         let WindowExit { status, vbc_pc, .. } = exit;
@@ -2704,6 +2800,10 @@ pub(crate) fn try_execute_live_osr_loop(
             cache.exits.returned = cache.exits.returned.saturating_add(1);
         }
         Ok(LiveJitStep::Skipped) | Err(_) => {}
+    }
+    #[cfg(feature = "dispatch_samples")]
+    {
+        cache.native_returns.osr = physical;
     }
     state.baseline_jit = Some(cache);
     step_result
