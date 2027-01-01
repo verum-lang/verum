@@ -350,3 +350,6 @@ fn the_small_mask_may_belong_to_either_lesson() {
         assert!(equal::verify(equal::pin(lessons.pin), pair, evidence).is_ok());
     }
 }
+
+#[path = "paid_embedding_support/classes.rs"]
+mod classes;

@@ -126,6 +126,22 @@ pub fn freeze<'a>(
     if selection.pivot != pivot.rank {
         return Err(Error::Pivot);
     }
+    // Keep *all* contenders through the ambiguity check above. Equal-width
+    // lessons can use separate variable indices for two equal words. The
+    // extension uses the first occurrence for every member of a class, so
+    // fits() can transfer only singleton variables. equal::verify checked
+    // the complete spans and the same folded partition in both lessons.
+    let question = chosen.pair.lessons[0].text;
+    let word = |image: &crate::paid_embedding::Image| &question[image.left.start..image.left.end];
+    for (i, image) in chosen.proof.words.iter().enumerate() {
+        if matches!(chosen.pair.pattern[i], Atom::Variable(_))
+            && chosen.proof.words[..i]
+                .iter()
+                .any(|prev| word(prev).eq_ignore_ascii_case(word(image)))
+        {
+            return Err(Error::UnsupportedChoice);
+        }
+    }
     Ok(Frozen {
         pin: approved.anchor_pin,
         selection,
