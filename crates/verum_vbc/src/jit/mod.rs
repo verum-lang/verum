@@ -679,6 +679,47 @@ impl OsrWrite {
     }
 }
 
+// Keep the single normal PC and its exact interval in place of the
+// retained PC list. Faults and other exits still use the emitted map.
+// Put the short row length next to the tag to fit three words even on
+// 32-bit hosts. Both the bytecode PC and the write offset stay full-width.
+#[repr(u16)]
+enum OsrNormalExits {
+    Single { len: u16, pc: u32, start: u32 },
+    Other(Box<[u32]>),
+}
+
+const _: () = assert!(size_of::<OsrNormalExits>() <= size_of::<List<u32>>());
+const _: () = assert!(std::mem::align_of::<OsrNormalExits>() <= std::mem::align_of::<List<u32>>());
+
+impl OsrNormalExits {
+    fn new(pcs: List<u32>, resumes: &OsrResumes) -> Self {
+        if let &[pc] = pcs.as_slice()
+            && let Some(row) = resumes.rows.get(&pc)
+            && let Ok(len) = u16::try_from(row.end - row.start)
+        {
+            return Self::Single {
+                len,
+                pc,
+                start: row.start,
+            };
+        }
+        Self::Other(pcs.into_boxed_slice())
+    }
+
+    fn pcs(&self) -> &[u32] {
+        match self {
+            Self::Single { pc, .. } => std::slice::from_ref(pc),
+            Self::Other(pcs) => pcs,
+        }
+    }
+
+    #[inline]
+    fn for_status(&self, status: u32) -> Option<&Self> {
+        (status == STATUS_DEOPT_TO_TIER0).then_some(self)
+    }
+}
+
 // One allocation for all writes. Distinct resume PCs can name the same
 // interval, including an empty interval when all loop writes are dead.
 struct OsrResumes {
@@ -733,20 +774,36 @@ impl OsrResumes {
         self.writes.get(row.start as usize..row.end as usize)
     }
 
+    // A clean transfer is credited only after all guest writes succeed.
+    // The empty interval is valid, a missing row is an invalid transfer.
     fn restore(
         &self,
         pc: u32,
+        normal: Option<&OsrNormalExits>,
         state: &mut InterpreterState,
         base: u32,
         buf: &[i64],
         views: &[JitArrayView],
-    ) -> InterpreterResult<()> {
-        let row = self
-            .at(pc)
-            .ok_or_else(|| InterpreterError::InvalidBytecode {
-                pc: pc as usize,
-                message: format!("missing OSR resume map at bytecode PC {pc}"),
-            })?;
+    ) -> InterpreterResult<bool> {
+        let (row, clean) = match normal {
+            Some(OsrNormalExits::Single {
+                pc: exit,
+                start,
+                len,
+            }) if *exit == pc => {
+                let row = self
+                    .writes
+                    .get(*start as usize..)
+                    .and_then(|tail| tail.get(..usize::from(*len)));
+                (row, true)
+            }
+            Some(other @ OsrNormalExits::Other(_)) => (self.at(pc), other.pcs().contains(&pc)),
+            _ => (self.at(pc), false),
+        };
+        let row = row.ok_or_else(|| InterpreterError::InvalidBytecode {
+            pc: pc as usize,
+            message: format!("missing OSR resume map at bytecode PC {pc}"),
+        })?;
         for &write in row {
             let (dst, kind) = match write {
                 OsrWrite::Int(dst) => (dst, ScalarSlotKind::Int),
@@ -775,7 +832,7 @@ impl OsrResumes {
             };
             restore_scalar(state, base, dst, buf[usize::from(dst.0)], kind)?;
         }
-        Ok(())
+        Ok(clean)
     }
 }
 
@@ -835,7 +892,7 @@ pub struct CompiledOsrLoop {
     // At most one reverified alternative, never another chain.
     chain: Option<Box<CompiledOsrLoop>>,
     entry_pc: u32,
-    exit_pcs: List<u32>,
+    exits: OsrNormalExits,
     entry_ptr: usize,
     frame_reg_count: u16,
     window_words: u16,
@@ -1193,7 +1250,7 @@ impl JitCache {
         CompiledOsrLoop {
             chain: None,
             entry_pc: osr.entry_pc,
-            exit_pcs: osr.exit_pcs,
+            exits: OsrNormalExits::new(osr.exit_pcs, &resumes),
             entry_ptr: ptr.as_ptr() as usize,
             frame_reg_count: osr.region.frame_reg_count,
             window_words,
@@ -2339,7 +2396,14 @@ pub(crate) fn try_execute_live_osr_loop(
                 state.global_instruction_count.saturating_add(exit.consumed(fuel));
         }
 
-        loop_entry.resumes.restore(vbc_pc, state, reg_base, buf, active_views)?;
+        clean_loop_exit = loop_entry.resumes.restore(
+            vbc_pc,
+            loop_entry.exits.for_status(status),
+            state,
+            reg_base,
+            buf,
+            active_views,
+        )?;
         if status == STATUS_RUNTIME_ERROR {
             // The live counter below records RuntimeError as a deoptimization.
             // Attribute it to this OSR site before routing the fault to Tier 0.
@@ -2348,7 +2412,6 @@ pub(crate) fn try_execute_live_osr_loop(
             return Ok(defer_bridge_error(state, vbc_pc, &mut bridge, &mut deferred_error));
         }
         state.call_stack.set_pc(vbc_pc);
-        clean_loop_exit = status == STATUS_DEOPT_TO_TIER0 && loop_entry.exit_pcs.contains(&vbc_pc);
         joined_exits = loop_entry.joined_exits;
         #[cfg(feature = "dispatch_samples")]
         cache.osr_samples.record(

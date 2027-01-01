@@ -54,6 +54,21 @@ fn only_reachable_jumps_can_name_a_new_external_exit() {
     assert_eq!(pc, both[0].exit_pcs[1]);
     assert_eq!(region.pc_to_index[&pc], slot);
     assert_eq!(region.instructions[slot].pc, pc);
+    let mut two = both[0].clone();
+    let pcs = two.exit_pcs.clone();
+    let resumes = OsrResumes::compile(&mut two, pcs.as_slice()).unwrap();
+    let exits = OsrNormalExits::new(pcs, &resumes);
+    assert!(matches!(exits, OsrNormalExits::Other(_)));
+    let mut state = InterpreterState::new(Arc::new(VbcModule::new("multiple".into())));
+    state.registers.push_frame(4);
+    for &pc in &two.exit_pcs {
+        for status in [STATUS_DEOPT_TO_TIER0, STATUS_FUEL_EXHAUSTED] {
+            let clean = resumes
+                .restore(pc, exits.for_status(status), &mut state, 0, &[0; 4], &[])
+                .unwrap();
+            assert_eq!(clean, status == STATUS_DEOPT_TO_TIER0);
+        }
+    }
 
     // An unsupported operation can still hand off to Tier 0. Its
     // unreachable successor must not acquire a synthetic native exit.
@@ -389,7 +404,11 @@ fn narrow_osr_prefix_agrees_with_a_full_window_on_each_exit() {
                 state.registers.push_frame(entry.frame_reg_count);
                 let untouched = Reg(MAX_JIT_REGISTERS - 1);
                 state.registers.set(0, untouched, Value::from_i64(-9));
-                entry.resumes.restore(pc, &mut state, 0, buf, &[]).unwrap();
+                let clean = entry
+                    .resumes
+                    .restore(pc, entry.exits.for_status(exit.status), &mut state, 0, buf, &[])
+                    .unwrap();
+                assert_eq!(clean, status == STATUS_DEOPT_TO_TIER0);
                 assert_eq!(state.registers.get(0, Reg(1)).try_as_i64(), Some(expected));
                 assert_eq!(state.registers.get(0, untouched).try_as_i64(), Some(-9));
                 (exit.remaining_fuel, retired, buf[1], buf[3])
@@ -438,15 +457,56 @@ fn repeated_guards_share_a_row_and_no_live_writes_differs_from_no_row() {
     let empty = OsrResumes::compile(&mut osr.clone(), &[pc]).unwrap();
     assert!(empty.at(pc).unwrap().is_empty());
     let mut vm = Interpreter::new(Arc::new(VbcModule::new("empty".into())));
-    empty.restore(pc, &mut vm.state, 0, &[], &[]).unwrap();
+    let exits = OsrNormalExits::new(osr.exit_pcs.clone(), &empty);
+    assert!(matches!(exits, OsrNormalExits::Single { .. }));
+    for status in [
+        STATUS_DEOPT_TO_TIER0,
+        STATUS_RUNTIME_ERROR,
+        STATUS_DIVISION_BY_ZERO,
+        STATUS_FUEL_EXHAUSTED,
+    ] {
+        let clean = empty
+            .restore(pc, exits.for_status(status), &mut vm.state, 0, &[], &[])
+            .unwrap();
+        assert_eq!(clean, status == STATUS_DEOPT_TO_TIER0);
+    }
     assert!(matches!(
-        empty.restore(osr.entry_pc, &mut vm.state, 0, &[], &[]),
+        empty.restore(osr.entry_pc, exits.for_status(STATUS_DEOPT_TO_TIER0), &mut vm.state, 0, &[], &[]),
         Err(InterpreterError::InvalidBytecode { .. })
     ));
     assert!(OsrResumes::compile(&mut osr, &[u32::MAX]).is_none());
     let index = *osr.region.pc_to_index.get(&pc).unwrap();
     osr.region.instructions[index].in_slot_kinds.clear();
     assert!(OsrResumes::compile(&mut osr, &[pc]).is_none());
+}
+
+#[test]
+fn an_unemitted_normal_exit_cannot_borrow_another_resume_row() {
+    let mut osr = verified();
+    let head = osr.entry_pc;
+    let exit = osr.exit_pcs[0];
+    let both = OsrResumes::compile(&mut osr.clone(), &[head, exit]).unwrap();
+    let single = OsrNormalExits::new(osr.exit_pcs.clone(), &both);
+    let normal = single.for_status(STATUS_DEOPT_TO_TIER0);
+    let mut state = InterpreterState::new(division_image(Reg(MAX_JIT_REGISTERS - 1)));
+    state.registers.push_frame(MAX_JIT_REGISTERS);
+    // The backedge and the normal exit have different live registers.
+    let buf = [0, 31, 0, 2];
+    assert!(!both.restore(head, normal, &mut state, 0, &buf, &[]).unwrap());
+    assert!(both.restore(exit, normal, &mut state, 0, &[0; 4], &[]).unwrap());
+    assert_eq!(state.registers.get(0, Reg(3)).try_as_i64(), Some(2));
+
+    let resumes = OsrResumes::compile(&mut osr, &[head]).unwrap();
+    let exits = OsrNormalExits::new(osr.exit_pcs, &resumes);
+    let normal = exits.for_status(STATUS_DEOPT_TO_TIER0);
+    assert!(!resumes.restore(head, normal, &mut state, 0, &buf, &[]).unwrap());
+    assert_eq!(state.registers.get(0, Reg(1)).try_as_i64(), Some(31));
+    assert!(matches!(
+        resumes.restore(exit, normal, &mut state, 0, &[0; 4], &[]),
+        Err(InterpreterError::InvalidBytecode { pc, message })
+            if pc == exit as usize && message == format!("missing OSR resume map at bytecode PC {exit}")
+    ));
+    assert_eq!(state.registers.get(0, Reg(1)).try_as_i64(), Some(31));
 }
 
 #[test]
@@ -547,9 +607,11 @@ fn sparse_writes_follow_dense_frame_order_and_reuse_the_original_wide_integer() 
         before.boxed_i64.entries as u64,
         before.boxed_i128.entries as u64,
     );
-    for value in [771, 772] {
+    let exits = OsrNormalExits::new(List::from_iter([pc]), &map);
+    for (value, status) in [(771, STATUS_DEOPT_TO_TIER0), (772, STATUS_FUEL_EXHAUSTED)] {
         fields[1] = Value::from_i64(value);
-        map.restore(pc, state, a, &buf, &views).unwrap();
+        let clean = map.restore(pc, exits.for_status(status), state, a, &buf, &views).unwrap();
+        assert_eq!(clean, status == STATUS_DEOPT_TO_TIER0);
         materialize_live_regs(state, b, count, &buf, &kinds, &views).unwrap();
         for i in 0..count {
             assert_eq!(
@@ -604,6 +666,9 @@ fn wide_resume_map_consumes_dense_rows_and_keeps_offsets_above_u16() {
     assert_eq!(resumes.rows.len(), rows);
     assert_eq!(resumes.writes.len(), rows * usize::from(count));
     assert!(resumes.rows[&last].start > u32::from(u16::MAX));
+    let exits = OsrNormalExits::new(List::from_iter([last]), &resumes);
+    assert!(matches!(exits, OsrNormalExits::Single { pc, start, len }
+        if pc == last && start == resumes.rows[&last].start && len == count));
     assert_eq!(resumes.at(last).unwrap()[0], OsrWrite::Float(Reg(0)));
     assert_eq!(resumes.at(pcs[0]).unwrap()[0], OsrWrite::Int(Reg(0)));
     assert!(

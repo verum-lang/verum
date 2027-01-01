@@ -529,7 +529,7 @@ fn each_backedge_retains_its_own_fuel_resume_pc_and_live_state() {
         let first = cache
             .get_or_compile_osr_loop(&m, ENTRY, loops[0].entry_pc)
             .unwrap();
-        assert_eq!(first.exit_pcs, loops[0].exit_pcs);
+        assert_eq!(first.exits.pcs(), loops[0].exit_pcs.as_slice());
         let chain = first.chain.as_deref().unwrap();
         let bound = chain.max_segment_steps;
         assert!(bound > first.max_segment_steps);
@@ -595,9 +595,9 @@ fn a_later_bound_failure_preserves_earlier_writes_once() {
         let first = cache
             .get_or_compile_osr_loop(&m, ENTRY, loops[0].entry_pc)
             .unwrap();
-        assert_eq!(first.exit_pcs, loops[0].exit_pcs);
+        assert_eq!(first.exits.pcs(), loops[0].exit_pcs.as_slice());
         let chain = first.chain.as_deref().unwrap();
-        assert_eq!(chain.exit_pcs, loops[2].exit_pcs);
+        assert_eq!(chain.exits.pcs(), loops[2].exit_pcs.as_slice());
         assert_eq!(chain.view_params.len(), 1);
         let mut slot = Value::from_i64(10).bits();
         let views = [JitArrayView {
@@ -848,7 +848,7 @@ fn emission_failures_cannot_replace_original_entries() {
             } else {
                 let short = entry.unwrap();
                 assert!(short.chain.is_none());
-                assert_eq!(short.exit_pcs, osr.exit_pcs);
+                assert_eq!(short.exits.pcs(), osr.exit_pcs.as_slice());
                 assert_eq!(short.live_in_scalars, osr.live_in_scalars);
             }
         }
@@ -1358,7 +1358,7 @@ fn check_wide_call_resume(cache: &JitCache, call_pc: u32) {
         assert_eq!(exit.status, STATUS_DEOPT_TO_TIER0);
         assert_eq!(left, [11, 21, 31, 40].map(pack));
         if slots < width {
-            assert_eq!((exit.vbc_pc, exit.remaining_fuel), (head.exit_pcs[0], 6));
+            assert_eq!((exit.vbc_pc, exit.remaining_fuel), (head.exits.pcs()[0], 6));
             assert_eq!(right, [9, 7, 9].map(pack));
         } else {
             assert_eq!((exit.vbc_pc, exit.remaining_fuel), (call_pc, 5));
