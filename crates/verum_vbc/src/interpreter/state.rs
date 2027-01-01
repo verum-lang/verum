@@ -3807,14 +3807,21 @@ impl InterpreterState {
         reg: crate::instruction::Reg,
         word: i64,
     ) -> super::error::InterpreterResult<()> {
-        use crate::value::{MAX_SMALL_INT, MIN_SMALL_INT};
-        let value = if (MIN_SMALL_INT..=MAX_SMALL_INT).contains(&word) {
-            Value::from_i64(word)
-        } else {
-            self.wide_word(word)?
-        };
+        let value = self.word_value(word)?;
         self.set_reg(reg, value);
         Ok(())
+    }
+
+    /// Use the same representation for a returned word and a register write.
+    /// This does not retain the operands or skip evaluation of the operation.
+    #[inline]
+    pub(super) fn word_value(&mut self, word: i64) -> super::error::InterpreterResult<Value> {
+        use crate::value::{MAX_SMALL_INT, MIN_SMALL_INT};
+        if (MIN_SMALL_INT..=MAX_SMALL_INT).contains(&word) {
+            Ok(Value::from_i64(word))
+        } else {
+            self.wide_word(word)
+        }
     }
 
     /// Memoize the representation, never the operation. Table indices
@@ -5309,3 +5316,7 @@ mod transient_handlers;
 #[cfg(test)]
 #[path = "../../tests/interpreter/word_results.rs"]
 mod word_results;
+
+#[cfg(test)]
+#[path = "../../tests/interpreter/repeated_divi.rs"]
+mod repeated_divi;

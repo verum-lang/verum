@@ -1954,7 +1954,7 @@ fn try_dispatch_intrinsic_function(
             {
                 let text = state.registers.get(caller_base, args_start);
                 let hash = super::text_storage::fxhash_checked(state, text)?;
-                return Ok(Some(Value::try_from_i64(hash)?));
+                return state.word_value(hash).map(Some);
             }
             if matches!(intrinsic.strategy, crate::intrinsics::registry::CodegenStrategy::InlineSequence(
                 crate::intrinsics::registry::InlineSequenceId::TextEqChecked))

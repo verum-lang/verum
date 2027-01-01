@@ -241,7 +241,7 @@ fn text_extended_body(
             });
         }
         let hash = super::text_storage::fxhash_checked(state, state.get_reg(text))?;
-        state.set_reg(dst, Value::try_from_i64(hash)?);
+        state.set_word(dst, hash)?;
         return Ok(DispatchResult::Continue);
     }
     if matches!(sub_op, Some(TextSubOpcode::Eq | TextSubOpcode::Cmp)) {

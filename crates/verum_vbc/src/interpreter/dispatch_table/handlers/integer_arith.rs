@@ -290,7 +290,7 @@ pub(in super::super) fn handle_divi(
             return Err(InterpreterError::DivisionByZero);
         }
         let result = inline_int_i64(raw_a).wrapping_div(divisor);
-        state.set_reg(dst, Value::from_i64(result));
+        state.set_word(dst, result)?;
         return Ok(DispatchResult::Continue);
     }
     let va = resolve_arith_value(state, raw_a)?;
@@ -340,7 +340,7 @@ pub(in super::super) fn handle_divi(
         return Err(InterpreterError::DivisionByZero);
     }
     let result = va.as_integer_compatible().wrapping_div(divisor);
-    state.set_reg(dst, Value::from_i64(result));
+    state.set_word(dst, result)?;
     Ok(DispatchResult::Continue)
 }
 
