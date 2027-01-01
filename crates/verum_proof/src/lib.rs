@@ -32,6 +32,7 @@ pub mod paid_continuation;
 pub mod paid_domain;
 pub mod paid_exposure;
 pub mod paid_lifecycle;
+pub mod paid_prefix;
 pub mod paid_prior;
 pub mod paid_provenance;
 pub mod paid_readers;
