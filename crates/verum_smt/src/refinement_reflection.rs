@@ -166,6 +166,13 @@ pub struct ReflectionDrop {
     pub missing_symbol: Text,
 }
 
+/// Only multi-segment paths are encoded with this prefix. A bare
+/// `path_limit` remains an ordinary source identifier.
+fn path_head(token: &str) -> Option<&str> {
+    let (head, tail) = token.strip_prefix("path_")?.split_once('.')?;
+    (!head.is_empty() && tail.split('.').all(|part| !part.is_empty())).then_some(head)
+}
+
 /// True for the fixed set of SMT-LIB operators / atoms that
 /// [`crate::expr_to_smtlib`] can emit as application heads (see
 /// `binop_to_smtlib` plus the `Unary` / `If` arms) together with numeric
@@ -185,7 +192,7 @@ fn is_smtlib_builtin_symbol(tok: &str) -> bool {
     // translator, so they are always in scope. Treat them as declared so the
     // closure gate does not drop a body that dispatches on a variant — the
     // `.` in the token means the paren/whitespace split keeps it whole.
-    if tok.starts_with("path_") {
+    if path_head(tok).is_some() {
         return true;
     }
     // Bit-vector spelling. `&`, `|` and `^` on integers are an
@@ -255,11 +262,10 @@ impl RefinementReflectionRegistry {
     /// authority, consulted by the declaration emitted here and — via
     /// the same rule on the registered set — by the Z3-AST translator.
     pub fn path_const_sort(&self, path_const: &str) -> String {
-        let Some(rest) = path_const.strip_prefix("path_") else {
+        let Some(head) = path_head(path_const) else {
             return "Int".to_string();
         };
-        let head = rest.split('.').next().unwrap_or("");
-        if !head.is_empty() && self.variant_types.contains(&Text::from(head)) {
+        if self.variant_types.contains(&Text::from(head)) {
             crate::solver_symbols::opaque_sort(head)
         } else {
             "Int".to_string()
@@ -411,7 +417,7 @@ impl RefinementReflectionRegistry {
             std::collections::BTreeSet::new();
         for n in names {
             for tok in self.by_name[*n].formula_tokens()
-                .filter(|t| t.starts_with("path_"))
+                .filter(|t| path_head(t).is_some())
             {
                 path_consts.insert(tok.to_string());
             }

@@ -110,3 +110,51 @@ fn an_untranslatable_second_clause_must_not_leave_the_first_as_the_guard() {
     let goal = ProofGoal::new(function(&module, 2).ensures[0].clone());
     assert!(engine.try_smt_discharge(&Context::new(), &goal).unwrap().is_none());
 }
+
+#[test]
+fn path_prefixed_parameter_and_mounted_guard_keep_their_own_bindings() {
+    let provider = FastParser::new()
+        .parse_module_str(
+            "public pure fn ready(path_n: Int) -> Bool { path_n > 0 }",
+            FileId::new(0),
+        )
+        .unwrap();
+    let client = FastParser::new()
+        .parse_module_str(
+            "mount provider.ready as path_ready;
+             fn guarded(path_n: Int) -> Int requires path_ready(path_n) { path_n + 7 }
+             fn observe() -> Int ensures guarded(1) == 8 ensures guarded(0) == 7 { 0 }",
+            FileId::new(1),
+        )
+        .unwrap();
+    let ItemKind::Mount(mount) = &client.items[0].kind else {
+        panic!("missing mount")
+    };
+    let env = ReflectionTypeEnv::from_module(&client);
+    let mut registry = RefinementReflectionRegistry::new();
+    registry
+        .register(try_reflect_function_with_env(function(&client, 1), &env).unwrap())
+        .unwrap();
+    let drops = registry.open_entry_drops();
+    assert_eq!(drops.len(), 1);
+    assert_eq!(drops[0].missing_symbol.as_str(), "path_ready");
+
+    let mut imported = try_reflect_function_with_env(function(&provider, 0), &env).unwrap();
+    imported.name = mount.alias.as_ref().unwrap().name.clone();
+    registry.register(imported).unwrap();
+    assert!(registry.open_entry_drops().is_empty());
+    let block = registry.to_smtlib_block();
+    assert!(
+        block
+            .as_str()
+            .contains("(declare-fun path_ready (Int) Bool)")
+    );
+    assert!(!block.as_str().contains("(declare-const path_"));
+    let mut engine = ProofSearchEngine::new();
+    engine.set_reflection_registry(registry);
+    for (i, expected) in [(0, true), (1, false)] {
+        let goal = ProofGoal::new(function(&client, 2).ensures[i].clone());
+        let answer = engine.try_smt_discharge(&Context::new(), &goal).unwrap();
+        assert_eq!(answer.is_some(), expected);
+    }
+}
