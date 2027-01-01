@@ -1,16 +1,100 @@
 // =============================================================================
 // net/weft/http2/unit_test.vr
 // =============================================================================
-// Unit tests for core.net.weft.http2 — Rapid-Reset-safe Http2Limits defaults.
+// Unit tests for core.net.weft.http2 — Rapid-Reset-safe Http2Limits defaults
+// and Clone, RstBudget token bucket, and RapidResetGuard (CVE-2023-44487 and
+// CVE-2023-45288 MadeYouReset enforcement, steady refill, and one-shot poison).
 // =============================================================================
 
 // @test: unit
 // @level: L1
 // @tags: net, weft, http2
 
-mount core.net.weft.http2.Http2Limits;
+mount core.net.weft.http2.{Http2Limits, RstBudget, RapidResetGuard};
 
 @test
-fn test_weft_http2_limits_default() {
-    let _limits = Http2Limits.default();
+fn test_weft_http2_limits_and_budget_defaults() {
+    let limits = Http2Limits.default();
+    let _cloned = limits.clone();
+
+    let budget = RstBudget.new(100, 100, 0);
+    let _budget_cloned = budget.clone();
+
+    let guard = RapidResetGuard.new(&limits, 1_000);
+    assert(!guard.is_poisoned());
+    assert(!guard.should_refuse_new_stream());
+    assert_eq(guard.total_rst_count(), 0);
+}
+
+@test
+fn test_weft_http2_rapid_reset_guard_burst_and_one_shot_poison() {
+    let limits = Http2Limits.default();
+    let mut guard = RapidResetGuard.new(&limits, 10_000);
+
+    // Default rapid_reset_burst = 100: 100 immediate RST_STREAM frames are admitted.
+    let mut i: Int = 0;
+    while i < 100 {
+        assert(guard.on_rst_observed(10_000));
+        assert(!guard.is_poisoned());
+        i = i + 1;
+    }
+    assert_eq(guard.total_rst_count(), 100);
+
+    // 101st RST at the same timestamp exhausts the bucket and poisons the connection.
+    assert(!guard.on_rst_observed(10_000));
+    assert(guard.is_poisoned());
+    assert(guard.should_refuse_new_stream());
+    assert_eq(guard.total_rst_count(), 101);
+
+    // Poison is one-shot: advancing time never unpoisons the guard.
+    assert(!guard.on_rst_observed(999_999));
+    assert(guard.is_poisoned());
+}
+
+@test
+fn test_weft_http2_rapid_reset_guard_refill_over_time() {
+    let limits = Http2Limits.default();
+    let mut guard = RapidResetGuard.new(&limits, 0);
+
+    // Drain 50 tokens at t=0 (50 remaining).
+    let mut i: Int = 0;
+    while i < 50 {
+        assert(guard.on_rst_observed(0));
+        i = i + 1;
+    }
+
+    // Advance 500 ms at 100 tokens/sec -> refills 50 tokens (back to full 100 capacity).
+    let mut j: Int = 0;
+    while j < 100 {
+        assert(guard.on_rst_observed(500));
+        j = j + 1;
+    }
+    assert(!guard.is_poisoned());
+    assert_eq(guard.total_rst_count(), 150);
+
+    // Next immediate RST at t=500 trips the guard.
+    assert(!guard.on_rst_observed(500));
+    assert(guard.is_poisoned());
+}
+
+@test
+fn test_weft_http2_made_you_reset_shares_budget() {
+    let limits = Http2Limits.default();
+    let mut guard = RapidResetGuard.new(&limits, 5_000);
+
+    // 50 client RST_STREAM + 50 server-induced protocol violations exhaust the 100 burst.
+    let mut i: Int = 0;
+    while i < 50 {
+        assert(guard.on_rst_observed(5_000));
+        assert(guard.note_protocol_violation(5_000));
+        i = i + 1;
+    }
+    assert(!guard.is_poisoned());
+    assert_eq(guard.total_rst_count(), 100);
+
+    // 101st violation poisons the connection identically to client RST_STREAM.
+    assert(!guard.note_protocol_violation(5_000));
+    assert(guard.is_poisoned());
+    assert(guard.should_refuse_new_stream());
+    assert_eq(guard.total_rst_count(), 101);
 }

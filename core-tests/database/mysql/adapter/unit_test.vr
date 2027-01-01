@@ -1,11 +1,17 @@
 // =============================================================================
-// core-tests/database/mysql/adapter/unit_test.vr — MysqlAdapter identity
+// core-tests/database/mysql/adapter/unit_test.vr
+// =============================================================================
+// Conformance tests for core.database.mysql.adapter — MysqlAdapter marker,
+// canonical adapter name, minimum required server version, and AdapterId.
 // =============================================================================
 
+mount core.database.common.error.AdapterId;
 mount core.database.mysql.adapter.{MysqlAdapter};
 
 @test
-fn test_mysql_adapter_marker() {
+fn test_mysql_adapter_identity() {
     let _ad: MysqlAdapter = MysqlAdapter();
-    assert(true);
+    assert_eq(MysqlAdapter.name(), "mysql");
+    assert_eq(MysqlAdapter.version_required(), "8.0.0");
+    assert(MysqlAdapter.adapter_id() is AdapterId.AdMysql);
 }

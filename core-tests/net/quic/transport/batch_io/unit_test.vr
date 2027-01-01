@@ -1,10 +1,49 @@
 // =============================================================================
-// core-tests/net/quic/transport/batch_io/unit_test.vr — Batch UDP caps & limits
+// core-tests/net/quic/transport/batch_io/unit_test.vr
+// =============================================================================
+// Conformance tests for core.net.quic.transport.batch_io — batch size limits,
+// BatchCapabilities.none(), and BatchTransport protocol implementation.
 // =============================================================================
 
+mount core.collections.list.List;
+mount core.net.quic.transport.abstraction.{InboundDatagram, TransportError};
 mount core.net.quic.transport.batch_io.{
     DEFAULT_BATCH_SIZE, MAX_BATCH_SIZE, BatchCapabilities,
+    BatchTransport, OutboundDatagram,
 };
+
+type StubBatchTransport is {};
+
+implement BatchTransport for StubBatchTransport {
+    async fn send_batch(&self, batch: &List<OutboundDatagram>)
+        -> Result<Int, TransportError>
+    {
+        Result.Ok(batch.len())
+    }
+
+    async fn recv_batch(&self, _max_count: Int)
+        -> Result<List<InboundDatagram>, TransportError>
+    {
+        let empty: List<InboundDatagram> = List.new();
+        Result.Ok(empty)
+    }
+
+    async fn enable_gso(&self, _segment_size: UInt16) -> Result<(), TransportError> {
+        Result.Err(TransportError.IoFailed("GSO unsupported"))
+    }
+
+    async fn enable_gro(&self) -> Result<(), TransportError> {
+        Result.Err(TransportError.IoFailed("GRO unsupported"))
+    }
+
+    async fn enable_ecn(&self) -> Result<(), TransportError> {
+        Result.Err(TransportError.IoFailed("ECN unsupported"))
+    }
+
+    fn batch_capabilities(&self) -> BatchCapabilities {
+        BatchCapabilities.none()
+    }
+}
 
 @test
 fn test_quic_batch_io_limits_and_capabilities() {
@@ -12,5 +51,21 @@ fn test_quic_batch_io_limits_and_capabilities() {
     assert_eq(MAX_BATCH_SIZE, 1024);
     assert(DEFAULT_BATCH_SIZE < MAX_BATCH_SIZE);
     let _caps: BatchCapabilities = BatchCapabilities.none();
-    assert(true);
+}
+
+@test
+async fn test_quic_batch_transport_protocol_roundtrip() {
+    let tr = StubBatchTransport {};
+    let _caps = tr.batch_capabilities();
+
+    let empty_batch: List<OutboundDatagram> = List.new();
+    let sent = tr.send_batch(&empty_batch).await.unwrap();
+    assert_eq(sent, 0);
+
+    let recvd = tr.recv_batch(DEFAULT_BATCH_SIZE).await.unwrap();
+    assert_eq(recvd.len(), 0);
+
+    assert(tr.enable_gso(1200_u16).await is Result.Err(TransportError.IoFailed(_)));
+    assert(tr.enable_gro().await is Result.Err(TransportError.IoFailed(_)));
+    assert(tr.enable_ecn().await is Result.Err(TransportError.IoFailed(_)));
 }

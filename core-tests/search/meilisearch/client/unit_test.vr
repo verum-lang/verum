@@ -1,11 +1,110 @@
 // =============================================================================
-// core-tests/search/meilisearch/client/unit_test.vr — MeiliConfig builder
+// core-tests/search/meilisearch/client/unit_test.vr
+// =============================================================================
+// Conformance tests for core.search.meilisearch.client — MeiliConfig/MeiliClient
+// builders and offline SearchIndex protocol execution (search, upsert_documents,
+// delete_document, delete_by_filter, configure, health, 404/500 error mapping,
+// and wait_for_task) over a mock HttpClient.
 // =============================================================================
 
-mount core.search.meilisearch.client.{MeiliConfig, meili_config};
+mount core.collections.list.List;
+mount core.encoding.json.{JsonValue, JsonMap, json_object, json_string};
+mount core.net.http.{HttpClient, HttpError, Request, Response, StatusCode};
+mount core.search.types.{
+    SearchIndex, SearchError, SearchQuery, SearchFilter, SortDirection,
+    SortSpec, Document, search_query_match_all, index_config_default,
+};
+mount core.search.meilisearch.client.{
+    MeiliConfig, MeiliClient, meili_config, meili_client, wait_for_task,
+};
+
+type StubHttp is {
+    status: Int,
+    body: Text,
+};
+
+implement HttpClient for StubHttp {
+    async fn send(&self, _request: Request) -> Result<Response, HttpError> {
+        let raw = self.body.as_bytes();
+        let mut bytes: List<Byte> = List.with_capacity(raw.len());
+        let mut i: Int = 0;
+        while i < raw.len() {
+            bytes.push(raw[i]);
+            i = i + 1;
+        }
+        Result.Ok(Response.new(StatusCode.new(self.status)).body(bytes))
+    }
+}
 
 @test
 fn test_meilisearch_client_config_construction() {
-    let _cfg: MeiliConfig = meili_config("http://127.0.0.1:7700", "master-key", "verum_docs");
-    assert(true);
+    let cfg: MeiliConfig = meili_config("http://127.0.0.1:7700", "master-key", "verum_docs");
+    let cloned = cfg.clone();
+    let _client: MeiliClient<StubHttp> = meili_client(
+        cloned,
+        StubHttp { status: 200, body: "{}" },
+    );
+}
+
+@test
+async fn test_meilisearch_search_and_facets_roundtrip() {
+    let payload = "{\"hits\":[{\"id\":\"doc-1\",\"title\":\"Verum\",\"_rankingScore\":0.95}],\"estimatedTotalHits\":1,\"offset\":0,\"processingTimeMs\":3,\"facetDistribution\":{\"lang\":{\"verum\":1}}}";
+    let cfg = meili_config("http://127.0.0.1:7700/", "key", "docs");
+    let client = meili_client(cfg, StubHttp { status: 200, body: payload });
+
+    let mut q = search_query_match_all(10, 0);
+    q.q = "verum";
+    q.facets = ["lang"];
+    q.sort = [SortSpec { field: "title", direction: SortDirection.Asc }];
+
+    let res = client.search(&q).await.unwrap();
+    assert_eq(res.hits.len(), 1);
+    assert_eq(res.hits[0].id, "doc-1");
+    assert_eq(res.estimated_total_hits, 1);
+    assert_eq(res.offset, 0);
+    assert_eq(res.processing_ms, 3);
+    assert_eq(res.facets.len(), 1);
+    assert_eq(res.facets[0].field, "lang");
+}
+
+@test
+async fn test_meilisearch_write_configure_health_and_errors() {
+    let ok_client = meili_client(
+        meili_config("http://127.0.0.1:7700", "key", "docs"),
+        StubHttp { status: 200, body: "{\"taskUid\":42,\"status\":\"succeeded\"}" },
+    );
+
+    // Empty upsert short-circuits cleanly.
+    let empty_docs: List<Document> = List.new();
+    assert(ok_client.upsert_documents(&empty_docs).await.is_ok());
+
+    let mut fields: JsonMap = JsonMap.new();
+    fields.insert("title", json_string("Guide"));
+    let docs: List<Document> = [Document { id: "g1", fields: json_object(fields) }];
+    assert(ok_client.upsert_documents(&docs).await.is_ok());
+    assert(ok_client.delete_document(&"g1").await.is_ok());
+
+    let deleted = ok_client.delete_by_filter(
+        &SearchFilter.Eq { field: "lang", value: json_string("verum") }
+    ).await.unwrap();
+    assert_eq(deleted, 0);
+
+    let mut idx_cfg = index_config_default("id");
+    idx_cfg.searchable_attributes = ["title"];
+    assert(ok_client.configure(&idx_cfg).await.is_ok());
+    assert(ok_client.health().await.is_ok());
+    assert(wait_for_task(&ok_client, 42, 2).await.is_ok());
+
+    // 404 maps to SearchError.IndexNotFound; 500 maps to SearchError.Backend.
+    let not_found_client = meili_client(
+        meili_config("http://127.0.0.1:7700", "key", "missing"),
+        StubHttp { status: 404, body: "{\"message\":\"index not found\"}" },
+    );
+    assert(not_found_client.health().await is Result.Err(SearchError.IndexNotFound(_)));
+
+    let err_client = meili_client(
+        meili_config("http://127.0.0.1:7700", "key", "docs"),
+        StubHttp { status: 500, body: "{\"message\":\"boom\"}" },
+    );
+    assert(err_client.health().await is Result.Err(SearchError.Backend(_)));
 }

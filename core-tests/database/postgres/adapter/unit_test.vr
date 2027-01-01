@@ -1,11 +1,17 @@
 // =============================================================================
-// core-tests/database/postgres/adapter/unit_test.vr — PgAdapter identity
+// core-tests/database/postgres/adapter/unit_test.vr
+// =============================================================================
+// Conformance tests for core.database.postgres.adapter — PgAdapter marker,
+// canonical adapter name, minimum required server version, and AdapterId.
 // =============================================================================
 
+mount core.database.common.error.AdapterId;
 mount core.database.postgres.adapter.{PgAdapter};
 
 @test
-fn test_postgres_adapter_marker() {
+fn test_postgres_adapter_identity() {
     let _ad: PgAdapter = PgAdapter();
-    assert(true);
+    assert_eq(PgAdapter.name(), "postgres");
+    assert_eq(PgAdapter.version_required(), "14.0.0");
+    assert(PgAdapter.adapter_id() is AdapterId.AdPostgres);
 }
