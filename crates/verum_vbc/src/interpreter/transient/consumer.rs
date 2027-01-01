@@ -781,21 +781,25 @@ fn receiver_cleanup(
             }
         }
     }
-    // A previous loop's cleanup may mention this same physical slot. Its
-    // lifetime is a runtime obligation, never inferred from lexical order.
+    Some(ReceiverHistory::Isolated {
+        absent: cleanup_candidate(body, reg),
+    })
+}
+
+// A previous loop's cleanup may mention this same physical slot. Its
+// lifetime is a runtime obligation, never inferred from lexical order.
+fn cleanup_candidate(body: &Body<'_>, reg: Reg) -> Maybe<usize> {
     for step in &body.steps {
         if step.handler {
             let target = step.target?;
             let mut pc = body.steps[target].pc;
             if matches!(decode_instruction(body.wire, &mut pc).ok()?, I::DropTyped { src, .. } if src == reg)
             {
-                return Some(ReceiverHistory::Isolated {
-                    absent: Some(target),
-                });
+                return Some(target);
             }
         }
     }
-    Some(ReceiverHistory::Isolated { absent: None })
+    None
 }
 
 /// Match the actual exception destination to a root visited by the same

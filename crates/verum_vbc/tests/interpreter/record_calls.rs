@@ -598,3 +598,6 @@ fn indirect_store_rechecks_the_issued_words_at_drop() {
 
 #[path = "record_calls/entry.rs"]
 mod entry;
+
+#[path = "record_calls/shuffle.rs"]
+mod shuffle;

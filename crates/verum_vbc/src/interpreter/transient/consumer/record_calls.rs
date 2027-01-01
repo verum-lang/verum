@@ -12,6 +12,9 @@ use crate::{TypeId, interpreter::InterpreterState};
 mod local;
 
 pub(in crate::interpreter) const MAX_RECORD_FIELDS: usize = 4;
+// Includes the positional Call. No control flow or nested dispatch is
+// permitted in either form of the argument shuffle.
+const MAX_SHUFFLE: usize = 8;
 
 pub(in crate::interpreter) struct RecordPlan {
     pub binding: Reg,
@@ -139,6 +142,11 @@ impl RecordPlan {
         // The raw result remains in its original slot until overwritten.
         // Neither it nor the binding may be addressable through an old loan.
         let absent = match plan.private_temp(module, &body, output)? {
+            // Even an output never used as a method receiver can be a
+            // previous loop's cleanup slot. Retirement checks its absence.
+            ReceiverHistory::Isolated { absent: None } if local_fields.is_none() => {
+                super::cleanup_candidate(&body, output)
+            }
             ReceiverHistory::Isolated { absent } => absent,
             ReceiverHistory::CheckFrame => None,
         };
@@ -251,9 +259,25 @@ impl RecordPlan {
         owner: TypeId,
         loans: &mut RecordReaders,
     ) -> Maybe<()> {
-        let call = index + 1;
+        // The handle must be the first argument. Only contiguous stores
+        // of other values may follow it before the exact positional Call.
+        let mut call = index + 1;
+        while call - index < MAX_SHUFFLE {
+            let mut pc = body.steps.get(call)?.pc;
+            let I::Mov { src, dst } = decode_instruction(body.wire, &mut pc).ok()? else {
+                break;
+            };
+            if src == arg
+                || src == self.binding
+                || dst == self.binding
+                || dst.0 != arg.0.checked_add((call - index) as u16)?
+            {
+                return None;
+            }
+            call += 1;
+        }
         let (target, dst, args) = direct_call(module, body, call)?;
-        if args.count != 1
+        if usize::from(args.count) != call - index
             || args.start != arg
             || dst == arg
             || dst == self.binding
@@ -261,7 +285,7 @@ impl RecordPlan {
                 // After DropTyped the active ticket no longer guards implicit
                 // operands, even for methods with an empty argument range.
                 step.plain_method
-                    || step.target == Some(call)
+                    || step.target.is_some_and(|t| t > index && t <= call)
                     || step.borrow == Some(arg)
                     || step.receiver == Some(arg)
             })
@@ -274,7 +298,7 @@ impl RecordPlan {
     }
 
     // Follow a loan to its exact parameter. Other arguments can be prepared
-    // alongside it, but may neither copy nor overwrite either loan slot.
+    // alongside it, but may neither copy nor overwrite a loan slot.
     // No control edge may enter the argument shuffle in the middle.
     fn loan(
         &mut self,
@@ -288,13 +312,30 @@ impl RecordPlan {
         let temp = body.steps.get(index)?.writes?;
         self.private_temp(module, body, temp)?;
         let mut arg = None;
-        for i in index + 1..=index + 6 {
+        let mut staged = None;
+        for i in index + 1..=index + MAX_SHUFFLE {
             let step = body.steps.get(i)?;
+            if staged.is_some_and(|reg| step.operand(reg) || step.writes == Some(reg)) {
+                return None;
+            }
             let mut pc = step.pc;
             match decode_instruction(body.wire, &mut pc).ok()? {
                 I::Mov { src, dst } if src == temp && dst != temp && arg.is_none() => {
                     self.private_temp(module, body, dst)?;
                     arg = Some(dst);
+                }
+                // A shared reference may be staged once before moving
+                // into its final argument slot. The earlier copy must be
+                // private, outside the call window and dead on every exit.
+                I::Mov { src, dst }
+                    if !mutable
+                        && Some(src) == arg
+                        && staged.is_none()
+                        && dst != src
+                        && dst != temp =>
+                {
+                    self.private_temp(module, body, dst)?;
+                    staged = arg.replace(dst);
                 }
                 I::LoadK { dst, .. } if dst != temp && Some(dst) != arg => {}
                 I::Ref { src, dst } | I::RefLocal { src, dst }
@@ -324,6 +365,9 @@ impl RecordPlan {
                         .unwrap_or(FunctionId(func_id));
                     if module.get_function(target)?.arity() != args.count as usize {
                         return None;
+                    }
+                    if let Some(reg) = staged {
+                        dead(body, i + 1, reg, None)?;
                     }
                     for reg in [temp, arg] {
                         if dst != reg {
