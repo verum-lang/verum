@@ -11,9 +11,12 @@ use crate::{
 use serde::Deserialize;
 
 pub mod alignment;
+pub mod orientation;
 
 pub const PROFILE: &str = "verum-paid-contact-provenance/1";
 const WIDTH: usize = 128;
+
+pub mod variable_interval;
 
 #[derive(Clone, Copy)]
 pub struct Program<'a> {
