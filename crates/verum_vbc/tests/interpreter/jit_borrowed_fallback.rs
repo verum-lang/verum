@@ -1737,6 +1737,141 @@ fn three_reader_ops(first: crate::FunctionId, second: crate::FunctionId) -> veru
     ops
 }
 
+#[test]
+fn a_warm_successor_can_extend_a_group_once_within_the_reader_bound() {
+    use super::tests::group;
+    use crate::{
+        instruction::CompareOp,
+        jit::borrowed_run::{MAX_READERS, execute},
+    };
+    use std::sync::atomic::Ordering;
+
+    if !host_supports_native_jit() {
+        return;
+    }
+    fn check<const N: usize>(width: usize) {
+        // First install C alone. Install the group before D can widen C's
+        // chain. A direct arrival at C must still be able to transfer to D.
+        let mut ops = three_reader_ops(LEAF, EXTRA_READER);
+        ops[13] = I::LoadI {
+            dst: Reg(9),
+            value: -1,
+        };
+        for _ in 1..width {
+            drop(ops.splice(1..1, group(LEAF, Reg(12))));
+        }
+        let skip = ops.len() - 13; // C is the first of the final 13 instructions.
+        drop(ops.splice(
+            0..0,
+            [
+                I::GetF {
+                    dst: Reg(13),
+                    obj: Reg(0),
+                    field_idx: 0,
+                },
+                I::LoadI {
+                    dst: Reg(14),
+                    value: 0,
+                },
+                I::CmpI {
+                    op: CompareOp::Lt,
+                    dst: Reg(15),
+                    a: Reg(13),
+                    b: Reg(14),
+                },
+                I::JmpIf {
+                    cond: Reg(15),
+                    offset: skip as i32 + 1,
+                },
+            ],
+        ));
+        assert_eq!(ops.len(), N);
+        let read = |dst| {
+            [
+                I::GetF {
+                    dst,
+                    obj: Reg(0),
+                    field_idx: 0,
+                },
+                I::Ret { value: dst },
+            ]
+        };
+        let mut m = module(&ops, Mutability::Immutable, &read(Reg(95)), 96);
+        m.functions[LEAF.0 as usize].register_count = 2;
+        let (bytes, pcs) = encode_extra_reader::<N>(m, LEAF, 48, &read(Reg(47)));
+        let mut vm = machine(&bytes, JitPolicy::AllowNative);
+        let (first, c, d) = (pcs[5], pcs[N - 13], pcs[N - 5]);
+        let run = |vm: &mut Interpreter, x| {
+            let arg = row(vm, ROW, x);
+            assert_eq!(
+                vm.execute_function_with_args(ROOT, &[arg])
+                    .unwrap()
+                    .try_as_i64(),
+                Some(x)
+            );
+        };
+        for _ in 0..3 {
+            run(&mut vm, -1);
+        }
+        let cache = vm.state.baseline_jit().unwrap();
+        assert!(cache.borrowed_group(ROOT, first).is_none());
+        assert!(cache.borrowed_group(ROOT, c).is_some());
+        for _ in 0..3 {
+            run(&mut vm, 0);
+        }
+        let cache = vm.state.baseline_jit().unwrap();
+        assert!(cache.borrowed_group(ROOT, first).is_some());
+        assert!(cache.borrowed_group(ROOT, d).is_none());
+        for x in [3, 4, 5, -2] {
+            run(&mut vm, x);
+        }
+        let owner = row(&mut vm, ROW, 6);
+        let s = &mut vm.state;
+        let regs = s.module.get_function(ROOT).unwrap().register_count;
+        let base = s.call_stack.push_frame(ROOT, regs, 0, Reg(0)).unwrap();
+        s.registers.push_frame(regs);
+        s.call_stack
+            .current_mut()
+            .unwrap()
+            .parameter_convention_checked = true;
+        s.set_reg(Reg(0), owner);
+        for r in [5, 8, 9, 10] {
+            s.set_reg(Reg(r), Value::unit());
+        }
+        s.set_pc(first);
+        let transfers = |s: &crate::interpreter::InterpreterState| {
+            s.baseline_jit()
+                .unwrap()
+                .borrowed_group(ROOT, c)
+                .unwrap()
+                .transfer_attempts
+                .load(Ordering::Relaxed)
+        };
+        let before = transfers(s);
+        assert!(before > 0);
+        let count = s.global_instruction_count;
+        let refs = s.stats.cbgr_stats.tier0_refs;
+        assert!(s.in_test_dispatch(|s| execute(s, ROOT, first).unwrap()));
+        let extra = u64::from(width < MAX_READERS);
+        assert_eq!(s.pc(), pcs[if extra == 1 { N - 9 } else { N - 17 }]);
+        assert_eq!(
+            s.global_instruction_count - count,
+            4 * width as u64 - 1 + 7 * extra
+        );
+        assert_eq!(s.stats.cbgr_stats.tier0_refs - refs, width as u64 + extra);
+        assert_eq!(s.get_reg(Reg(4)).try_as_i64(), Some(6));
+        assert_eq!(s.get_reg(Reg(5)).try_as_i64(), (extra == 1).then_some(6));
+        for r in [8, 9, 10] {
+            assert!(s.get_reg(Reg(r)).is_unit());
+        }
+        assert_eq!(transfers(s), before);
+        s.call_stack.pop_frame().unwrap();
+        s.registers.pop_frame(base);
+    }
+    check::<{ 22 + 4 * (MAX_READERS - 1) }>(MAX_READERS - 1);
+    check::<{ 22 + 4 * MAX_READERS }>(MAX_READERS);
+}
+
 fn three_windows(widths: [u16; 3]) -> (verum_common::List<u8>, [u32; 22]) {
     let ops = three_reader_ops(LEAF, EXTRA_READER);
     // Use the highest scratch slot in the last two entries. The last
@@ -2779,4 +2914,130 @@ fn sixteen_readers_leave_the_last_edge_and_seventeenth_ref_to_dispatch() {
             returned + 16
         );
     }
+}
+
+#[test]
+fn grouped_readers_continue_from_the_second_result_or_stop_at_the_unpaid_boundary() {
+    use super::tests::TEMP;
+    use crate::jit::borrowed_run::execute;
+    use std::sync::atomic::Ordering;
+
+    if !host_supports_native_jit() {
+        return;
+    }
+    // Remove only the first guard. A = x and B = x+1 now form one group.
+    // On B != 0, C reads the same record and computes 12/(x-1).
+    let mut ops = three_reader_ops(LEAF, EXTRA_READER);
+    drop(ops.drain(5..9));
+    let increment = [
+        I::GetF {
+            dst: Reg(1),
+            obj: Reg(0),
+            field_idx: 0,
+        },
+        I::UnaryI {
+            op: UnaryIntOp::Inc,
+            dst: Reg(1),
+            src: Reg(1),
+        },
+        I::Ret { value: Reg(1) },
+    ];
+    let (bytes, pcs) = encode_extra_reader::<18>(division_module(&ops), LEAF, 2, &increment);
+    let mut vm = machine(&bytes, JitPolicy::AllowNative);
+    for x in [-1, -1, -1, 3, 4, 5] {
+        let owner = row(&mut vm, ROW, x);
+        let got = vm.execute_function_with_args(ROOT, &[owner]).unwrap();
+        assert_eq!(
+            got.try_as_i64(),
+            Some(if x == -1 { 0 } else { 12 / (x - 1) })
+        );
+    }
+    let transfers = |cache: &crate::jit::JitCache| {
+        cache
+            .borrowed_group(ROOT, pcs[1])
+            .unwrap()
+            .transfer_attempts
+            .load(Ordering::Relaxed)
+    };
+    let cache = vm.state.baseline_jit().unwrap();
+    assert!(cache.borrowed_group(ROOT, pcs[1]).is_some());
+    assert!(cache.borrowed_group(ROOT, pcs[13]).is_some());
+    let width = vm.state.module.get_function(ROOT).unwrap().register_count;
+    let base = vm
+        .state
+        .call_stack
+        .push_frame(ROOT, width, 0, Reg(0))
+        .unwrap();
+    vm.state.registers.push_frame(width);
+    vm.state
+        .call_stack
+        .current_mut()
+        .unwrap()
+        .parameter_convention_checked = true;
+    // Only the initial Ref has already been charged. The two calls add
+    // seven steps, the taken edge three, and a committed C four more.
+    for (x, slot, stop, steps, attempts) in [
+        (-1, 11, 9, 7, 0),  // B is zero, even though A is nonzero
+        (0, 11, 17, 14, 1), // B is nonzero, even though A is zero
+        (3, 10, 9, 7, 0),   // live list conflicts with the scalar comparison
+        (3, 8, 13, 10, 0),  // only C conflicts
+        (1, 11, 13, 10, 1), // C itself faults
+        (4, 11, 17, 14, 1), // no stale refusal or stale receiver
+    ] {
+        let owner = row(&mut vm, ROW, x);
+        let groups = hits(&vm);
+        let s = &mut vm.state;
+        s.set_reg(Reg(0), owner);
+        for r in [Reg(4), Reg(5), Reg(8), Reg(9), Reg(10), Reg(11), ARG, TEMP] {
+            s.set_reg(r, Value::unit());
+        }
+        s.set_pc(pcs[1]);
+        let count = s.global_instruction_count;
+        let refs = s.stats.cbgr_stats.tier0_refs;
+        let cache = s.baseline_jit().unwrap();
+        let before = transfers(cache);
+        let exits = cache.live_frame_exits().returned;
+        s.in_test_dispatch(|s| {
+            s.with_sealed_test_list(Reg(slot), |s| {
+                assert!(execute(s, ROOT, pcs[1]).unwrap());
+            })
+        });
+        let last = (stop == 17).then(|| 12 / (x - 1));
+        let committed = u64::from(last.is_some());
+        assert_eq!(s.pc(), pcs[stop], "x={x} slot={slot}");
+        assert_eq!(s.global_instruction_count - count, steps);
+        assert_eq!(s.stats.cbgr_stats.tier0_refs - refs, 2 + committed);
+        let cache = s.baseline_jit().unwrap();
+        assert_eq!(transfers(cache) - before, attempts);
+        assert_eq!(cache.live_frame_exits().returned - exits, 1 + committed);
+        assert_eq!(s.get_reg(Reg(0)).bits(), owner.bits());
+        let loan = s.get_reg(ARG);
+        assert!(loan.is_cbgr_regref() && !loan.cbgr_regref_is_mut());
+        assert_eq!(loan.cbgr_regref_abs(), base);
+        assert_eq!(
+            loan.cbgr_regref_generation(),
+            s.registers.get_generation(base)
+        );
+        assert_eq!(s.get_reg(Reg(4)).try_as_i64(), Some(x));
+        assert_eq!(s.get_reg(Reg(5)).try_as_i64(), Some(x + 1));
+        assert_eq!(s.get_reg(TEMP).try_as_i64(), Some(last.unwrap_or(x + 1)));
+        if slot != 8 {
+            assert_eq!(
+                s.get_reg(Reg(8)).bits(),
+                last.map_or_else(Value::unit, Value::from_i64).bits()
+            );
+        }
+        if stop >= 13 {
+            assert_eq!(s.get_reg(Reg(9)).try_as_i64(), Some(0));
+            assert_eq!(s.get_reg(Reg(10)).bits(), Value::from_bool(true).bits());
+        } else {
+            assert!(s.get_reg(Reg(9)).is_unit());
+            if slot != 10 {
+                assert!(s.get_reg(Reg(10)).is_unit());
+            }
+        }
+        assert_eq!(hits(&vm), (groups.0 + 1, groups.1 + 2));
+    }
+    vm.state.call_stack.pop_frame().unwrap();
+    vm.state.registers.pop_frame(base);
 }

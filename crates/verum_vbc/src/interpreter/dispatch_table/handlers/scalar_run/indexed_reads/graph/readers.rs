@@ -1,6 +1,6 @@
-//! One conditional transfer between two installed, single-reader windows.
-//! The original Ref and its complete return have already committed. The only
-//! live-ins allowed here are those freshly written scalar results.
+//! Transfer from a committed group to one reader of the same receiver.
+//! Only scalar results still bound to physical registers can enter this
+//! condition. The successor's Ref remains unpaid until its own admission.
 use super::super::{FunctionId, Heap, VbcModule};
 use super::{
     I, Id, InterpreterState, List, Maybe, Opcode, Plan, Reg, Retirement, STEPS, VALUES, Value,
@@ -36,6 +36,7 @@ impl ReaderEdge {
         start: u32,
         receiver: Reg,
         writes: &[(Reg, u8)],
+        results: u8,
         (next_pc, next_index): (u32, u16),
     ) -> Maybe<Heap<Self>> {
         let f = module.get_function(caller)?;
@@ -45,7 +46,7 @@ impl ReaderEdge {
             || !writes.is_sorted_by(|(a, _), (b, _)| a.0 < b.0)
             || writes
                 .iter()
-                .any(|&(r, ticket)| r.0 >= slots || r == receiver || ticket > 1)
+                .any(|&(r, ticket)| r.0 >= slots || r == receiver || ticket > results)
         {
             return None;
         }
@@ -91,7 +92,10 @@ impl ReaderEdge {
         let mut imports = false;
         plan.link_inputs(false, |_, reg| {
             imports = true;
-            writes.contains(&(reg, 1)).then_some(())
+            // The sorted map holds final register bindings. Zero is a
+            // loan. Any other valid ordinal names a committed scalar.
+            let index = writes.binary_search_by_key(&reg.0, |&(dst, _)| dst.0).ok()?;
+            (writes[index].1 != 0).then_some(())
         })?;
         if !imports {
             return None;

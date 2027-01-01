@@ -508,6 +508,51 @@ fn scalar_result(rep: ValueRep, raw: i64) -> Option<Value> {
 }
 
 impl Group {
+    fn direct_successor(&self, next: &Self) -> bool {
+        self.receiver == next.receiver
+            && next.loans == 1
+            && next.results.len() == 1
+            && next.views.checked_suffix(&self.views).is_some()
+    }
+
+    /// Extend one completed multi-result window by one unary reader. The
+    /// group cannot be entered as a successor, nor emit a native pair.
+    #[cold]
+    pub(super) fn link_group_exit(
+        &mut self,
+        module: &crate::module::VbcModule,
+        caller: FunctionId,
+        readers: usize,
+        next: &Self,
+        boundary: (u32, u16),
+    ) {
+        if self.edge.is_some()
+            || !(2..MAX_READERS).contains(&readers)
+            || self.results.len() != readers
+            || usize::from(self.loans) != readers
+            || !self.direct_successor(next)
+        {
+            return;
+        }
+        // All results were published before the edge. Preserve their
+        // actual ordinals so a loan can never be imported as a scalar.
+        self.edge = handlers::ReaderEdge::link(
+            module,
+            caller,
+            self.resume,
+            self.receiver,
+            &self.writes,
+            self.loans,
+            boundary,
+        );
+        if self.edge.is_some() {
+            // Only this child's own unary window is reachable. A later
+            // extension of its chain cannot enlarge our initialized range.
+            self.scratch_words = self.scratch_words.max(next.window.0);
+            self.scratch_views = self.scratch_views.max(next.views.slots as u16);
+        }
+    }
+
     // Check the complete static layout at the one transition to a
     // ready pair. Retain neither the neighboring address nor a live view.
     #[cold]
@@ -519,19 +564,14 @@ impl Group {
         boundary: (u32, u16),
         _arena: &mut super::ExecCodeArena,
     ) {
-        if self.loans == 1
-            && self.results.len() == 1
-            && self.receiver == next.receiver
-            && next.loans == 1
-            && next.results.len() == 1
-            && next.views.checked_suffix(&self.views).is_some()
-        {
+        if self.loans == 1 && self.results.len() == 1 && self.direct_successor(next) {
             self.edge = handlers::ReaderEdge::link(
                 module,
                 caller,
                 self.resume,
                 self.receiver,
                 &self.writes,
+                self.loans,
                 boundary,
             );
             #[cfg(target_arch = "aarch64")]
@@ -543,7 +583,8 @@ impl Group {
 
     #[cold]
     pub(super) fn reserve_successor(&mut self, next: &Self) -> bool {
-        if self.edge.is_none() {
+        // Only unary links follow adjacent wire ordinals.
+        if self.results.len() != 1 || self.edge.is_none() {
             return false;
         }
         let before = (self.scratch_words, self.scratch_views);
@@ -668,11 +709,16 @@ impl Group {
         {
             return Ok(false);
         }
-        // Only forward edges between installed unary readers can be
-        // linked. Respect the same bound as a fused group, with no commit
-        // of the trailing edge once the last window has completed.
+        // A multi-reader head counts as one returned window. Its linker
+        // reserved exactly one more unary window within MAX_READERS. Never
+        // commit that child's outgoing edge, even if it was installed later.
+        let limit = if self.results.len() == 1 {
+            MAX_READERS
+        } else {
+            2
+        };
         let base = state.reg_base();
-        for _ in *returned as usize..MAX_READERS {
+        for _ in *returned as usize..limit {
             let Some(edge) = current.edge.as_deref() else {
                 break;
             };
@@ -779,8 +825,8 @@ impl Group {
         if exit.status != STATUS_NORMAL_RETURN {
             return false;
         }
-        // A unary entry returns directly, including both sides of a linked
-        // edge. Only a multi-result group needs an atomic staging array.
+        // A unary entry returns directly. A multi-result group stages
+        // every return atomically before a scalar edge can read any of them.
         let single;
         let mut group;
         let values: &[Value] = if let [rep] = self.results.as_slice() {

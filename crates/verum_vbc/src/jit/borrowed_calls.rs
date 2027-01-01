@@ -446,6 +446,50 @@ impl Body {
         cursor > start
     }
 
+    // A fused run starts before its last wire reader. Its suffix need
+    // never be installed separately. When the target arrives, inspect only
+    // heads within the reader bound. When a head arrives, try its exact end.
+    #[cold]
+    fn link_group_exit(&mut self, module: &VbcModule, caller: FunctionId, installed: u16) {
+        let i = usize::from(installed);
+        let end = usize::from(self.groups[i].linked);
+        let (target, heads) = if end == i + 1 {
+            (i, i.saturating_sub(MAX_READERS - 1)..i.saturating_sub(1))
+        } else if end > i + 1 && end - i < MAX_READERS {
+            (end, i..i + 1)
+        } else {
+            return;
+        };
+        if heads.is_empty() || target >= self.groups.len() {
+            return;
+        }
+        let (prefix, suffix) = self.groups.as_mut_slice().split_at_mut(target);
+        let next = &suffix[0];
+        if !next.unary
+            || next.prepares_call
+            || usize::from(next.limit) != target + 1
+            || usize::from(next.linked) != target + 1
+            || prefix[target - 1].prepares_call
+        {
+            return;
+        }
+        let Some(Ready::Native { pc, group: child }) = next.ready.as_deref() else {
+            return;
+        };
+        for start in heads {
+            let head = &mut prefix[start];
+            if usize::from(head.linked) != target
+                || head.limit != head.linked
+                || !head.same_root(next)
+            {
+                continue;
+            }
+            if let Some(Ready::Native { group, .. }) = head.ready.as_deref_mut() {
+                group.link_group_exit(module, caller, target - start, child, (*pc, target as u16));
+            }
+        }
+    }
+
     // The second installation is the only point at which this adjacent
     // pair can become complete. Neither native descriptor can be replaced
     // without discarding the whole image-local Body.
@@ -706,6 +750,7 @@ impl JitCache {
     ) -> Option<u16> {
         let (body, index, arena) =
             self.update_borrowed_plan(caller, pc, Ready::Native { pc, group })?;
+        body.link_group_exit(module, caller, index);
         body.link_edge(module, caller, index, arena);
         if let Some(next) = index.checked_add(1) {
             body.link_edge(module, caller, next, arena);

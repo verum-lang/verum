@@ -1761,7 +1761,7 @@ fn reader_edge_cannot_smuggle_another_invocation_or_an_ambient_alias() {
             decode_instruction(&module.bytecode, &mut pc).unwrap();
         }
         let writes = [(Reg(2), 1), (Reg(4), 1), (Reg(8), 0)];
-        super::ReaderEdge::link(&module, ID, 0, Reg(0), &writes, (pc as u32, 1)).is_some()
+        super::ReaderEdge::link(&module, ID, 0, Reg(0), &writes, 1, (pc as u32, 1)).is_some()
     };
     let cold = || I::Ret { value: Reg(4) };
     let unit = || I::LoadUnit { dst: Reg(9) };
@@ -1847,7 +1847,7 @@ fn reader_edge_respects_arm_accounting_versions_and_late_guards() {
     }
     let target = (next as u32, 1);
     let link = |owner, writes: &[(Reg, u8)]| {
-        ReaderEdge::link(&s.module, ID, 0, Reg(owner), writes, target)
+        ReaderEdge::link(&s.module, ID, 0, Reg(owner), writes, 1, target)
     };
     let writes = [(Reg(2), 1), (Reg(8), 0)];
     assert!(link(12, &writes).is_none()); // overwritten then retired
@@ -1855,6 +1855,10 @@ fn reader_edge_respects_arm_accounting_versions_and_late_guards() {
     assert!(link(0, &[(Reg(2), 0), (Reg(8), 1)]).is_none());
     assert!(link(0, &[(Reg(2), 1), (Reg(14), 0)]).is_none());
     assert!(link(0, &[(Reg(8), 1)]).is_none());
+    // The second physical result is admissible only after both calls commit.
+    let pair = [(Reg(2), 2), (Reg(8), 0)];
+    assert!(link(0, &pair).is_none());
+    assert!(ReaderEdge::link(&s.module, ID, 0, Reg(0), &pair, 2, target).is_some());
     let edge = link(0, &writes).unwrap();
     let reference = borrowed_receiver(s, Reg(0)).unwrap().reference;
     s.set_reg(Reg(8), reference);
@@ -1951,7 +1955,7 @@ fn reader_edge_rejects_a_dead_nan_and_a_late_budget_stop_before_retirement() {
     for _ in 0..7 {
         decode_instruction(&s.module.bytecode, &mut next).unwrap();
     }
-    let edge = super::ReaderEdge::link(&s.module, ID, 0, Reg(0), &[(Reg(2), 1)], (next as u32, 1))
+    let edge = super::ReaderEdge::link(&s.module, ID, 0, Reg(0), &[(Reg(2), 1)], 1, (next as u32, 1))
         .unwrap();
     assert!(edge.pair_gate(&s.module).is_some());
     let reference = borrowed_receiver(s, Reg(0)).unwrap().reference;
@@ -2050,6 +2054,7 @@ fn reader_edge_checks_all_destinations_once_and_preserves_publication_order() {
             0,
             Reg(0),
             &[(Reg(2), 1), (Reg(8), 0)],
+            1,
             (pc as u32, 1),
         )
         .unwrap();
