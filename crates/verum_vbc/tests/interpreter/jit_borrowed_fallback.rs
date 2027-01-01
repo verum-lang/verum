@@ -1145,6 +1145,100 @@ fn reader_edge_late_fault_replays_only_the_unpaid_ref() {
 }
 
 #[test]
+fn reader_pair_skips_the_print_arm_or_resumes_it_exactly_once() {
+    use crate::{
+        instruction::CompareOp, interpreter::dispatch_loop_table, jit::borrowed_run::execute,
+    };
+
+    if !host_supports_native_jit() {
+        return;
+    }
+    // LEAF returns the input field. Zero prints and returns immediately.
+    // Every other value skips both the assignment and the observable print.
+    const PRINT: Reg = Reg(8);
+    let mut ops = edge_ops(CompareOp::Eq);
+    ops[0] = I::LoadI {
+        dst: PRINT,
+        value: 37,
+    };
+    ops[7] = I::JmpNot {
+        cond: Reg(7),
+        offset: 4,
+    };
+    ops[8] = I::LoadI {
+        dst: PRINT,
+        value: 73,
+    };
+    ops.insert(9, I::DebugPrint { value: PRINT });
+    ops.insert(10, I::Ret { value: PRINT });
+    let bytes = image_for(&ops);
+    let mut vm = machine(&bytes, JitPolicy::AllowNative);
+    vm.state.enable_output_capture();
+    for field in [3, 4, 5] {
+        succeeds(&mut vm, field);
+    }
+    assert!(vm.state.get_stdout().is_empty());
+
+    let root = vm.state.module.get_function(ROOT).unwrap();
+    let width = root.register_count;
+    let start = root.bytecode_offset as usize;
+    let code = &vm.state.module.bytecode[start..start + root.bytecode_length as usize];
+    let mut cursor = 0;
+    let pcs = verum_common::List::from_iter(ops.iter().map(|_| {
+        let pc = cursor;
+        crate::bytecode::decode_instruction(code, &mut cursor).unwrap();
+        pc as u32
+    }));
+    assert_eq!(cursor, code.len());
+
+    // One native probe at the charged first Ref. Observe the same live
+    // frame before dispatch can overwrite the print slot or retire it.
+    for (field, stop, calls, answer, output) in [
+        (3, 15, 2, 6, ""),
+        (0, 5, 1, 73, "73\n"),
+        (7, 15, 2, 2, ""),
+        (0, 5, 1, 73, "73\n"),
+    ] {
+        let input = row(&mut vm, ROW, field);
+        let s = &mut vm.state;
+        let base = s.call_stack.push_frame(ROOT, width, 0, Reg(0)).unwrap();
+        s.registers.push_frame(width);
+        s.call_stack
+            .current_mut()
+            .unwrap()
+            .parameter_convention_checked = true;
+        s.set_reg(Reg(0), input);
+        s.set_reg(PRINT, Value::from_i64(37));
+        s.set_pc(pcs[1]);
+        let slot = base + u32::from(PRINT.0);
+        let version = s.registers.get_generation_epoch(slot);
+        let refs = s.stats.cbgr_stats.tier0_refs;
+        let returned = s.baseline_jit().unwrap().live_frame_exits().returned;
+        assert!(s.in_test_dispatch(|s| execute(s, ROOT, pcs[1]).unwrap()));
+        assert_eq!(s.pc(), pcs[stop]);
+        assert_eq!(s.get_reg(PRINT).try_as_i64(), Some(37));
+        assert_eq!(s.registers.get_generation_epoch(slot), version);
+        assert!(s.get_stdout().is_empty());
+        assert_eq!(s.stats.cbgr_stats.tier0_refs, refs + calls);
+        assert_eq!(
+            s.baseline_jit().unwrap().live_frame_exits().returned,
+            returned + calls
+        );
+
+        // The dispatcher owns the skipped scalar continuation on zero.
+        // It must not call LEAF again or replay any already visible output.
+        assert_eq!(dispatch_loop_table(s).unwrap().try_as_i64(), Some(answer));
+        assert_eq!(s.take_stdout(), output);
+        assert_eq!(s.stats.cbgr_stats.tier0_refs, refs + calls);
+        assert_eq!(
+            s.baseline_jit().unwrap().live_frame_exits().returned,
+            returned + calls
+        );
+        assert!(s.call_stack.is_empty());
+    }
+}
+
+#[test]
 fn linked_reader_scratch_preserves_each_budget_and_publication_boundary() {
     check_linked_reader_scratch(false);
 }
