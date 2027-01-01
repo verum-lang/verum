@@ -271,6 +271,144 @@ fn a_checked_numeric_declaration_without_a_body_keeps_the_primitive_operation() 
 }
 
 #[test]
+fn checked_scalar_owner_reclaims_its_frozen_declaration_before_body_codegen() {
+    use std::sync::Arc;
+    use verum_ast::{FileId, FunctionBody, ItemKind};
+    use verum_vbc::{
+        FunctionId,
+        codegen::{FunctionRegistry, ItemFailurePolicy},
+        stub_ranges::{STAGE1_BASE, STAGE3_BASE, stage5_unit_base},
+    };
+
+    const OWNER: &str = "core.base.primitives";
+    const DATA: &str = "core.base.data";
+    const KEY: &str = "core.base.primitives.Float.is_finite";
+    const EXTERNAL: &str = "core.support.inspect_scalar";
+    let parse = |id, source| {
+        verum_fast_parser::FastParser::new()
+            .parse_module_str(source, FileId::new(id))
+            .unwrap()
+    };
+    // Like core.base, the owner mounts an external function with a Float
+    // parameter. The marker gives Float its ordinary implementation carrier.
+    // For 3.0 the local body deliberately differs from the builtin operation.
+    let provider = parse(
+        1,
+        r#"
+            module core.base.primitives;
+            mount core.support.inspect_scalar;
+            implement Float {
+                @inline(always)
+                public fn is_finite(self) -> Bool { self != 3.0 }
+            }
+            type ScalarMarker is protocol {};
+            implement ScalarMarker for Float {}
+        "#,
+    );
+    let mut caller = parse(
+        2,
+        "module core.base.data; public fn probe(x: Float) -> Bool { x.is_finite() }",
+    );
+    let support = parse(
+        3,
+        "module core.support; public fn inspect_scalar(x: Float) -> Bool { x == x }",
+    );
+    let mut checker = verum_types::TypeChecker::new();
+    checker.set_current_cog("core");
+    checker.set_current_module_path(OWNER);
+    checker.register_primitives();
+    checker.register_builtins();
+    let method = provider
+        .items
+        .iter()
+        .find_map(|item| match &item.kind {
+            ItemKind::Impl(decl) => Some(decl),
+            _ => None,
+        })
+        .unwrap();
+    checker.register_impl_block(method).unwrap();
+    checker.set_current_module_path(DATA);
+    let mut errors = checker.with_prepared_module(&caller, |c| {
+        let body = c.check_prepared_module_bodies(&caller);
+        assert!(body.is_empty(), "{body:?}");
+    });
+    errors.extend(checker.take_deferred_errors());
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(checker.diagnostic_sources().is_empty());
+    checker.commit_resolved_call_targets(&mut caller);
+    let ItemKind::Function(probe) = &caller.items.last().unwrap().kind else {
+        panic!()
+    };
+    let Some(FunctionBody::Block(body)) = &probe.body else {
+        panic!()
+    };
+    let Some(ResolvedCallTarget::StaticCall {
+        source_method: Some((owner, _)),
+        ..
+    }) = body.expr.as_ref().unwrap().resolved_call_target()
+    else {
+        panic!("missing checked declaration")
+    };
+    assert_eq!(owner.as_str(), OWNER);
+
+    let files = [("core.base", &caller), ("core.base", &provider)];
+    let mut producer = VbcCodegen::with_config(CodegenConfig::new("core"));
+    let iface = producer
+        .collect_owned_declaration_interface_with_blankets(
+            &[("core", &support), files[0], files[1]],
+            true,
+        )
+        .unwrap();
+    assert!(
+        iface
+            .types
+            .iter()
+            .any(|ty| ty.id == verum_vbc::types::TypeId::FLOAT)
+    );
+    let mut exports = producer.export_functions();
+    let mut stub = exports.remove(KEY).expect("owned method");
+    stub.id = FunctionId(STAGE1_BASE);
+    let mut dependency = exports.remove(EXTERNAL).expect("external dependency");
+    dependency.id = FunctionId(STAGE3_BASE);
+    let mut registry = FunctionRegistry::new();
+    registry.insert(KEY.into(), stub.clone());
+    registry.insert("Float.is_finite".into(), stub.clone());
+    registry.insert(EXTERNAL.into(), dependency.clone());
+    registry.prepare_shared_base();
+    let mut cg = VbcCodegen::with_config(
+        CodegenConfig::new("core.base").with_stage5_base(stage5_unit_base(7)),
+    );
+    cg.import_shared_function_registry(Arc::new(registry));
+    cg.import_protocol_declarations(&producer.export_protocols());
+    cg.import_owned_bootstrap_nominal_dependencies_with_resolver(&files, &[&iface], |_| None)
+        .unwrap();
+    // The transitive import reached the local carrier even with its provider
+    // already present in the unit. Both witnesses must survive this setup.
+    for id in [dependency.id, stub.id] {
+        assert!(
+            cg.ctx_mut().archive_fn_param_types.contains_key(&id.0),
+            "{id:?}"
+        );
+    }
+    cg.collect_owned_unit_declarations(&files).unwrap();
+    let local = cg.ctx_mut().functions.get(KEY).unwrap().id;
+    assert_ne!(local, stub.id);
+    assert!(!verum_vbc::stub_ranges::is_stub_id(local.0));
+    cg.resolve_pending_imports();
+    cg.compile_owned_unit_items(&files, ItemFailurePolicy::Strict)
+        .unwrap();
+    let image = cg.finalize_module_from_state().unwrap();
+    let probe = image.find_function_by_name("core.base.data.probe").unwrap();
+    let mut vm = Interpreter::try_new_validated(image.into()).unwrap();
+    for (value, expected) in [(3.0, false), (2.0, true)] {
+        let result = vm
+            .execute_function_with_args(probe, &[Value::from_f64(value)])
+            .unwrap();
+        assert_eq!(result.try_as_bool(), Some(expected));
+    }
+}
+
+#[test]
 fn a_normalized_receiver_spelling_does_not_replace_the_selected_source() {
     use verum_ast::{FunctionBody, ItemKind};
     let source = r#"
