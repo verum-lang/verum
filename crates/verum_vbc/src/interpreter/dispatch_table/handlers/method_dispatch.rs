@@ -10129,6 +10129,36 @@ fn dispatch_primitive_method(
                 let end = state.get_reg(Reg(args.start.0 + 1));
                 return super::text_storage::slice_checked(state, *receiver, start, end).map(Some);
             }
+            ("find" | "rfind" | "contains", 1) => {
+                let raw = state.get_reg(args.start);
+                let needle = super::cbgr_helpers::resolve_receiver_place(state, raw)?
+                    .into_record(state)?.value;
+                // Neither borrow crosses the Maybe allocation. The outer
+                // option selects the renderer. An inner None is a completed
+                // search and must not retry it with owned strings.
+                let search = |text: &str, needle: &str| {
+                    if method == "rfind" { text.rfind(needle) } else { text.find(needle) }
+                };
+                let offset = super::text_storage::with_direct_utf8(state, *receiver, needle, search)?
+                    .unwrap_or_else(|| {
+                        let text = extract_string(receiver, state);
+                        let needle = extract_string(&raw, state);
+                        search(&text, &needle)
+                    });
+                if method == "contains" {
+                    return Ok(Some(Value::from_bool(offset.is_some())));
+                }
+                return make_maybe_int(state, offset.map(|idx| idx as i64)).map(Some);
+            }
+            ("split", 1) => {
+                if heap::value_as_byte_slice(receiver).is_some() {
+                    return Ok(None);
+                }
+                // Borrow the two checked operands. SplitOutput owns the
+                // unpublished prefix until every independent field is ready.
+                let sep = state.get_reg(args.start);
+                return super::text_storage::split_checked(state, *receiver, sep).map(Some);
+            }
             ("trim" | "trim_start" | "trim_end", 0) => {
                 if heap::value_as_byte_slice(receiver).is_some() {
                     return Ok(None);
@@ -10146,7 +10176,7 @@ fn dispatch_primitive_method(
             }
             // An overload with different arity must resolve normally. In
             // particular a zero-length range does not authorize args.start.
-            ("starts_with" | "ends_with" | "slice" | "substring"
+            ("starts_with" | "ends_with" | "slice" | "substring" | "split" | "find" | "rfind" | "contains"
                 | "trim" | "trim_start" | "trim_end", _) => return Ok(None),
             _ => {}
         }
@@ -10165,11 +10195,6 @@ fn dispatch_primitive_method(
             }
             "char_len" => {
                 return Ok(Some(Value::from_i64(text.chars().count() as i64)));
-            }
-            "contains" => {
-                let arg = state.get_reg(Reg(args.start.0));
-                let needle = extract_string(&arg, state);
-                return Ok(Some(Value::from_bool(text.contains(&*needle))));
             }
             // **Parser intercepts** — closes audit §B (parse_bool false-Err)
             // and the parse_int / parse_float family that depended on
@@ -10402,42 +10427,6 @@ fn dispatch_primitive_method(
                 let to = extract_string(&to_arg, state);
                 let replaced = text.replace(&*from, &to);
                 return Ok(Some(alloc_string_value(state, &replaced)?));
-            }
-            "split" => {
-                let sep_arg = state.get_reg(Reg(args.start.0));
-                let sep = extract_string(&sep_arg, state);
-                let parts: Vec<String> = text.split(&*sep).map(|s| s.to_string()).collect();
-                let mut values = Vec::with_capacity(parts.len());
-                for part in &parts {
-                    values.push(alloc_string_value(state, part)?);
-                }
-                return Ok(Some(alloc_list_from_values(state, values)?));
-            }
-            "find" => {
-                let needle_arg = state.get_reg(Reg(args.start.0));
-                let needle = extract_string(&needle_arg, state);
-                match text.find(&*needle) {
-                    Some(idx) => {
-                        let val = Value::from_i64(idx as i64);
-                        return Ok(Some(make_some_value(state, val)?));
-                    }
-                    None => {
-                        return Ok(Some(make_none_value(state)?));
-                    }
-                }
-            }
-            "rfind" => {
-                let needle_arg = state.get_reg(Reg(args.start.0));
-                let needle = extract_string(&needle_arg, state);
-                match text.rfind(&*needle) {
-                    Some(idx) => {
-                        let val = Value::from_i64(idx as i64);
-                        return Ok(Some(make_some_value(state, val)?));
-                    }
-                    None => {
-                        return Ok(Some(make_none_value(state)?));
-                    }
-                }
             }
             "repeat" => {
                 let n = state.get_reg(Reg(args.start.0)).as_i64();

@@ -908,6 +908,180 @@ fn structural_equality_rechecks_both_read_grants_after_success() {
     }
 }
 
+fn unbound_text_vm(method: &str, arity: u8) -> (Interpreter, crate::FunctionId) {
+    use crate::{
+        FunctionDescriptor, FunctionId, Instruction as I, Reg, bytecode::encode_instruction,
+        instruction::RegRange,
+    };
+
+    let mut module = VbcModule::new("unbound_text".into());
+    let mut entry = FunctionDescriptor::new(module.intern_string("entry"));
+    entry.id = FunctionId(0);
+    entry.register_count = 4;
+    for op in [
+        I::Ref { dst: Reg(2), src: Reg(1) },
+        I::CallM {
+            dst: Reg(3),
+            receiver: Reg(0),
+            method_id: module.intern_string(method).0,
+            args: RegRange::new(Reg(2), arity),
+        },
+        I::Ret { value: Reg(3) },
+    ] {
+        encode_instruction(&op, &mut module.bytecode);
+    }
+    entry.bytecode_length = module.bytecode.len() as u32;
+    let id = module.add_function(entry);
+    module.header.function_table_count = 1;
+    (Interpreter::new(module.into()), id)
+}
+
+#[test]
+fn unbound_split_has_independent_fields_and_preserves_the_checked_byte_domain() {
+    use crate::TypeRef;
+
+    let (mut vm, id) = unbound_text_vm("split", 1);
+    let list = TypeRef::Instantiated {
+        base: TypeId::LIST,
+        args: vec![TypeRef::Concrete(TypeId::TEXT)],
+    };
+    let plan = crate::drop_plan::build(&vm.state.module, &list).unwrap();
+    let baseline = vm.state.heap.object_count();
+    const INPUT: &[u8] = b" extended /a\0\xfe//";
+    for sep in ["", "/", "", "/"] {
+        let source = owned(&mut vm, INPUT, INPUT.len());
+        let delimiter = Value::from_small_string(sep).unwrap();
+        let result = vm.execute_function_with_args(id, &[source, delimiter]).unwrap();
+        // Discard the input before reading any of the returned pieces.
+        TextStorage::checked(&vm.state, source).unwrap().destroy(&mut vm.state).unwrap();
+        let fields = vm.state.list_elements(result).unwrap();
+        let expected: &[&[u8]] = if sep.is_empty() {
+            &[INPUT]
+        } else {
+            &[b" extended ", b"a\0\xfe", b"", b""]
+        };
+        assert_eq!(fields.len(), expected.len());
+        for (&field, &want) in fields.iter().zip(expected) {
+            assert_eq!(CheckedTextBytes::resolve(&vm.state, field).unwrap().as_slice(), want);
+        }
+        super::super::cbgr::execute_typed_drop(&mut vm.state, result, &plan).unwrap();
+        assert_eq!(vm.state.heap.object_count(), baseline);
+        assert!(vm.state.cbgr_bridge_extents.is_empty());
+    }
+}
+
+fn assert_unbound_text_rejects_revoked_inputs(method: &str) {
+    use super::super::ffi_extended::cbgr_user_invalidate;
+
+    for revoked_receiver in [false, true] {
+        let (mut vm, id) = unbound_text_vm(method, 1);
+        vm.state.config.cbgr_enabled = true;
+        let invalid = owned(&mut vm, b"revoked", 16);
+        let storage = TextStorage::checked(&vm.state, invalid).unwrap();
+        assert!(cbgr_user_invalidate(&mut vm.state, storage.data as i64).is_some());
+        let live = Value::from_small_string("/").unwrap();
+        let args = if revoked_receiver { [invalid, live] } else { [live, invalid] };
+        let before = vm.state.heap.stats().total_allocs;
+        let error = vm.execute_function_with_args(id, &args).unwrap_err();
+        assert!(matches!(error, InterpreterError::CbgrViolation { .. }), "{error}");
+        assert_eq!(vm.state.heap.stats().total_allocs, before);
+        storage.destroy(&mut vm.state).unwrap();
+    }
+}
+
+#[test]
+fn unbound_split_rejects_revoked_inputs_before_allocating_any_output() {
+    assert_unbound_text_rejects_revoked_inputs("split");
+}
+
+#[test]
+fn unbound_split_cannot_read_a_separator_outside_its_argument_range() {
+    let (mut vm, id) = unbound_text_vm("split", 0);
+    let source = Value::from_small_string("a/b").unwrap();
+    let adjacent = Value::from_small_string("/").unwrap();
+    assert!(vm.execute_function_with_args(id, &[source, adjacent]).is_err());
+}
+
+#[test]
+fn unbound_search_retains_the_maybe_layout_and_byte_offsets() {
+    use verum_common::well_known_types::{maybe_none_tag, maybe_success_tag};
+
+    for method in ["find", "rfind", "contains"] {
+        let (mut vm, id) = unbound_text_vm(method, 1);
+        let input = vm.alloc_string("猫🙂xy\0xyz").unwrap();
+        for (pattern, first, last) in [
+            ("xy", Some(7), Some(10)),
+            ("\0xyz", Some(9), Some(9)),
+            ("犬", None, None),
+            ("", Some(0), Some(13)),
+            ("🙂xy\0xyz", Some(3), Some(3)),
+        ] {
+            let offset = if method == "rfind" { last } else { first };
+            let needle = vm.alloc_string(pattern).unwrap();
+            // A miss must count as an answered search even when no
+            // Maybe payload will be allocated.
+            assert_eq!(
+                with_direct_utf8(&vm.state, input, needle, |s, n| {
+                    if method == "rfind" { s.rfind(n) } else { s.find(n) }
+                }).unwrap(),
+                Some(offset),
+            );
+            let before = vm.state.heap.stats().total_allocs;
+            let value = vm.execute_function_with_args(id, &[input, needle]).unwrap();
+            if method == "contains" {
+                assert_eq!(value.try_as_bool(), Some(offset.is_some()));
+                assert_eq!(vm.state.heap.stats().total_allocs, before);
+                continue;
+            }
+            assert_eq!(vm.state.heap.stats().total_allocs, before + 1);
+            let ptr = value.as_ptr::<u8>();
+            let variant = vm.state.heap.get_object(ptr.wrapping_add(heap::OBJECT_HEADER_SIZE)).unwrap();
+            assert_eq!(variant.type_id(), TypeId::MAYBE);
+            assert!(variant.header().flags.contains(heap::ObjectFlags::VARIANT));
+            let (tag, count) = if offset.is_some() { (maybe_success_tag(), 1) } else { (maybe_none_tag(), 0) };
+            assert_eq!(variant.size() as usize, 8 + count as usize * size_of::<Value>());
+            // SAFETY: this live Maybe allocation contains the complete header.
+            assert_eq!(unsafe { heap::variant_header_pair(ptr) }, (tag, count));
+            if let Some(expected) = offset {
+                // SAFETY: the variant has exactly one initialized payload slot.
+                assert_eq!(unsafe { heap::variant_payload(ptr, 0) }.try_as_i64(), Some(expected as i64));
+            }
+        }
+    }
+}
+
+#[test]
+fn unbound_reverse_search_includes_overlapping_matches() {
+    let (mut vm, id) = unbound_text_vm("rfind", 1);
+    let text = vm.alloc_string("ababa").unwrap();
+    let needle = vm.alloc_string("aba").unwrap();
+    let result = vm.execute_function_with_args(id, &[text, needle]).unwrap();
+    let offset = super::super::method_dispatch::unwrap_maybe_some(result).unwrap();
+    assert_eq!(offset.try_as_i64(), Some(2));
+}
+
+#[test]
+fn unbound_search_rejects_revoked_reads_and_wrong_arity() {
+    for method in ["find", "rfind", "contains"] {
+        assert_unbound_text_rejects_revoked_inputs(method);
+        let (mut vm, id) = unbound_text_vm(method, 0);
+        let source = Value::from_small_string("a/b").unwrap();
+        let adjacent = Value::from_small_string("/").unwrap();
+        assert!(vm.execute_function_with_args(id, &[source, adjacent]).is_err());
+    }
+}
+
+#[test]
+fn unbound_search_keeps_the_existing_lossy_renderer_for_malformed_heap_text() {
+    let (mut vm, id) = unbound_text_vm("find", 1);
+    let input = owned(&mut vm, b"\xffx", 2);
+    let needle = Value::from_small_string("x").unwrap();
+    assert_eq!(with_direct_utf8(&vm.state, input, needle, |s, n| s.find(n)).unwrap(), None);
+    let result = vm.execute_function_with_args(id, &[input, needle]).unwrap();
+    let payload = super::super::method_dispatch::unwrap_maybe_some(result).unwrap();
+    assert_eq!(payload.try_as_i64(), Some(3)); // U+FFFD then x
+}
+
 #[test]
 fn split_preserves_checked_bytes_and_allocates_only_the_exact_result() {
     let mut vm = vm();

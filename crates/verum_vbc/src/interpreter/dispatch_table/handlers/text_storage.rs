@@ -320,20 +320,32 @@ fn direct_pair(
     Ok(a.zip(b))
 }
 
-/// Structural equality normally renders both operands into owned host
-/// strings. Borrow canonical Text only for this comparison. Invalid UTF-8
-/// has an identity-based fallback here, unlike byte-exact Text.eq.
-pub(super) fn structural_text_eq(
+/// Borrow canonical Text operands for a synchronous UTF-8 operation. A
+/// noncanonical carrier or malformed encoding retains the caller's display
+/// policy. Storage errors propagate before any fallback or result allocation.
+pub(super) fn with_direct_utf8<T>(
     state: &InterpreterState,
     left: Value,
     right: Value,
-) -> InterpreterResult<Maybe<bool>> {
+    run: impl FnOnce(&str, &str) -> T,
+) -> InterpreterResult<Maybe<T>> {
     let Some((a, b)) = direct_pair(state, left, right)? else {
         return Ok(None);
     };
     let a = std::str::from_utf8(a.as_slice()).ok();
     let b = std::str::from_utf8(b.as_slice()).ok();
-    Ok(a.zip(b).map(|(a, b)| a == b))
+    Ok(a.zip(b).map(|(a, b)| run(a, b)))
+}
+
+/// Structural equality normally renders both operands into owned host
+/// strings. Invalid UTF-8 has an identity-based fallback here, unlike
+/// byte-exact Text.eq.
+pub(super) fn structural_text_eq(
+    state: &InterpreterState,
+    left: Value,
+    right: Value,
+) -> InterpreterResult<Maybe<bool>> {
+    with_direct_utf8(state, left, right, |a, b| a == b)
 }
 
 /// Retain Tier 0's instrumentation and display fallback. Failure to prove
