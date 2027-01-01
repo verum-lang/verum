@@ -353,3 +353,6 @@ fn the_small_mask_may_belong_to_either_lesson() {
 
 #[path = "paid_embedding_support/classes.rs"]
 mod classes;
+
+#[path = "paid_embedding_support/limits.rs"]
+mod limits;
