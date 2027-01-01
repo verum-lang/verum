@@ -764,4 +764,60 @@ mod reflected {
         plan.facts = "X D x.";
         reject(plan, 0);
     }
+
+    #[test]
+    fn identical_copy_offsets_do_not_authorize_the_other_contact_order() {
+        // Same question, same copied bytes, same two source ranges.
+        // Only the two contact labels in each physical row have changed places.
+        let changed = Plan {
+            facts: "Y D E F X. X D E F Y.",
+            ..BOTH
+        };
+        let second = |anchor| Opposite::Contact {
+            query: s(6, 7),
+            anchor,
+        };
+        let left = Path {
+            anchor: s(8, 9),
+            opposite: second(s(0, 1)),
+            ..C
+        };
+        let right = Path {
+            anchor: s(11, 12),
+            opposite: second(s(19, 20)),
+            ..D
+        };
+        let paths = [A, B, left, right];
+        let signs = [1, 1, -1, 1];
+        let old = replay(BOTH, &[A, B, C, D], &[1, 1, 1, -1]).unwrap();
+        assert_eq!(
+            r::freeze(register(changed), old.pin).err(),
+            Some(r::Failure::Approval)
+        );
+        let new = replay(changed, &paths, &signs).unwrap();
+        assert_ne!(old.pin, new.pin);
+        assert_eq!(
+            (new.scene_paths, new.reflected_scene_paths, new.agreement),
+            (2, 1, CompetingAddresses)
+        );
+        // Refreshing the approval or the signs cannot transplant either path.
+        assert_eq!(
+            replay(changed, &[A, B, C, D], &signs),
+            Err(Interval(Position(2)))
+        );
+        assert_eq!(
+            replay(changed, &[A, B, left, D], &signs),
+            Err(Interval(Position(3)))
+        );
+        assert_eq!(replay(changed, &paths, &[1, 1, 1, -1]), Err(Sign(2)));
+        assert_eq!(
+            replay(changed, &[A, B, right], &[1, 1, 1]),
+            Err(Interval(Position(2)))
+        );
+        assert_eq!(
+            replay(changed, &paths[..3], &signs),
+            Err(Interval(Missing(3)))
+        );
+        assert_eq!(replay(changed, &paths, &signs[..3]), Err(MissingSign(3)));
+    }
 }
