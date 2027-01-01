@@ -19,6 +19,8 @@ use verum_vbc::{
 const ID: FunctionId = FunctionId(0);
 const ARRAY: Reg = Reg(1);
 
+#[path = "array_owner_observations/confined_alias.rs"]
+mod confined_alias;
 #[path = "array_owner_observations/overwritten.rs"]
 mod overwritten;
 #[path = "array_owner_observations/returned_reads.rs"]

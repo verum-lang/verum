@@ -1,0 +1,267 @@
+//! The same Call can replace its result twice while a local still reads
+//! the first pair. A returned or published alias outlives the caller.
+use super::*;
+use verum_vbc::{instruction::BinaryIntOp, jit::JitPolicy};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Use {
+    Read,
+    Replace,
+    Return,
+    Store,
+}
+
+const SAVED: Reg = Reg(10);
+const BOXED: Reg = Reg(14);
+
+// Keep the loop and the conditional copy visible as one instruction per line.
+#[rustfmt::skip]
+fn variants(usage: Use) -> [Interpreter; 3] {
+    let mut m = VbcModule::new("confined_alias".into());
+    let mut caller = FunctionDescriptor::new(m.intern_string("select_pair"));
+    caller.id = ID;
+    caller.register_count = 15;
+    let argument = if usage == Use::Replace { "turns" } else { "selected" };
+    for name in ["x", argument] {
+        caller.params.push(ParamDescriptor {
+            name: m.intern_string(name),
+            type_ref: TypeRef::Concrete(TypeId::INT),
+            ..Default::default()
+        });
+    }
+    let mut ops = List::from_iter([
+        I::LoadI { dst: Reg(11), value: -99 },
+        I::LoadUnit { dst: SAVED },
+        I::LoadI { dst: Reg(13), value: 0 },
+        I::LoadI { dst: Reg(2), value: 1 },
+        I::LoadI { dst: Reg(7), value: 0 },
+        if usage == Use::Replace { I::Mov { dst: Reg(8), src: Reg(1) } }
+        else { I::LoadI { dst: Reg(8), value: 3 } },
+        I::LoadI { dst: Reg(12), value: 0 },
+    ]);
+    if usage == Use::Store {
+        ops.push(I::NewList { dst: BOXED, capacity_hint: 1 });
+    }
+    // r0 = x + turn, r12 = turn. Replace saves a new pair on every trip.
+    let head = ops.len();
+    ops.extend([
+        I::Call { dst: Reg(3), func_id: 1, args: RegRange::new(Reg(0), 1) },
+        I::Mov { dst: Reg(4), src: Reg(3) },
+        I::GetE { dst: Reg(5), arr: Reg(4), idx: Reg(13) },
+        I::GetE { dst: Reg(6), arr: Reg(4), idx: Reg(2) },
+    ]);
+    if usage != Use::Replace {
+        ops.extend([
+            I::CmpI { op: CompareOp::Eq, dst: Reg(9), a: Reg(12), b: Reg(1) },
+            I::JmpNot { cond: Reg(9), offset: if usage == Use::Store { 4 } else { 2 } },
+        ]);
+    }
+    ops.push(I::Mov { dst: SAVED, src: Reg(4) });
+    if usage == Use::Store {
+        // The list is now the only witness to the escape beyond the drop.
+        ops.extend([
+            I::ListPush { list: BOXED, val: SAVED },
+            I::LoadUnit { dst: SAVED },
+        ]);
+    }
+    ops.extend([
+        I::DropTyped { src: Reg(4), type_ref: array_type() },
+        I::BinaryI { op: BinaryIntOp::Sub, dst: Reg(5), a: Reg(5), b: Reg(6) },
+        I::BinaryI { op: BinaryIntOp::Add, dst: Reg(7), a: Reg(7), b: Reg(5) },
+        I::UnaryI { op: UnaryIntOp::Inc, dst: Reg(0), src: Reg(0) },
+        I::UnaryI { op: UnaryIntOp::Inc, dst: Reg(12), src: Reg(12) },
+        I::CmpI { op: CompareOp::Lt, dst: Reg(9), a: Reg(12), b: Reg(8) },
+    ]);
+    let offset = head as i32 - ops.len() as i32;
+    ops.push(I::JmpIf { cond: Reg(9), offset });
+    caller.return_type = match usage {
+        Use::Read | Use::Replace => {
+            ops.extend([
+                I::GetE { dst: Reg(11), arr: SAVED, idx: Reg(13) },
+                I::BinaryI { op: BinaryIntOp::Add, dst: Reg(7), a: Reg(7), b: Reg(11) },
+                I::Ret { value: Reg(7) },
+            ]);
+            TypeRef::Concrete(TypeId::INT)
+        }
+        Use::Return => {
+            ops.push(I::Ret { value: SAVED });
+            array_type()
+        }
+        Use::Store => {
+            ops.push(I::Ret { value: BOXED });
+            TypeRef::Concrete(TypeId::LIST)
+        }
+    };
+    caller.bytecode_length = encode_instructions_with_fixup(&ops, &mut m.bytecode) as u32;
+    assert_eq!(m.add_function(caller), ID);
+
+    let mut make = FunctionDescriptor::new(m.intern_string("make"));
+    make.id = FunctionId(1);
+    make.params.push(ParamDescriptor {
+        name: m.intern_string("x"),
+        type_ref: TypeRef::Concrete(TypeId::INT),
+        ..Default::default()
+    });
+    make.register_count = 5;
+    make.return_type = array_type();
+    make.bytecode_offset = m.bytecode.len() as u32;
+    encode_instructions_with_fixup(&[
+        I::LoadI { dst: Reg(2), value: 19 },
+        I::NewList { dst: Reg(1), capacity_hint: 2 },
+        I::ListPush { list: Reg(1), val: Reg(0) },
+        I::ListPush { list: Reg(1), val: Reg(2) },
+        I::Mov { dst: Reg(3), src: Reg(1) },
+        I::Mov { dst: Reg(4), src: Reg(3) },
+        I::Ret { value: Reg(4) },
+    ], &mut m.bytecode);
+    make.bytecode_length = m.bytecode.len() as u32 - make.bytecode_offset;
+    assert_eq!(m.add_function(make), FunctionId(1));
+    module_machines(m)
+}
+
+fn run(vm: &mut Interpreter, x: i64, selected: i64) -> Value {
+    vm.execute_function_with_args(ID, &[Value::from_i64(x), Value::from_i64(selected)])
+        .unwrap()
+}
+
+#[test]
+fn a_read_only_alias_keeps_the_selected_pair_until_the_last_read() {
+    for (image, mut vm) in variants(Use::Read).into_iter().enumerate() {
+        vm.state.config.jit_policy = JitPolicy::Disabled;
+        vm.state.config.cbgr_enabled = true;
+        vm.state.config.timeout_ms = 0;
+        vm.state.config.max_instructions = 0;
+        // The first successful call establishes the ordinary call route.
+        assert_eq!(run(&mut vm, 5, 0).try_as_i64(), Some(-34));
+        for (x, selected) in [(-8, 2), (41, 0), (3, 2), (0, 0)] {
+            let live = vm.state.heap.object_count();
+            let before = vm.state.heap.stats().clone();
+            let result = run(&mut vm, x, selected);
+            // Sum (x + turn - 19) for all three turns, then add saved[0].
+            assert_eq!(result.try_as_i64(), Some(4 * x + selected - 54));
+            if image != 0 {
+                let after = vm.state.heap.stats();
+                assert_eq!(after.total_allocs - before.total_allocs, 6);
+                assert_eq!(
+                    after.total_frees - before.total_frees,
+                    6,
+                    "image {image}, selected {selected}"
+                );
+                assert_eq!(vm.state.heap.object_count(), live);
+            }
+        }
+    }
+}
+
+#[test]
+fn returned_and_listed_aliases_remain_live_across_later_calls() {
+    for usage in [Use::Return, Use::Store] {
+        for mut vm in variants(usage) {
+            let mut escaped = List::new();
+            for (x, selected) in [(5, 0), (-8, 2), (41, 0), (3, 2)] {
+                let result = run(&mut vm, x, selected);
+                escaped.push((result, x + selected));
+                for &(outer, first) in &escaped {
+                    let pair = if usage == Use::Store {
+                        let data = backing_of(&vm, outer, 1);
+                        assert!(vm.state.heap.get_object(data).is_some());
+                        vm.state.list_elements(outer).unwrap()[0]
+                    } else {
+                        outer
+                    };
+                    let data = backing_of(&vm, pair, 2);
+                    assert!(vm.state.heap.get_object(data).is_some());
+                    assert_eq!(
+                        vm.state.list_elements(pair).unwrap().as_slice(),
+                        &[Value::from_i64(first), Value::from_i64(19)],
+                        "{usage:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn last_pair_sum(x: i64, turns: i64) -> i64 {
+    let sum: i64 = (0..turns).map(|i| x + i - 19).sum();
+    sum + (x + turns - 1)
+}
+
+#[test]
+fn overwriting_one_reader_does_not_consume_a_ticket_per_iteration() {
+    for (image, mut vm) in variants(Use::Replace).into_iter().enumerate() {
+        vm.state.config.jit_policy = JitPolicy::Disabled;
+        vm.state.config.cbgr_enabled = true;
+        vm.state.config.timeout_ms = 0;
+        vm.state.config.max_instructions = 0;
+        assert_eq!(run(&mut vm, 5, 17).try_as_i64(), Some(last_pair_sum(5, 17)));
+        // Each turn drops the ordinary binding. Only the final reader
+        // survives to GetE, even when the call site is reused many times.
+        for (x, turns) in [(-8, 17), (41, 33), (3, 19)] {
+            let live = vm.state.heap.object_count();
+            let before = vm.state.heap.stats().clone();
+            let result = run(&mut vm, x, turns);
+            assert_eq!(result.try_as_i64(), Some(last_pair_sum(x, turns)));
+            if image != 0 {
+                let after = vm.state.heap.stats();
+                let charges = 2 * turns as u64;
+                assert_eq!(after.total_allocs - before.total_allocs, charges);
+                assert_eq!(after.total_frees - before.total_frees, charges);
+                assert_eq!(vm.state.heap.object_count(), live);
+            }
+        }
+    }
+}
+
+#[test]
+fn fuel_stop_before_the_last_gete_exposes_the_last_pair() {
+    use verum_vbc::bytecode::decode_instruction;
+
+    for mut vm in variants(Use::Replace) {
+        vm.state.config.jit_policy = JitPolicy::Disabled;
+        vm.state.config.cbgr_enabled = true;
+        vm.state.config.timeout_ms = 0;
+        vm.state.config.max_instructions = 0;
+        run(&mut vm, 5, 17);
+        let (x, turns) = (-8, 17);
+        // Seven setup instructions. Each iteration executes twelve in
+        // the caller (including Call and JmpIf) and seven in make.
+        let limit = vm.state.global_instruction_count + 7 + 19 * turns as u64;
+        vm.state.config.max_instructions = limit;
+        let stop = vm.execute_function_with_args(ID, &[Value::from_i64(x), Value::from_i64(turns)]);
+        assert!(
+            matches!(stop, Err(InterpreterError::InstructionLimitExceeded { count, limit: cap })
+            if (count, cap) == (limit + 1, limit))
+        );
+        let frame = vm.state.call_stack.current().unwrap();
+        assert_eq!(frame.function, ID);
+        let caller = vm.state.module.get_function(ID).unwrap();
+        let mut pc = (caller.bytecode_offset + frame.pc) as usize;
+        assert!(matches!(
+            decode_instruction(&vm.state.module.bytecode, &mut pc).unwrap(),
+            I::GetE {
+                dst: Reg(11),
+                arr: SAVED,
+                idx: Reg(13)
+            }
+        ));
+        assert_eq!(vm.state.get_reg(Reg(11)).try_as_i64(), Some(-99));
+        assert!(vm.state.get_reg(Reg(4)).is_unit());
+        let pair = vm.state.get_reg(SAVED);
+        let check = |vm: &Interpreter| {
+            let data = backing_of(vm, pair, 2);
+            assert!(vm.state.heap.get_object(data).is_some());
+            assert_eq!(
+                vm.state.list_elements(pair).unwrap().as_slice(),
+                &[Value::from_i64(x + turns - 1), Value::from_i64(19)]
+            );
+        };
+        check(&vm);
+        vm.state.config.max_instructions = 0;
+        let value = dispatch_loop_table(&mut vm.state).unwrap();
+        assert_eq!(value.try_as_i64(), Some(last_pair_sum(x, turns)));
+        // The host observed the owner at the stop. Resuming must not
+        // reinstate the revoked permission to retire it.
+        check(&vm);
+    }
+}

@@ -12,6 +12,10 @@ pub(in crate::interpreter) struct ReturnPlan {
     // of uses. The caller's binding lives in a different register window.
     pub producer_local: Maybe<Reg>,
     pub binding: Reg,
+    // A conditional copy may keep an earlier allocation across another
+    // handoff. The runtime must track its actual identity until overwrite
+    // or frame exit, independently of the binding's DropTyped.
+    pub reader: Maybe<Reg>,
     pub after_ret: u32,
     pub after_cleanup: Maybe<u32>,
     pub length: usize,
@@ -112,7 +116,7 @@ impl ReturnPlan {
         let start = consume.index(resume as usize)?;
         let call = consume.steps.get(start.checked_sub(1)?)?;
         let mut pc = call.pc;
-        let I::Call { dst, func_id, .. } = decode_instruction(consume.wire, &mut pc).ok()? else {
+        let I::Call { dst, func_id, args } = decode_instruction(consume.wire, &mut pc).ok()? else {
             return None;
         };
         if output != dst
@@ -134,6 +138,7 @@ impl ReturnPlan {
             return None;
         }
         let mut drop_seen = false;
+        let mut reader = None;
         for step in &consume.steps {
             // Every visit to this binding must follow its own successful
             // return. Re-entering the Mov can rebind a dropped array.
@@ -159,6 +164,17 @@ impl ReturnPlan {
                 I::GetE { arr, idx, dst } if arr == binding && idx != binding && dst != binding => {
                     Some(true)
                 }
+                I::Mov { src, dst }
+                    if site.is_some()
+                        && reader.is_none()
+                        && src == binding
+                        && dst != output
+                        && dst != binding
+                        && usize::from(dst.0) >= parent.params.len() =>
+                {
+                    reader = Some((dst, step.pc));
+                    Some(true)
+                }
                 I::LoadUnit { dst } if dst == binding => Some(false),
                 I::DropTyped { src, type_ref } if src == binding && type_ref == *ty => {
                     drop_seen = true;
@@ -177,11 +193,24 @@ impl ReturnPlan {
         })?;
         if site.is_none() {
             covers_return(&make, root, producer_local?)?;
-            covers_reads(consume, start, binding, ty)?;
+            covers_reads(consume, start, binding, ty, None)?;
+        } else if let Some((slot, store)) = reader {
+            if super::positional_target(module, func_id, args.count) != Some(producer)
+                || !crate::interpreter::dispatch_table::handlers::permits_native_body(
+                    module, parent,
+                )
+            {
+                return None;
+            }
+            closed_frame(&make, None)?;
+            closed_frame(consume, Some(call.pc))?;
+            covers_reads(consume, start, binding, ty, Some(store))?;
+            confined_reader(consume, store, [output, binding, slot])?;
         }
         drop_seen.then_some(Self {
             producer_local,
             binding,
+            reader: reader.map(|(slot, _)| slot),
             after_ret,
             after_cleanup: consume.terminal_cleanup(output),
             length: *length as usize,
@@ -227,14 +256,81 @@ fn covers_return(body: &Body<'_>, root: Reg, local: Reg) -> Maybe<()> {
     Some(())
 }
 
+// A reader can remain live across any later visit to the handoff. Keep
+// both frames free of observers, loans, handlers and other calls, including
+// implicit destructor calls. ArrayOwner already checks all operand ranges.
+fn closed_frame(body: &Body<'_>, handoff: Maybe<usize>) -> Maybe<()> {
+    for step in &body.steps {
+        if step.handler
+            || step.borrow.is_some()
+            || step.receiver.is_some()
+            || (step.args.is_some() && Some(step.pc) != handoff)
+            || matches!(step.prefix, super::super::Prefix::Observer)
+        {
+            return None;
+        }
+        let mut pc = step.pc;
+        match decode_instruction(body.wire, &mut pc).ok()? {
+            I::DropTyped { type_ref, .. } if !Body::inert_drop(&type_ref) => return None,
+            I::CloneTyped { .. } | I::TryEnd | I::GetException { .. } | I::RethrowException => {
+                return None;
+            }
+            _ => {}
+        }
+    }
+    Some(())
+}
+
+// Check every lifetime of this slot, including cold paths. The unique
+// transfer was decoded on a live edge of the binding. Only the reader
+// may be the array operand, never an index or a projection destination.
+fn confined_reader(body: &Body<'_>, store: usize, slots: [Reg; 3]) -> Maybe<()> {
+    let reader = slots[2];
+    for step in &body.steps {
+        if step.pc == store || (!step.operand(reader) && step.writes != Some(reader)) {
+            continue;
+        }
+        let mut pc = step.pc;
+        match decode_instruction(body.wire, &mut pc).ok()? {
+            I::LoadUnit { dst } if dst == reader => {}
+            I::GetE { arr, idx, dst }
+                if arr == reader && !slots.contains(&idx) && !slots.contains(&dst) => {}
+            _ => return None,
+        }
+    }
+    // The transfer can be conditional. Allow a prior Unit initialization
+    // on a skipped arm but no incoming frame contents. Require a real read
+    // reachable from the copy before its next overwrite.
+    body.walk(0, None, |step| {
+        (!step.operand(reader)).then_some(step.writes != Some(reader))
+    })?;
+    let mut read = false;
+    body.walk(body.index(store)? + 1, None, |step| {
+        read |= step.operand(reader);
+        Some(step.writes != Some(reader))
+    })?;
+    read.then_some(())
+}
+
 // Exclude reads reached without the handoff, including reads reached
 // from a handler or after retirement. A cleanup may drop a slot which
 // was initialized to Unit before entering a protected region. A valid
 // Drop alone is never evidence that the producer actually returned.
-fn covers_reads(body: &Body<'_>, start: usize, binding: Reg, ty: &TypeRef) -> Maybe<()> {
+fn covers_reads(
+    body: &Body<'_>,
+    start: usize,
+    binding: Reg,
+    ty: &TypeRef,
+    reader_store: Maybe<usize>,
+) -> Maybe<()> {
     let mut roots = verum_common::List::from_single(0);
     for (i, step) in body.steps.iter().enumerate() {
-        if i == start || (!step.operand(binding) && step.writes != Some(binding)) {
+        // The transfer is a permitted read, subject to the same dominance
+        // check below as a direct projection.
+        if i == start
+            || Some(step.pc) == reader_store
+            || (!step.operand(binding) && step.writes != Some(binding))
+        {
             continue;
         }
         let mut pc = step.pc;

@@ -26,6 +26,15 @@ const SITES: usize = 32;
 // Deeper consumers still execute normally without early retirement.
 const MAX_HELD: usize = 8;
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Lifetime {
+    Binding,
+    Dropped,
+    // The binding's retirement and the end of the result temporary
+    // have both been observed. A confined reader still names this pair.
+    Reader,
+}
+
 struct Ticket {
     site: Site,
     base: u32,
@@ -40,7 +49,8 @@ struct Ticket {
     capacity: usize,
     length: usize,
     value: Value,
-    dropped: bool,
+    reader: Maybe<(Reg, (u32, u16))>,
+    lifetime: Lifetime,
 }
 
 #[derive(Default)]
@@ -116,10 +126,7 @@ impl Locals {
             )
         })?;
         let (saved, plan) = state.transient.local_lists.returned.cache.selected(index)?;
-        if *saved != site
-            || plan.binding.0 >= parent.reg_count
-            || !plan.permitted(state)
-        {
+        if *saved != site || plan.binding.0 >= parent.reg_count || !plan.permitted(state) {
             return None;
         }
         // Do not let a different return site replace either alias. Only
@@ -154,7 +161,14 @@ impl Locals {
             capacity,
             length: plan.length,
             value: state.get_reg(root),
-            dropped: false,
+            reader: match plan.reader {
+                Some(r) if r.0 < parent.reg_count => {
+                    Some((r, slot_generation(state, parent.reg_base, r)?))
+                }
+                Some(_) => return None,
+                None => None,
+            },
+            lifetime: Lifetime::Binding,
         };
         let active = &mut state.transient.local_lists.returned;
         active.pending = Some(ticket);
@@ -213,9 +227,13 @@ impl Returns {
                 .iter_mut()
                 .rev()
                 .take_while(|(d, _)| *d == depth)
-                .find(|(_, t)| t.binding == reg)
+                .find(|(_, t)| t.lifetime != Lifetime::Reader && t.binding == reg)
         {
-            t.dropped = t.value == value && t.length as u64 == length;
+            t.lifetime = if t.value == value && t.length as u64 == length {
+                Lifetime::Dropped
+            } else {
+                Lifetime::Binding
+            };
         }
     }
 
@@ -300,7 +318,10 @@ impl Returns {
             if *d != depth {
                 break;
             }
-            if ticket.dropped
+            // A confined reader can outlive cleanup. Wait for a successful
+            // return into the same output or the end of the entire frame.
+            if ticket.reader.is_none()
+                && ticket.lifetime == Lifetime::Dropped
                 && match exit {
                     None => ticket.after_cleanup == Some(state.pc()) || ticket.overwritten(state),
                     Some(exit) => exit.permits(
@@ -318,7 +339,7 @@ impl Returns {
                 let active = &mut state.transient.local_lists.returned;
                 let (_, ticket) = active.held.remove(i);
                 active.depth = active.held.last().map_or(0, |(d, _)| *d);
-                ticket.release(state, depth, Value::unit());
+                ticket.release(state, depth, Value::unit(), false);
             }
         }
     }
@@ -337,7 +358,7 @@ impl Returns {
                     break;
                 };
                 active.depth = active.held.last().map_or(0, |(d, _)| *d);
-                ticket.release(state, depth, result);
+                ticket.release(state, depth, result, true);
             }
             return;
         }
@@ -358,13 +379,42 @@ impl Returns {
             .iter_mut()
             .rev()
             .take_while(|(d, _)| *d == parent)
-            .find(|(_, t)| t.site == ticket.site)
+            .find(|(_, t)| t.lifetime != Lifetime::Reader && t.site == ticket.site)
         {
             let previous = std::mem::replace(prior, ticket);
-            previous.release(state, parent, result);
+            if previous.release(state, parent, result, false).is_some() {
+                Self::retain_reader(state, parent, result, previous);
+            }
         } else if active.held.len() < MAX_HELD && active.held.try_reserve_exact(1).is_ok() {
             active.depth = parent;
             active.held.push((parent, ticket));
+        }
+    }
+
+    // Each additional live result uses one of the existing bounded slots.
+    // An overwrite of the reader ends the old loan, even when its original
+    // binding and output have since been reused by later iterations.
+    fn retain_reader(
+        state: &mut InterpreterState,
+        depth: usize,
+        result: Value,
+        mut reader: Ticket,
+    ) {
+        reader.lifetime = Lifetime::Reader;
+        let active = &mut state.transient.local_lists.returned;
+        if let Some((_, old)) = active
+            .held
+            .iter_mut()
+            .rev()
+            .take_while(|(d, _)| *d == depth)
+            .find(|(_, t)| t.lifetime == Lifetime::Reader && t.site == reader.site)
+        {
+            // The reader now holds the new identity. Only retire its old
+            // allocation after verifying that the old bits are gone.
+            let old = std::mem::replace(old, reader);
+            old.release(state, depth, result, false);
+        } else if active.held.len() < MAX_HELD && active.held.try_reserve_exact(1).is_ok() {
+            active.held.push((depth, reader));
         }
     }
 }
@@ -422,24 +472,56 @@ impl Ticket {
         )
     }
 
-    fn release(self, state: &mut InterpreterState, depth: usize, result: Value) -> Maybe<()> {
+    // Some(()) transfers the last remaining loan to the reader. None
+    // covers both a completed retirement and a revoked permission to free.
+    fn release(
+        &self,
+        state: &mut InterpreterState,
+        depth: usize,
+        result: Value,
+        leaving: bool,
+    ) -> Maybe<()> {
         let frame = state.call_stack.at(depth - 1)?;
-        if !self.dropped
+        if self.lifetime == Lifetime::Binding
             || !eligible(state, self.site.caller)
             || frame.function != self.site.caller
             || frame.reg_base != self.base
             || !frame.parameter_convention_checked
             || frame.operand_end != u32::MAX
-            // The slot may already hold an unrelated value. The exact
-            // generation advance proves that the observed drop retired it.
             || state.registers.get(self.base, self.binding).to_bits() == self.value.to_bits()
-            || slot_generation(state, self.base, self.binding)?
-                != after_typed_drop(self.generation, true)?
+        {
+            return None;
+        }
+        let output_live = state.registers.get(self.base, self.site.output) == self.value;
+        if self.lifetime == Lifetime::Reader {
+            // The old binding generation no longer describes this loan.
+            // Never clear the output of a different lifetime.
+            if self.reader.is_none() || output_live {
+                return None;
+            }
+        } else if slot_generation(state, self.base, self.binding)?
+            != after_typed_drop(self.generation, true)?
         {
             return None;
         }
         let (owner, backing) = self.storage(state, result)?;
-        if state.registers.get(self.base, self.site.output) == self.value {
+        if let Some((reg, stamp)) = self.reader {
+            if reg.0 >= frame.reg_count
+                || slot_generation(state, self.base, reg)? != stamp
+                || !state.registers.no_slot_refs(self.base, [reg])
+            {
+                return None;
+            }
+            if state.registers.get(self.base, reg).to_bits() == self.value.to_bits() {
+                if !leaving {
+                    // The successful delivery will replace the temporary
+                    // immediately. The reader must survive that write.
+                    return Some(());
+                }
+                state.registers.set(self.base, reg, Value::unit());
+            }
+        }
+        if output_live {
             state
                 .registers
                 .set(self.base, self.site.output, Value::unit());
@@ -451,6 +533,6 @@ impl Ticket {
             state.heap.free(backing);
             state.heap.free(owner);
         }
-        Some(())
+        None
     }
 }
