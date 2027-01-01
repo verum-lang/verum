@@ -11,7 +11,8 @@ use std::fmt;
 use verum_common::List;
 
 /// Integer key accepted by [`AddrTable`].
-pub(super) trait AddrKey: Copy + Eq {
+pub trait AddrKey: Copy + Eq {
+    /// Convert the key into its canonical `u64` hash input.
     fn as_u64(self) -> u64;
 }
 
@@ -29,6 +30,7 @@ impl AddrKey for u64 {
     }
 }
 
+#[derive(Clone)]
 struct Slot<K, V> {
     key: K,
     value: Option<V>,
@@ -38,7 +40,8 @@ struct Slot<K, V> {
 ///
 /// Allocates nothing while empty and short-circuits every lookup/removal on
 /// `len == 0` in a single branch before hashing.
-pub(super) struct AddrTable<K: AddrKey, V> {
+#[derive(Clone)]
+pub struct AddrTable<K: AddrKey, V> {
     slots: List<Slot<K, V>>,
     len: usize,
     /// `64 - log2(slots.len())` when non-empty.
@@ -58,9 +61,18 @@ impl<K: AddrKey + fmt::Debug, V: fmt::Debug> fmt::Debug for AddrTable<K, V> {
     }
 }
 
+impl<K: AddrKey, V: PartialEq> PartialEq for AddrTable<K, V> {
+    fn eq(&self, other: &Self) -> bool {
+        self.len == other.len && self.iter().all(|(k, v)| other.get(k) == Some(v))
+    }
+}
+
+impl<K: AddrKey, V: Eq> Eq for AddrTable<K, V> {}
+
 impl<K: AddrKey, V> AddrTable<K, V> {
+    /// Creates an empty table with no backing allocation.
     #[inline]
-    pub(super) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             slots: List::new(),
             len: 0,
@@ -68,14 +80,15 @@ impl<K: AddrKey, V> AddrTable<K, V> {
         }
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Returns the number of entries in the table.
     #[inline(always)]
-    pub(super) fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.len
     }
 
+    /// Returns `true` if the table contains no entries.
     #[inline(always)]
-    pub(super) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.len == 0
     }
 
@@ -86,8 +99,9 @@ impl<K: AddrKey, V> AddrTable<K, V> {
         (h >> self.shift) as usize
     }
 
+    /// Returns a shared reference to the value stored for `key`, if present.
     #[inline]
-    pub(super) fn get(&self, key: &K) -> Option<&V> {
+    pub fn get(&self, key: &K) -> Option<&V> {
         if self.len == 0 {
             return None;
         }
@@ -105,8 +119,9 @@ impl<K: AddrKey, V> AddrTable<K, V> {
         }
     }
 
+    /// Returns a mutable reference to the value stored for `key`, if present.
     #[inline]
-    pub(super) fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+    pub fn get_mut(&mut self, key: &K) -> Option<&mut V> {
         if self.len == 0 {
             return None;
         }
@@ -124,13 +139,15 @@ impl<K: AddrKey, V> AddrTable<K, V> {
         }
     }
 
+    /// Returns `true` if `key` is present in the table.
     #[inline]
-    pub(super) fn contains_key(&self, key: &K) -> bool {
+    pub fn contains_key(&self, key: &K) -> bool {
         self.get(key).is_some()
     }
 
+    /// Inserts `(key, value)` and returns any previously associated value.
     #[inline]
-    pub(super) fn insert(&mut self, key: K, value: V) -> Option<V> {
+    pub fn insert(&mut self, key: K, value: V) -> Option<V> {
         if (self.len + 1) * 10 > self.slots.len() * 7 {
             self.grow(key);
         }
@@ -152,7 +169,8 @@ impl<K: AddrKey, V> AddrTable<K, V> {
         }
     }
 
-    pub(super) fn get_or_insert_default(&mut self, key: K) -> &mut V
+    /// Returns a mutable reference to `key`'s value, inserting `V::default()` if absent.
+    pub fn get_or_insert_default(&mut self, key: K) -> &mut V
     where
         V: Default,
     {
@@ -177,8 +195,9 @@ impl<K: AddrKey, V> AddrTable<K, V> {
         }
     }
 
+    /// Removes `key` from the table and returns its value, if present.
     #[inline]
-    pub(super) fn remove(&mut self, key: &K) -> Option<V> {
+    pub fn remove(&mut self, key: &K) -> Option<V> {
         if self.len == 0 {
             return None;
         }
@@ -211,7 +230,8 @@ impl<K: AddrKey, V> AddrTable<K, V> {
         }
     }
 
-    pub(super) fn clear(&mut self) {
+    /// Removes all entries while retaining backing capacity.
+    pub fn clear(&mut self) {
         if self.len == 0 {
             return;
         }
@@ -252,24 +272,28 @@ impl<K: AddrKey, V> AddrTable<K, V> {
         }
     }
 
-    pub(super) fn keys(&self) -> impl Iterator<Item = &K> + '_ {
+    /// Iterates over all occupied keys in the table.
+    pub fn keys(&self) -> impl Iterator<Item = &K> + '_ {
         self.slots
             .iter()
             .filter_map(|s| s.value.as_ref().map(|_| &s.key))
     }
 
-    pub(super) fn values(&self) -> impl Iterator<Item = &V> + '_ {
+    /// Iterates over all occupied values in the table.
+    pub fn values(&self) -> impl Iterator<Item = &V> + '_ {
         self.slots.iter().filter_map(|s| s.value.as_ref())
     }
 
-    pub(super) fn iter(&self) -> impl Iterator<Item = (&K, &V)> + '_ {
+    /// Iterates over all `(key, value)` pairs in the table.
+    pub fn iter(&self) -> impl Iterator<Item = (&K, &V)> + '_ {
         self.slots
             .iter()
             .filter_map(|s| s.value.as_ref().map(|v| (&s.key, v)))
     }
 }
 
-pub(super) struct AddrIter<'a, K, V> {
+/// Borrowing iterator over entries of [`AddrTable`].
+pub struct AddrIter<'a, K, V> {
     inner: std::slice::Iter<'a, Slot<K, V>>,
 }
 
@@ -295,6 +319,103 @@ impl<'a, K: AddrKey, V> IntoIterator for &'a AddrTable<K, V> {
         AddrIter {
             inner: self.slots.as_slice().iter(),
         }
+    }
+}
+
+/// Fast open-addressed address set backed by [`AddrTable<usize, ()>`].
+///
+/// Allocates nothing while empty and avoids cryptographic SipHash on hot
+/// VM-internal pointer sets (`cbgr_allocations`, `cbgr_mutable_ptrs`).
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct AddrSet {
+    inner: AddrTable<usize, ()>,
+}
+
+impl fmt::Debug for AddrSet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_set().entries(self.iter()).finish()
+    }
+}
+
+impl AddrSet {
+    /// Creates an empty address set with no backing allocation.
+    #[inline]
+    pub fn new() -> Self {
+        Self {
+            inner: AddrTable::new(),
+        }
+    }
+
+    /// Returns the number of addresses in the set.
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        self.inner.len()
+    }
+
+    /// Returns `true` if the set contains no addresses.
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.inner.is_empty()
+    }
+
+    /// Returns `true` if `key` is present in the set.
+    #[inline(always)]
+    pub fn contains(&self, key: &usize) -> bool {
+        self.inner.contains_key(key)
+    }
+
+    /// Inserts `key` and returns `true` if it was not already present.
+    #[inline]
+    pub fn insert(&mut self, key: usize) -> bool {
+        self.inner.insert(key, ()).is_none()
+    }
+
+    /// Removes `key` and returns `true` if it was present.
+    #[inline]
+    pub fn remove(&mut self, key: &usize) -> bool {
+        self.inner.remove(key).is_some()
+    }
+
+    /// Removes all addresses while retaining backing capacity.
+    #[inline]
+    pub fn clear(&mut self) {
+        self.inner.clear();
+    }
+
+    /// Iterates over all addresses in the set.
+    #[inline]
+    pub fn iter(&self) -> AddrSetIter<'_> {
+        AddrSetIter {
+            inner: self.inner.slots.as_slice().iter(),
+        }
+    }
+}
+
+/// Borrowing iterator over elements of [`AddrSet`].
+pub struct AddrSetIter<'a> {
+    inner: std::slice::Iter<'a, Slot<usize, ()>>,
+}
+
+impl<'a> Iterator for AddrSetIter<'a> {
+    type Item = &'a usize;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        for slot in self.inner.by_ref() {
+            if slot.value.is_some() {
+                return Some(&slot.key);
+            }
+        }
+        None
+    }
+}
+
+impl<'a> IntoIterator for &'a AddrSet {
+    type Item = &'a usize;
+    type IntoIter = AddrSetIter<'a>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
     }
 }
 

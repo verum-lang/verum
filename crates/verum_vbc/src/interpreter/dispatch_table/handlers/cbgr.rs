@@ -1604,7 +1604,9 @@ fn apply_typed_drop(
         return retire_flat_record(state, src, value, generation);
     }
     validate_typed_drop(state, value, plan)?;
-    if matches!(plan, crate::drop_plan::DropPlan::Glue { .. }) {
+    let fast_canonical_list =
+        super::list_storage::will_fast_drop_canonical_list(state, value, plan);
+    if matches!(plan, crate::drop_plan::DropPlan::Glue { .. }) && !fast_canonical_list {
         super::memory_collections::Locals::before_glue(state, src, value, ty, plan);
         super::memory_collections::Locals::arm_detach(state, src, value, plan);
     }
@@ -1617,7 +1619,7 @@ fn apply_typed_drop(
     let dropped = execute_drop_plan(state, value, plan, pending.is_some());
     let outcome = finish_drop_dispatch(state, pending, dropped)?;
     // Only a completed, callback-free drop may discharge an earlier grant.
-    if matches!(plan, crate::drop_plan::DropPlan::Text)
+    if (matches!(plan, crate::drop_plan::DropPlan::Text) || fast_canonical_list)
         && matches!(outcome, DispatchResult::Continue)
     {
         super::memory_collections::Locals::after_cleanup(state);
@@ -2008,7 +2010,13 @@ pub(super) fn validate_typed_drop(state: &InterpreterState, value: Value, plan: 
                     message: "two exclusive owners refer to one List storage allocation".into(),
                 });
             }
-            if matches!(plan, DropPlan::Glue { .. }) { continue; }
+            if matches!(plan, DropPlan::Glue { .. })
+                && !super::list_storage::canonical_list_fast_drop_eligible(
+                    state, plan, value, &list, budget,
+                )
+            {
+                continue;
+            }
             validate_list_elements(state, &mut work, &mut budget, &binding, list)?;
             continue;
         }
@@ -2178,7 +2186,7 @@ fn execute_drop_plan(
             push_drop_work(&mut work, DropWork::Value(payload, WorkPlan::generated(element)), &mut budget)?;
             continue;
         }
-        if super::list_storage::take_owned_elements(state, value, plan, |generation, list| {
+        if super::list_storage::take_owned_elements(state, value, plan, budget, |generation, list| {
             queue_list_drop(&mut work, &mut budget, &binding, value, generation, list)
         })? {
             continue;

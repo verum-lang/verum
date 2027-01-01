@@ -41,6 +41,13 @@ pub(super) struct Views {
     awaiting_method: usize,
 }
 
+impl Views {
+    #[inline]
+    pub(super) fn has_active(&self) -> bool {
+        self.current.active.is_some() || self.parked.active.is_some()
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Window {
     active: Maybe<(usize, u32, usize)>,

@@ -56,6 +56,7 @@ pub(super) struct ByteTrace {
 }
 
 mod addr_table;
+pub use addr_table::{AddrKey, AddrSet, AddrTable};
 mod pages;
 mod counted_growth;
 #[cfg(feature = "heap_census")]

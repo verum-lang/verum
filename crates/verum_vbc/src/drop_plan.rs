@@ -26,6 +26,20 @@ pub(crate) fn destruction_operand(instruction: &crate::Instruction) -> Option<&T
     }
 }
 
+/// Verified pure element cleanup for canonical `core.collections.list.List.drop`.
+///
+/// Only populated when `DropPlan::Glue` targets the standard `List<T>` record,
+/// its `Drop` body is statically verified to contain zero guest calls and only
+/// the canonical reverse-read/drop/zero-resize loop, and the concrete element
+/// declaration resolves to a callback-free leaf (`Ignore` or `Text`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CanonicalListCleanup {
+    /// Trivial / scalar elements (`DropPlan::Ignore`): detach storage and free.
+    Ignore,
+    /// Leaf `Text` elements (`DropPlan::Text`): batch-destroy heap strings and free.
+    Text,
+}
+
 /// A complete cleanup operation. Explicit Drop implementations own their body;
 /// structural cleanup visits only components with carried declaration types.
 #[derive(Clone, Debug)]
@@ -67,6 +81,10 @@ pub enum DropPlan {
         /// A recursive destructor keeps the same evidence even if the VM
         /// evicts this plan while a nested call is active.
         type_args: Arc<[TypeRef]>,
+        /// Verified callback-free leaf element cleanup when `owner` is the
+        /// standard `List<T>` declaration and `function` is the pure canonical
+        /// `core.collections.list.List.drop` body.
+        canonical_list_cleanup: Option<CanonicalListCleanup>,
     },
     /// Contiguous owned record or tuple fields.
     Record {
@@ -370,15 +388,34 @@ fn build_inner(
             return Err("typed destruction Drop body is unavailable".into());
         }
         let standard_record = standard_record_kind(module, declaration);
+        let owner_args: List<TypeRef> = match receiver_type.as_ref() {
+            TypeRef::Instantiated { args, .. } => args.iter().cloned().collect(),
+            _ => List::new(),
+        };
+        let canonical_list_cleanup = if standard_record
+            == Some(verum_common::well_known_types::WellKnownType::List)
+            && owner_args.len() == 1
+            && is_pure_canonical_list_drop(module, function, descriptor)
+        {
+            let mut elem_budget = (*budget).min(64);
+            active.push(ty.clone());
+            let elem_plan = build_inner(module, &owner_args[0], active, &mut elem_budget);
+            active.pop();
+            match elem_plan {
+                Ok(DropPlan::Ignore) => Some(CanonicalListCleanup::Ignore),
+                Ok(DropPlan::Text) => Some(CanonicalListCleanup::Text),
+                _ => None,
+            }
+        } else {
+            None
+        };
         return Ok(DropPlan::Glue {
             owner,
             standard_record,
-            owner_args: match receiver_type.as_ref() {
-                TypeRef::Instantiated { args, .. } => args.iter().cloned().collect(),
-                _ => List::new(),
-            },
+            owner_args,
             function,
             type_args,
+            canonical_list_cleanup,
         });
     }
     let substitution = TypeSubstitution::new(&declaration.type_params, args);
@@ -470,4 +507,313 @@ pub fn native_glue(
     args: &[TypeRef],
 ) -> Option<FunctionId> {
     module.specialized_function_id(function, args)
+}
+
+/// Statically verify that `descriptor` is the pure, zero-call canonical
+/// `core.collections.list.List.drop` body: checks `needs_drop(T)`, reads each
+/// element via `list_storage_read`, drops only `Generic(_)` or trivial values,
+/// updates only `self.len` (field 0), and resizes storage to `0` via
+/// `list_storage_resize`. Any custom, renamed, side-effecting, or non-zero-resize
+/// destructor returns `false` and executes via ordinary `DropPlan::Glue`.
+fn is_pure_canonical_list_drop(
+    module: &VbcModule,
+    function: FunctionId,
+    descriptor: &crate::module::FunctionDescriptor,
+) -> bool {
+    use crate::{
+        bytecode::decode_instruction,
+        encoding::decode_reg,
+        instruction::{Instruction as I, MemSubOpcode, Reg, TypeInspection},
+        module::Constant,
+    };
+
+    if module.get_string(descriptor.name) != Some("core.collections.list.List.drop") {
+        return false;
+    }
+    let width = descriptor.register_count;
+    if descriptor.id != function
+        || width == 0
+        || width > 64
+        || descriptor.params.len() != 1
+        || !descriptor.contexts.is_empty()
+        || descriptor.closure_capture_count.is_some()
+        || descriptor.is_generator
+        || descriptor.requires_intrinsic_implementation()
+    {
+        return false;
+    }
+
+    // Decode into (start_pc, end_pc, instruction), supporting both encoded
+    // bytecode and in-memory instruction lists used by unit tests.
+    let mut decoded: List<(usize, usize, I)> = List::new();
+    if let Some(instrs) = descriptor.instructions.as_deref()
+        && !instrs.is_empty()
+    {
+        if instrs.len() > 128 {
+            return false;
+        }
+        for (idx, instr) in instrs.iter().enumerate() {
+            decoded.push((idx, idx + 1, instr.clone()));
+        }
+    } else {
+        if !(1..=512).contains(&descriptor.bytecode_length) {
+            return false;
+        }
+        let off = descriptor.bytecode_offset as usize;
+        let Some(end) = off.checked_add(descriptor.bytecode_length as usize) else {
+            return false;
+        };
+        let Some(wire) = module.bytecode.get(off..end) else {
+            return false;
+        };
+        let mut pc = 0usize;
+        while pc < wire.len() {
+            if decoded.len() >= 128 {
+                return false;
+            }
+            let start = pc;
+            let Ok(instr) = decode_instruction(wire, &mut pc) else {
+                return false;
+            };
+            decoded.push((start, pc, instr));
+        }
+    }
+    if decoded.is_empty() {
+        return false;
+    }
+
+    let aliases = |mask: u64, r: Reg| r.0 >= 64 || (mask & (1u64 << r.0)) != 0;
+    let mut alias_mask = 1u64; // r0 is the `&mut self` receiver
+    for _ in 0..=width {
+        let before = alias_mask;
+        for (_, _, instr) in &decoded {
+            if let I::Mov { dst, src } = instr
+                && aliases(alias_mask, *src)
+            {
+                if dst.0 == 0 || dst.0 >= width {
+                    return false;
+                }
+                alias_mask |= 1u64 << dst.0;
+            }
+        }
+        if alias_mask == before {
+            break;
+        }
+    }
+
+    // Collect every branch / handler target PC so straight-line `known_zero`
+    // facts reset conservatively at every control-flow merge point.
+    let mut targets: List<usize> = List::new();
+    let uses_wire_offsets = descriptor
+        .instructions
+        .as_deref()
+        .is_none_or(|instrs| instrs.is_empty());
+    for (idx, (_, end_pc, instr)) in decoded.iter().enumerate() {
+        let offset = match instr {
+            I::Jmp { offset } | I::JmpIf { offset, .. } | I::JmpNot { offset, .. } => Some(*offset),
+            I::TryBegin { handler_offset } => Some(*handler_offset),
+            _ => None,
+        };
+        if let Some(delta) = offset {
+            let base = if uses_wire_offsets {
+                *end_pc as i64
+            } else {
+                (idx + 1) as i64
+            };
+            let target = base + i64::from(delta);
+            if target < 0 {
+                return false;
+            }
+            targets.push(target as usize);
+        }
+    }
+
+    let decode_storage_ops = |bytes: &[u8]| -> Option<(Reg, Reg, Reg)> {
+        let mut cursor = 0;
+        let dst = decode_reg(bytes, &mut cursor).ok()?;
+        let owner = decode_reg(bytes, &mut cursor).ok()?;
+        let arg = decode_reg(bytes, &mut cursor).ok()?;
+        (cursor == bytes.len()
+            && [dst, owner, arg].iter().all(|r| r.0 < width)
+            && aliases(alias_mask, owner)
+            && !aliases(alias_mask, dst)
+            && !aliases(alias_mask, arg))
+        .then_some((dst, owner, arg))
+    };
+
+    let other = |r: Reg| !aliases(alias_mask, r) && r.0 < width;
+    let mut known_zero = 0u64;
+    let mut has_needs_drop = false;
+    let mut has_storage_read = false;
+    let mut has_element_drop = false;
+    let mut has_storage_resize = false;
+
+    for (start_pc, _, instr) in &decoded {
+        if targets.contains(start_pc) {
+            known_zero = 0;
+        }
+        let valid = match instr {
+            I::Mov { dst, src } => {
+                if aliases(alias_mask, *dst) != aliases(alias_mask, *src)
+                    || dst.0 >= width
+                    || src.0 >= width
+                {
+                    false
+                } else {
+                    if !aliases(alias_mask, *dst) {
+                        if (known_zero & (1u64 << src.0)) != 0 {
+                            known_zero |= 1u64 << dst.0;
+                        } else {
+                            known_zero &= !(1u64 << dst.0);
+                        }
+                    }
+                    true
+                }
+            }
+            I::Nop
+            | I::RetV
+            | I::TryBegin { .. }
+            | I::TryEnd
+            | I::RethrowException => true,
+            I::Ret { value } => other(*value),
+            I::LoadSmallI { dst, value } => {
+                if !other(*dst) {
+                    false
+                } else {
+                    if *value == 0 {
+                        known_zero |= 1u64 << dst.0;
+                    } else {
+                        known_zero &= !(1u64 << dst.0);
+                    }
+                    true
+                }
+            }
+            I::LoadI { dst, value } => {
+                if !other(*dst) {
+                    false
+                } else {
+                    if *value == 0 {
+                        known_zero |= 1u64 << dst.0;
+                    } else {
+                        known_zero &= !(1u64 << dst.0);
+                    }
+                    true
+                }
+            }
+            I::LoadK { dst, const_id } => {
+                if !other(*dst) {
+                    false
+                } else {
+                    if matches!(
+                        module.get_constant(crate::module::ConstId(*const_id)),
+                        Some(Constant::Int(0))
+                    ) {
+                        known_zero |= 1u64 << dst.0;
+                    } else {
+                        known_zero &= !(1u64 << dst.0);
+                    }
+                    true
+                }
+            }
+            I::LoadUnit { dst } | I::LoadTrue { dst } | I::LoadFalse { dst } => {
+                if !other(*dst) {
+                    false
+                } else {
+                    known_zero &= !(1u64 << dst.0);
+                    true
+                }
+            }
+            I::CmpI { dst, a, b, .. } | I::BinaryI { dst, a, b, .. } => {
+                if !(other(*dst) && other(*a) && other(*b)) {
+                    false
+                } else {
+                    known_zero &= !(1u64 << dst.0);
+                    true
+                }
+            }
+            I::Not { dst, src } => {
+                if !(other(*dst) && other(*src)) {
+                    false
+                } else {
+                    known_zero &= !(1u64 << dst.0);
+                    true
+                }
+            }
+            I::TypeInspect {
+                dst,
+                query: TypeInspection::NeedsDrop,
+                type_ref,
+            } => {
+                if !other(*dst) || !matches!(type_ref, TypeRef::Generic(_)) {
+                    false
+                } else {
+                    has_needs_drop = true;
+                    known_zero &= !(1u64 << dst.0);
+                    true
+                }
+            }
+            I::GetF {
+                dst,
+                obj,
+                field_idx: 0,
+            } => {
+                if *obj != Reg(0) || !other(*dst) {
+                    false
+                } else {
+                    known_zero &= !(1u64 << dst.0);
+                    true
+                }
+            }
+            I::SetF {
+                obj,
+                field_idx: 0,
+                value,
+            } => *obj == Reg(0) && other(*value),
+            I::Jmp { .. } => true,
+            I::JmpIf { cond, .. } | I::JmpNot { cond, .. } => other(*cond),
+            I::DropTyped { src, type_ref } => {
+                if !other(*src) {
+                    false
+                } else if matches!(type_ref, TypeRef::Generic(_)) {
+                    has_element_drop = true;
+                    known_zero &= !(1u64 << src.0);
+                    true
+                } else if has_trivial_cleanup(type_ref) {
+                    known_zero &= !(1u64 << src.0);
+                    true
+                } else {
+                    false
+                }
+            }
+            I::MemExtended { sub_op, operands } => match MemSubOpcode::from_byte(*sub_op) {
+                Some(MemSubOpcode::ListStorageRead) => {
+                    if let Some((dst, _, _)) = decode_storage_ops(operands) {
+                        has_storage_read = true;
+                        known_zero &= !(1u64 << dst.0);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Some(MemSubOpcode::ListStorageResize) => {
+                    if let Some((dst, _, cap)) = decode_storage_ops(operands)
+                        && (known_zero & (1u64 << cap.0)) != 0
+                    {
+                        has_storage_resize = true;
+                        known_zero &= !(1u64 << dst.0);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            },
+            _ => false,
+        };
+        if !valid {
+            return false;
+        }
+    }
+
+    has_needs_drop && has_storage_read && has_element_drop && has_storage_resize
 }

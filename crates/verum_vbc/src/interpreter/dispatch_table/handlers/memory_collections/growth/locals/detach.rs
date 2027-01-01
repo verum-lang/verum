@@ -1221,6 +1221,64 @@ impl Locals {
 }
 
 impl Locals {
+    /// True if dropping `value` must execute through `DropPlan::Glue` so
+    /// active terminal cleanup, scalar byte-view loans, or publication-bound
+    /// detach grants run their exact resume protocol.
+    #[inline]
+    pub(in crate::interpreter) fn detach_requires_glue(
+        state: &InterpreterState,
+        value: Value,
+        is_scalar_elements: bool,
+    ) -> bool {
+        let locals = &state.transient.local_lists;
+        if locals.has_active_cleanup_for(state.call_stack.depth()) {
+            return true;
+        }
+        if is_scalar_elements && locals.views.has_active() {
+            return true;
+        }
+        if !value.is_regular_ptr() {
+            return false;
+        }
+        let addr = value.as_ptr::<u8>().addr();
+        if let Some(g) = locals.detach.grant.as_ref()
+            && (g.owner.address != addr
+                || g.phase != Phase::Caller
+                || g.pending != Pending::None
+                || g.publication.is_some()
+                || g.loan.is_some())
+        {
+            return true;
+        }
+        locals.detach.entries.iter().any(|g| {
+            g.owner.address == addr
+                && (g.phase != Phase::Caller
+                    || g.pending != Pending::None
+                    || g.publication.is_some()
+                    || g.loan.is_some())
+        })
+    }
+
+    /// Remove any matching non-loan detach reservation for a canonical `List`
+    /// retired directly by `take_owned_elements` without invoking Glue.
+    #[inline]
+    pub(in crate::interpreter) fn retire_fast_dropped_list(
+        state: &mut InterpreterState,
+        owner_addr: usize,
+    ) {
+        let detach = &mut state.transient.local_lists.detach;
+        if detach
+            .grant
+            .as_ref()
+            .is_some_and(|g| g.owner.address == owner_addr)
+        {
+            detach.grant = None;
+        }
+        if !detach.entries.is_empty() {
+            detach.entries.retain(|g| g.owner.address != owner_addr);
+        }
+    }
+
     pub(in crate::interpreter) fn checked_list_cleanup(
         state: &mut InterpreterState,
         function: FunctionId,

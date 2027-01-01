@@ -636,6 +636,14 @@ impl<'heap, 'plan> OwnedElements<'heap, 'plan> {
                 }
                 std::borrow::Cow::Borrowed(&**element)
             }
+            drop_plan::DropPlan::Glue {
+                canonical_list_cleanup: Some(drop_plan::CanonicalListCleanup::Ignore),
+                ..
+            } => std::borrow::Cow::Owned(drop_plan::DropPlan::Ignore),
+            drop_plan::DropPlan::Glue {
+                canonical_list_cleanup: Some(drop_plan::CanonicalListCleanup::Text),
+                ..
+            } => std::borrow::Cow::Owned(drop_plan::DropPlan::Text),
             _ => std::borrow::Cow::Owned(drop_plan::build(&state.module, element).map_err(invalid)?),
         };
         if !matches!(&*element, drop_plan::DropPlan::Ignore) && storage.encoding != TypeId::LIST {
@@ -759,6 +767,101 @@ impl PendingBuffer {
     }
 }
 
+/// True when a `DropPlan::Glue` targeting the verified pure canonical
+/// `core.collections.list.List.drop` can safely retire its leaf elements
+/// (`Ignore` or `Text`) and exclusive backing directly without running
+/// Tier-0 bytecode.
+///
+/// Always declines when execution is metered, traced, cancellable, deadline-
+/// bounded, autodiff-recording, exceeds `budget`, carries a detach/reader
+/// loan, or lacks an exclusively releasable backing.
+pub(super) fn canonical_list_fast_drop_eligible(
+    state: &InterpreterState,
+    plan: &crate::drop_plan::DropPlan,
+    value: Value,
+    list: &OwnedElements<'_, '_>,
+    budget: usize,
+) -> bool {
+    let crate::drop_plan::DropPlan::Glue {
+        canonical_list_cleanup: Some(cleanup),
+        ..
+    } = plan
+    else {
+        return false;
+    };
+    if state.config.count_instructions
+        || state.config.trace_enabled
+        || state.config.cancel_flag.is_some()
+        || state
+            .dispatch_deadline
+            .is_some_and(|d| std::time::Instant::now() >= d)
+        || state.cbgr_diagnostics.is_some()
+        || state.method_profile.is_some()
+        || state.grad_recording
+        || state.scalar_recording.is_some()
+        || state.hessian_input.is_some()
+    {
+        return false;
+    }
+    let is_scalar = matches!(cleanup, crate::drop_plan::CanonicalListCleanup::Ignore);
+    let element_matches = if is_scalar {
+        matches!(&*list.element, crate::drop_plan::DropPlan::Ignore)
+    } else {
+        matches!(&*list.element, crate::drop_plan::DropPlan::Text)
+    };
+    if !element_matches {
+        return false;
+    }
+    if super::memory_collections::Locals::detach_requires_glue(state, value, is_scalar) {
+        return false;
+    }
+    let count = if is_scalar { 0 } else { list.len };
+    if state.config.max_instructions != 0 {
+        let conservative_steps = (count as u64).saturating_mul(24).saturating_add(32);
+        if !state
+            .global_instruction_count
+            .checked_add(conservative_steps)
+            .is_some_and(|end| end <= state.config.max_instructions)
+        {
+            return false;
+        }
+    }
+    if !count.checked_add(1).is_some_and(|need| need <= budget) {
+        return false;
+    }
+    list.storage.data.is_null()
+        || private_list_buffer(state, &list.storage).is_some()
+        || state
+            .cbgr_bridge_extents
+            .contains_key(&(list.storage.data as usize))
+}
+
+/// Read-only pre-check used by `apply_typed_drop` to decide whether a root
+/// `DropPlan::Glue` will execute via the canonical callback-free fast path
+/// rather than invoking Glue (`before_glue` / `arm_detach`).
+pub(super) fn will_fast_drop_canonical_list(
+    state: &InterpreterState,
+    value: Value,
+    plan: &crate::drop_plan::DropPlan,
+) -> bool {
+    if !matches!(
+        plan,
+        crate::drop_plan::DropPlan::Glue {
+            canonical_list_cleanup: Some(_),
+            ..
+        }
+    ) {
+        return false;
+    }
+    let Some(budget) = state.config.typed_copy_limits.max_work.checked_sub(1) else {
+        return false;
+    };
+    let Ok(Some(list)) = OwnedElements::resolve(state, value, plan) else {
+        return false;
+    };
+    canonical_list_fast_drop_eligible(state, plan, value, &list, budget)
+}
+
 /// Queue the checked prefix directly while borrowing the heap. No guest
 /// code can run here. A refusal leaves the descriptor, its projections and
 /// its backing unchanged. The caller must discard its private queue then.
@@ -766,15 +869,29 @@ pub(super) fn take_owned_elements(
     state: &mut InterpreterState,
     value: Value,
     plan: &crate::drop_plan::DropPlan,
+    budget: usize,
     queue: impl FnOnce(u32, OwnedElements<'_, '_>) -> InterpreterResult<()>,
 ) -> InterpreterResult<bool> {
-    if matches!(plan, crate::drop_plan::DropPlan::Glue { .. }) {
+    let is_glue = matches!(plan, crate::drop_plan::DropPlan::Glue { .. });
+    if is_glue
+        && !matches!(
+            plan,
+            crate::drop_plan::DropPlan::Glue {
+                canonical_list_cleanup: Some(_),
+                ..
+            }
+        )
+    {
         return Ok(false);
     }
     let Some(list) = OwnedElements::resolve(state, value, plan)? else {
         return Ok(false);
     };
+    if is_glue && !canonical_list_fast_drop_eligible(state, plan, value, &list, budget) {
+        return Ok(false);
+    }
     let owner = list.owner;
+    let owner_addr = value.as_ptr::<u8>().addr();
     let backing = list.storage.data as usize;
     let private = private_list_buffer(state, &list.storage);
     // SAFETY: resolve checked the exact live List header and its extent.
@@ -787,7 +904,7 @@ pub(super) fn take_owned_elements(
         owner.add(1).write_unaligned(Value::from_i64(0));
         owner.add(2).write_unaligned(Value::from_ptr(std::ptr::null_mut::<()>()));
     }
-    state.heap.revoke_projections(value.as_ptr::<u8>() as usize);
+    state.heap.revoke_projections(owner_addr);
     if let Some(buffer) = private {
         // SAFETY: the exact producer-bound allocation has no exported
         // address. All elements have been staged and its sole descriptor
@@ -795,6 +912,9 @@ pub(super) fn take_owned_elements(
         unsafe { state.heap.free(buffer) };
     } else if state.cbgr_bridge_extents.contains_key(&backing) {
         super::ffi_extended::cbgr_user_deallocate(state, backing as i64);
+    }
+    if is_glue {
+        super::memory_collections::Locals::retire_fast_dropped_list(state, owner_addr);
     }
     Ok(true)
 }

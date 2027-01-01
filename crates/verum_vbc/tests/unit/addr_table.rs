@@ -1,4 +1,4 @@
-use super::AddrTable;
+use super::{AddrSet, AddrTable};
 use verum_common::OrderedMap;
 
 #[test]
@@ -109,4 +109,44 @@ fn addr_table_u64_tickets_and_get_or_insert_default() {
             assert_eq!(tickets.get(&id), None);
         }
     }
+}
+
+#[test]
+fn addr_set_empty_fast_path_clone_eq_and_churn() {
+    let mut set = AddrSet::new();
+    assert!(set.is_empty());
+    assert_eq!(set.len(), 0);
+    assert!(!set.contains(&0));
+    assert!(!set.remove(&0));
+    assert_eq!(set.iter().count(), 0);
+
+    let addrs = [0usize, 0x1000, 0x1000_0020, 0x7FFF_FFFF_FFE0, usize::MAX];
+    for &addr in &addrs {
+        assert!(set.insert(addr));
+        assert!(!set.insert(addr));
+        assert!(set.contains(&addr));
+    }
+    assert_eq!(set.len(), addrs.len());
+
+    let cloned = set.clone();
+    assert_eq!(set, cloned);
+
+    assert!(set.remove(&0x1000));
+    assert!(!set.remove(&0x1000));
+    assert_ne!(set, cloned);
+    assert_eq!(set.len(), addrs.len() - 1);
+
+    let mut collected: verum_common::List<usize> = set.iter().copied().collect();
+    collected.sort_unstable();
+    assert_eq!(
+        collected.as_slice(),
+        &[0usize, 0x1000_0020, 0x7FFF_FFFF_FFE0, usize::MAX]
+    );
+
+    set.clear();
+    assert!(set.is_empty());
+    assert_eq!(set.len(), 0);
+    assert!(!set.contains(&0));
+    assert!(set.insert(0x2000));
+    assert!(set.contains(&0x2000));
 }

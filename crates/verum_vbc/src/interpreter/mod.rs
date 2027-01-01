@@ -69,7 +69,7 @@ mod task_diagnostics;
 /// Re-exported for integration tests (`crates/verum_vbc/tests/`) that assert a
 /// heap variant's discriminant: there is no public `Value` API for the sum-type
 /// tag (`Value::tag()` is the NaN-box tag, not the variant tag).
-pub use heap::variant_tag;
+pub use heap::{AddrKey, AddrSet, AddrTable, variant_tag};
 #[cfg(feature = "ffi")]
 pub(crate) use heap::typed_array_element_spec;
 pub mod io_engine;

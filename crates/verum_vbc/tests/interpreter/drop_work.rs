@@ -253,7 +253,7 @@ fn split_drop_stages_one_reverse_walk_before_detaching_the_list() {
     // Even a refusal after staging every owning word cannot consume the owner.
     let mut work = DropStack::new();
     let mut budget = required - 1;
-    let refused = list_storage::take_owned_elements(&mut state, value, &plan, |gen_id, list| {
+    let refused = list_storage::take_owned_elements(&mut state, value, &plan, budget, |gen_id, list| {
         super::queue_list_drop(
             &mut work, &mut budget, &WorkPlan::Borrowed(&plan), value, gen_id, list,
         )?;
@@ -315,7 +315,7 @@ fn split_drop_only_stages_non_inline_text_and_charges_the_complete_prefix() {
         let fields = state.list_elements(list).unwrap();
         let mut work = DropStack::new();
         let mut budget = fields.len() + 1;
-        let refused = list_storage::take_owned_elements(&mut state, list, &plan, |generation, words| {
+        let refused = list_storage::take_owned_elements(&mut state, list, &plan, budget, |generation, words| {
             super::queue_list_drop(
                 &mut work, &mut budget, &WorkPlan::Borrowed(&plan), list, generation, words,
             )?;
@@ -680,5 +680,462 @@ fn split_buffer_retirement_requires_unexported_addresses_and_the_issuing_epoch()
         execute_typed_drop(&mut state, owner, &plan).unwrap();
         assert!(!state.heap.contains(owner.as_ptr()));
         assert!(state.heap.contains(buffer.as_ptr()));
+    }
+}
+
+fn build_canonical_list_drop_module(
+    drop_name: &str,
+    resize_cap: i8,
+    extra_call: bool,
+    break_zero_flow: bool,
+) -> (VbcModule, TypeId) {
+    use crate::{
+        bytecode::encode_instruction,
+        instruction::{Instruction as I, MemSubOpcode, Reg, RegRange, TypeInspection},
+        module::{FunctionDescriptor, FunctionId, ParamDescriptor},
+        types::{FieldDescriptor, TypeDescriptor, TypeKind, TypeParamDescriptor, TypeParamId},
+    };
+
+    let mut module = VbcModule::new("core.collections.list".into());
+    let list_id = TypeId::LIST;
+    let origin = module.intern_string("core.collections.list");
+    let drop_fn_id = FunctionId(0);
+
+    let mut list_desc = TypeDescriptor {
+        id: list_id,
+        name: module.intern_string("List"),
+        origin_module: Some(origin),
+        kind: TypeKind::Record,
+        size: 24,
+        alignment: 8,
+        drop_fn: Some(drop_fn_id.0),
+        ..Default::default()
+    };
+    list_desc.type_params.push(TypeParamDescriptor {
+        id: TypeParamId(0),
+        name: module.intern_string("T"),
+        ..Default::default()
+    });
+    for (offset, name, ty) in [
+        (0, "len", TypeRef::Concrete(TypeId::INT)),
+        (8, "cap", TypeRef::Concrete(TypeId::INT)),
+        (16, "data", TypeRef::Concrete(TypeId::PTR)),
+    ] {
+        list_desc.fields.push(FieldDescriptor {
+            name: module.intern_string(name),
+            offset,
+            type_ref: ty,
+            ..Default::default()
+        });
+    }
+    module.types.push(list_desc);
+
+    let mut drop_fn = FunctionDescriptor::new(module.intern_string(drop_name));
+    drop_fn.id = drop_fn_id;
+    drop_fn.register_count = 8;
+    drop_fn.type_params.push(TypeParamDescriptor {
+        id: TypeParamId(0),
+        name: module.intern_string("T"),
+        ..Default::default()
+    });
+    let self_ref_ty = TypeRef::Reference {
+        inner: Box::new(TypeRef::Instantiated {
+            base: list_id,
+            args: vec![TypeRef::Generic(TypeParamId(0))],
+        }),
+        mutability: crate::types::Mutability::Mutable,
+        tier: crate::types::CbgrTier::Tier0,
+    };
+    drop_fn.params.push(ParamDescriptor {
+        name: module.intern_string("self"),
+        type_ref: self_ref_ty.clone(),
+        is_mut: true,
+        default: None,
+        type_name: crate::types::StringId::EMPTY,
+    });
+    drop_fn.semantic_params = Some([Some(self_ref_ty)].into_iter().collect());
+
+    // Build a real executable canonical List.drop body:
+    //   r1 = needs_drop(T)
+    //   if !r1 -> skip_loop (set len = 0)
+    //   loop: r2 = self.len; if r2 <= 0 -> done; r3 = r2 - 1; r4 = list_storage_read(self, r3);
+    //         self.len = r3; drop_typed<T>(r4); jmp loop
+    //   done: r5 = resize_cap; [optional branch merge breaking zero flow]; list_storage_resize(self, r5); retv
+    let mut code = Vec::new();
+    let emit = |instr: &I, buf: &mut Vec<u8>| encode_instruction(instr, buf);
+
+    emit(
+        &I::TypeInspect {
+            dst: Reg(1),
+            type_ref: TypeRef::Generic(TypeParamId(0)),
+            query: TypeInspection::NeedsDrop,
+        },
+        &mut code,
+    );
+    if extra_call {
+        emit(
+            &I::Call {
+                dst: Reg(7),
+                func_id: 1,
+                args: RegRange {
+                    start: Reg(7),
+                    count: 0,
+                },
+            },
+            &mut code,
+        );
+    }
+    // Check r1 == 0 -> jump to clear_len (compute jump offset after emitting loop)
+    let mut loop_body = Vec::new();
+    emit(
+        &I::GetF {
+            dst: Reg(2),
+            obj: Reg(0),
+            field_idx: 0,
+        },
+        &mut loop_body,
+    );
+    emit(&I::LoadI { dst: Reg(3), value: 0 }, &mut loop_body);
+    emit(
+        &I::CmpI {
+            op: crate::instruction::CompareOp::Gt,
+            dst: Reg(4),
+            a: Reg(2),
+            b: Reg(3),
+        },
+        &mut loop_body,
+    );
+    let mut iter_tail = Vec::new();
+    emit(&I::LoadI { dst: Reg(3), value: 1 }, &mut iter_tail);
+    emit(
+        &I::BinaryI {
+            op: crate::instruction::BinaryIntOp::Sub,
+            dst: Reg(3),
+            a: Reg(2),
+            b: Reg(3),
+        },
+        &mut iter_tail,
+    );
+    emit(
+        &I::MemExtended {
+            sub_op: MemSubOpcode::ListStorageRead as u8,
+            operands: vec![4, 0, 3],
+        },
+        &mut iter_tail,
+    );
+    emit(
+        &I::SetF {
+            obj: Reg(0),
+            field_idx: 0,
+            value: Reg(3),
+        },
+        &mut iter_tail,
+    );
+    emit(
+        &I::DropTyped {
+            src: Reg(4),
+            type_ref: TypeRef::Generic(TypeParamId(0)),
+        },
+        &mut iter_tail,
+    );
+    // Measure exact varint-encoded branch sizes for back_jmp and jmp_not_exit.
+    let mut jmp_not_exit = Vec::new();
+    let mut back_jmp = Vec::new();
+    let mut jmp_not_len = 3usize;
+    for _ in 0..4 {
+        let mut b_len = 2usize;
+        for _ in 0..4 {
+            back_jmp.clear();
+            let dist = -(loop_body.len() as i32 + jmp_not_len as i32 + iter_tail.len() as i32 + b_len as i32);
+            emit(&I::Jmp { offset: dist }, &mut back_jmp);
+            if back_jmp.len() == b_len {
+                break;
+            }
+            b_len = back_jmp.len();
+        }
+        jmp_not_exit.clear();
+        emit(
+            &I::JmpNot {
+                cond: Reg(4),
+                offset: (iter_tail.len() + back_jmp.len()) as i32,
+            },
+            &mut jmp_not_exit,
+        );
+        if jmp_not_exit.len() == jmp_not_len {
+            break;
+        }
+        jmp_not_len = jmp_not_exit.len();
+    }
+    loop_body.extend_from_slice(&jmp_not_exit);
+    loop_body.extend_from_slice(&iter_tail);
+    loop_body.extend_from_slice(&back_jmp);
+
+    let mut clear_len = Vec::new();
+    emit(&I::LoadI { dst: Reg(5), value: 0 }, &mut clear_len);
+    emit(
+        &I::SetF {
+            obj: Reg(0),
+            field_idx: 0,
+            value: Reg(5),
+        },
+        &mut clear_len,
+    );
+    let mut skip_clear = Vec::new();
+    emit(
+        &I::Jmp {
+            offset: clear_len.len() as i32,
+        },
+        &mut skip_clear,
+    );
+
+    emit(
+        &I::JmpNot {
+            cond: Reg(1),
+            offset: (loop_body.len() + skip_clear.len()) as i32,
+        },
+        &mut code,
+    );
+    code.extend_from_slice(&loop_body);
+    code.extend_from_slice(&skip_clear);
+    code.extend_from_slice(&clear_len);
+
+    emit(
+        &I::LoadI {
+            dst: Reg(5),
+            value: i64::from(resize_cap),
+        },
+        &mut code,
+    );
+    if break_zero_flow {
+        // Jump target immediately before ListStorageResize conservatively clears `known_zero`.
+        emit(&I::Jmp { offset: 0 }, &mut code);
+    }
+    emit(
+        &I::MemExtended {
+            sub_op: MemSubOpcode::ListStorageResize as u8,
+            operands: vec![6, 0, 5],
+        },
+        &mut code,
+    );
+    emit(&I::RetV, &mut code);
+
+    drop_fn.bytecode_offset = 0;
+    drop_fn.bytecode_length = code.len() as u32;
+    module.bytecode = code;
+    module.functions.push(drop_fn);
+    (module, list_id)
+}
+
+#[test]
+fn canonical_list_drop_fast_path_retires_text_and_int_lists_without_leaks() {
+    use super::super::text_storage;
+    use crate::drop_plan::CanonicalListCleanup;
+
+    let (module, list_id) =
+        build_canonical_list_drop_module("core.collections.list.List.drop", 0, false, false);
+    let text_list_ty = TypeRef::Instantiated {
+        base: list_id,
+        args: vec![TypeRef::Concrete(TypeId::TEXT)],
+    };
+    let int_list_ty = TypeRef::Instantiated {
+        base: list_id,
+        args: vec![TypeRef::Concrete(TypeId::INT)],
+    };
+
+    let text_plan = crate::drop_plan::build(&module, &text_list_ty).unwrap();
+    assert!(matches!(
+        &text_plan,
+        CleanupPlan::Glue {
+            canonical_list_cleanup: Some(CanonicalListCleanup::Text),
+            ..
+        }
+    ));
+    let int_plan = crate::drop_plan::build(&module, &int_list_ty).unwrap();
+    assert!(matches!(
+        &int_plan,
+        CleanupPlan::Glue {
+            canonical_list_cleanup: Some(CanonicalListCleanup::Ignore),
+            ..
+        }
+    ));
+
+    let mut state = InterpreterState::new(Arc::new(module));
+    let base_objects = state.heap.object_count();
+    let base_bytes = state.heap.allocated();
+
+    // 20 repeated calls without VM reset: zero leaks, zero Glue instructions executed.
+    for _ in 0..20 {
+        let src = state
+            .heap
+            .alloc_text(b"alpha long segment/beta long segment/gamma long segment/short")
+            .unwrap();
+        let src_val = Value::from_ptr(src.as_ptr());
+        let split_list = text_storage::split_checked(
+            &mut state,
+            src_val,
+            Value::from_small_string("/").unwrap(),
+        )
+        .unwrap();
+        let buffer = split_backing(&state, split_list);
+
+        let instrs_before = state.global_instruction_count;
+        validate_typed_drop(&state, split_list, &text_plan).unwrap();
+        execute_typed_drop(&mut state, split_list, &text_plan).unwrap();
+        assert_eq!(
+            state.global_instruction_count, instrs_before,
+            "canonical List<Text> fast drop must not execute Tier-0 List.drop bytecode"
+        );
+        assert!(!state.heap.contains(split_list.as_ptr()));
+        assert!(!state.heap.contains(buffer.as_ptr()));
+
+        // Destroy the source Text too so heap returns strictly to baseline.
+        execute_typed_drop(&mut state, src_val, &CleanupPlan::Text).unwrap();
+        assert_eq!(state.heap.object_count(), base_objects);
+        assert_eq!(state.heap.allocated(), base_bytes);
+    }
+
+    // Empty List<Int> (null backing) retires cleanly without leaks.
+    let empty = state.heap.alloc_array(TypeId::LIST, 3).unwrap();
+    unsafe {
+        let fields = empty.data_ptr().cast::<Value>();
+        fields.write_unaligned(Value::from_i64(0));
+        fields.add(1).write_unaligned(Value::from_i64(0));
+        fields
+            .add(2)
+            .write_unaligned(Value::from_ptr(std::ptr::null_mut::<()>()));
+    }
+    let empty_val = Value::from_ptr(empty.as_ptr());
+    validate_typed_drop(&state, empty_val, &int_plan).unwrap();
+    execute_typed_drop(&mut state, empty_val, &int_plan).unwrap();
+    assert!(!state.heap.contains(empty_val.as_ptr()));
+    assert_eq!(state.heap.object_count(), base_objects);
+    assert_eq!(state.heap.allocated(), base_bytes);
+
+    // Atomic refusal on a corrupted Text element before detaching or freeing anything.
+    let src = state
+        .heap
+        .alloc_text(b"first long text/second long text")
+        .unwrap();
+    let split_list = text_storage::split_checked(
+        &mut state,
+        Value::from_ptr(src.as_ptr()),
+        Value::from_small_string("/").unwrap(),
+    )
+    .unwrap();
+    let buffer = split_backing(&state, split_list);
+    // Overwrite element 1 with an invalid non-Text integer word.
+    unsafe {
+        let data = state.heap.backing_view(buffer.as_ptr()).data.cast::<Value>();
+        data.add(1).write_unaligned(Value::from_i64(12345));
+    }
+    let frees_before = state.heap.stats().total_frees;
+    assert!(validate_typed_drop(&state, split_list, &text_plan).is_err());
+    assert!(state.heap.contains(split_list.as_ptr()));
+    assert!(state.heap.contains(buffer.as_ptr()));
+    assert_eq!(state.heap.stats().total_frees, frees_before);
+}
+
+#[test]
+fn canonical_list_drop_fast_path_rejects_custom_nonzero_or_metered_drops() {
+    use super::super::text_storage;
+    use crate::drop_plan::CanonicalListCleanup;
+    use std::sync::atomic::AtomicBool;
+
+    // Negative control A: renamed destructor is never treated as canonical.
+    let (renamed, list_id) =
+        build_canonical_list_drop_module("user.List.drop", 0, false, false);
+    let ty = TypeRef::Instantiated {
+        base: list_id,
+        args: vec![TypeRef::Concrete(TypeId::TEXT)],
+    };
+    assert!(matches!(
+        crate::drop_plan::build(&renamed, &ty).unwrap(),
+        CleanupPlan::Glue {
+            canonical_list_cleanup: None,
+            ..
+        }
+    ));
+
+    // Negative control B: destructor with an extra guest Call is rejected.
+    let (with_call, _) =
+        build_canonical_list_drop_module("core.collections.list.List.drop", 0, true, false);
+    assert!(matches!(
+        crate::drop_plan::build(&with_call, &ty).unwrap(),
+        CleanupPlan::Glue {
+            canonical_list_cleanup: None,
+            ..
+        }
+    ));
+
+    // Negative control C: non-zero ListStorageResize capacity is rejected.
+    let (nonzero, _) =
+        build_canonical_list_drop_module("core.collections.list.List.drop", 1, false, false);
+    assert!(matches!(
+        crate::drop_plan::build(&nonzero, &ty).unwrap(),
+        CleanupPlan::Glue {
+            canonical_list_cleanup: None,
+            ..
+        }
+    ));
+
+    // Negative control D: branch merge clearing `known_zero` before resize is rejected.
+    let (merged, _) =
+        build_canonical_list_drop_module("core.collections.list.List.drop", 0, false, true);
+    assert!(matches!(
+        crate::drop_plan::build(&merged, &ty).unwrap(),
+        CleanupPlan::Glue {
+            canonical_list_cleanup: None,
+            ..
+        }
+    ));
+
+    // Negative control E: metered / traced / cancellable / tight-budget execution falls back to Glue.
+    let (canonical, _) =
+        build_canonical_list_drop_module("core.collections.list.List.drop", 0, false, false);
+    let plan = crate::drop_plan::build(&canonical, &ty).unwrap();
+    assert!(matches!(
+        &plan,
+        CleanupPlan::Glue {
+            canonical_list_cleanup: Some(CanonicalListCleanup::Text),
+            ..
+        }
+    ));
+    let module = Arc::new(canonical);
+
+    for mode in 0..4 {
+        let mut state = InterpreterState::new(Arc::clone(&module));
+        match mode {
+            0 => state.config.count_instructions = true,
+            1 => state.config.max_instructions = 120,
+            2 => state.config.cancel_flag = Some(Arc::new(AtomicBool::new(false))),
+            // Tiny max_work (2) cannot fit 4 elements + 1, so fast path declines
+            // and ordinary Glue executes cleanly without a false budget error.
+            _ => state.config.typed_copy_limits.max_work = 2,
+        }
+        let src = state
+            .heap
+            .alloc_text(b"one long item/two long item/three long item/four long item")
+            .unwrap();
+        let split_list = text_storage::split_checked(
+            &mut state,
+            Value::from_ptr(src.as_ptr()),
+            Value::from_small_string("/").unwrap(),
+        )
+        .unwrap();
+        let buffer = split_backing(&state, split_list);
+
+        validate_typed_drop(&state, split_list, &plan).unwrap();
+        execute_typed_drop(&mut state, split_list, &plan).unwrap();
+        assert!(!state.heap.contains(split_list.as_ptr()));
+        assert!(
+            !state.heap.contains(buffer.as_ptr()),
+            "PendingBuffer::finish must still free private backing on Glue fallback (mode {mode})"
+        );
+        if mode == 0 || mode == 1 {
+            assert!(
+                state.global_instruction_count > 0,
+                "mode {mode} must execute Tier-0 List.drop instructions"
+            );
+        }
     }
 }

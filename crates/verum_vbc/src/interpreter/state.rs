@@ -953,7 +953,7 @@ pub struct InterpreterState {
     /// (where the AllocationHeader starts) is stored here. This allows `GetField`
     /// to detect CBGR header pointers and use raw u32 field access instead of
     /// the normal ObjectHeader + Value-sized field layout.
-    pub cbgr_allocations: HashSet<usize>,
+    pub cbgr_allocations: super::heap::AddrSet,
     /// Element witness captured by an owning VBC cell constructor. Raw
     /// transfer preserves it until the allocation is retired.
     pub(super) heap_cell_elements: verum_common::Map<usize, crate::types::TypeRef>,
@@ -1010,13 +1010,13 @@ pub struct InterpreterState {
     /// When RefMut creates a pointer-based reference (via deref_source or
     /// CBGR allocation passthrough), the data address is stored here so
     /// that epoch_caps/can_write can detect mutability on pointer refs.
-    pub cbgr_mutable_ptrs: HashSet<usize>,
+    pub cbgr_mutable_ptrs: super::heap::AddrSet,
 
     /// Tracks the creation epoch for pointer-based CBGR references.
     /// When RefCreate/RefMut creates a pointer-based reference from &*heap_value,
     /// the current epoch is recorded so that .epoch() returns the reference
     /// creation time, not the allocation time.
-    pub cbgr_ref_creation_epoch: std::collections::HashMap<usize, u64>,
+    pub cbgr_ref_creation_epoch: super::heap::AddrTable<usize, u64>,
 
     /// CBGR validation counter for statistics.
     ///
@@ -3185,7 +3185,7 @@ impl InterpreterState {
             cbgr_bypass_depth: 0,
             intercept_verdicts: Vec::new(),
             cbgr_generation_counter: u64::from(verum_common::cbgr::GEN_INITIAL),
-            cbgr_allocations: HashSet::new(),
+            cbgr_allocations: super::heap::AddrSet::new(),
             heap_cell_elements: Default::default(),
             source_heap_slots: Default::default(),
             cbgr_bridge_extents: BridgeExtents::default(),
@@ -3193,8 +3193,8 @@ impl InterpreterState {
             cbgr_user_traffic: Default::default(),
             user_tls_slots: std::collections::HashMap::new(),
             cbgr_deref_source: None,
-            cbgr_mutable_ptrs: HashSet::new(),
-            cbgr_ref_creation_epoch: std::collections::HashMap::new(),
+            cbgr_mutable_ptrs: super::heap::AddrSet::new(),
+            cbgr_ref_creation_epoch: super::heap::AddrTable::new(),
             cbgr_validation_count: 0,
             #[cfg(feature = "ffi")]
             ffi_runtime: None,
