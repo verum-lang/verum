@@ -2,16 +2,35 @@
 // core-tests/term/app/subscription/unit_test.vr
 // =============================================================================
 // Conformance tests for `core.term.app.subscription`: `Subscription` factory
-// constructors (`none`, `interval`, `every`, `once`, `batch`).
+// constructors (`none`, `interval`, `every`, `once`, `batch`) and custom
+// `AppStream<Msg>` polling.
 // =============================================================================
 
 mount core.prelude.*;
+mount core.async.poll.Poll;
+mount core.async.waker.{Context, noop_waker};
 mount core.time.{Duration, Instant};
-mount core.term.app.subscription.{Subscription, none, interval, every, once, batch};
+mount core.term.app.subscription.{
+    AppStream, Subscription, none, interval, every, once, batch,
+};
 
 fn tick_msg() -> Int { 1 }
 fn stamp_msg(_t: Instant) -> Int { 2 }
 fn once_msg() -> Int { 3 }
+
+type CountdownStream is { remaining: Int };
+
+implement AppStream<Int> for CountdownStream {
+    fn poll_msg_next(@noescape &mut self, @noescape _cx: &mut Context) -> Poll<Maybe<Int>> {
+        if self.remaining <= 0 {
+            Poll.Ready(Maybe.None)
+        } else {
+            let v = self.remaining;
+            self.remaining = self.remaining - 1;
+            Poll.Ready(Maybe.Some(v))
+        }
+    }
+}
 
 @test
 fn test_subscription_constructors_and_batch() {
@@ -27,7 +46,21 @@ fn test_subscription_constructors_and_batch() {
     let s_once: Subscription<Int> = once(Duration.millis(50), once_msg);
     assert(s_once is Subscription.Once(_, _));
 
-    let subs: List<Subscription<Int>> = [none(), interval(Duration.millis(10), tick_msg)];
+    let subs: List<Subscription<Int>> = [none(), interval(Duration.millis(10), tick_msg), once(Duration.millis(20), once_msg)];
     let combined = batch(subs);
-    assert(combined is Subscription.Batch(_));
+    match combined {
+        Subscription.Batch(list) => assert_eq(list.len(), 3),
+        _ => assert(false),
+    }
+}
+
+@test
+fn test_app_stream_poll_sequence() {
+    let mut s = CountdownStream { remaining: 2 };
+    let waker = noop_waker();
+    let mut cx = Context.from_waker(&waker);
+
+    assert(s.poll_msg_next(&mut cx) is Poll.Ready(Maybe.Some(2)));
+    assert(s.poll_msg_next(&mut cx) is Poll.Ready(Maybe.Some(1)));
+    assert(s.poll_msg_next(&mut cx) is Poll.Ready(Maybe.None));
 }

@@ -2,17 +2,85 @@
 // core-tests/net/quic/connection_sm/dispatch/unit_test.vr
 // =============================================================================
 // Conformance tests for `core.net.quic.connection_sm.dispatch`:
-// `DispatchOutcome.empty()` and `CryptoChunk.new()`.
+// `DispatchOutcome.empty()`, `CryptoChunk.new()`, and `dispatch_frames`
+// routing of Padding/Ping/Crypto/Stream/MaxData frames and flow-control checks.
 // =============================================================================
 
 mount core.prelude.*;
-mount core.net.quic.recovery.PnSpaceKind;
-mount core.net.quic.connection_sm.dispatch.{DispatchOutcome, CryptoChunk};
+mount core.collections.list.List;
+mount core.time.instant.Instant;
+mount core.net.quic.error.QuicError;
+mount core.net.quic.frame.QuicFrame;
+mount core.net.quic.recovery.{LossDetection, PnSpaceKind, CongestionCtrl};
+mount core.net.quic.recovery.cc.new_reno.NewReno;
+mount core.net.quic.stream_sm.{SendStream, RecvStream, ConnFlowControl};
+mount core.net.quic.connection_sm.dispatch.{
+    DispatchOutcome, CryptoChunk, dispatch_frames,
+};
 
 @test
 fn test_dispatch_outcome_and_crypto_chunk() {
     let outcome = DispatchOutcome.empty();
     let chunk = CryptoChunk.new(PnSpaceKind.Initial, 0_u64, [0x01_u8, 0x02_u8]);
     let _ = (outcome, chunk);
-    assert(true);
+}
+
+@test
+fn test_dispatch_frames_crypto_stream_and_max_data() {
+    let mut loss = LossDetection.new();
+    let mut cc = NewReno.new();
+    let mut flow = ConnFlowControl.new(1024_u64, 1024_u64, 4_u64, 4_u64, 4_u64, 4_u64);
+    let mut send_streams: List<(UInt64, SendStream)> = List.new();
+    let mut recv_streams: List<(UInt64, RecvStream)> = List.new();
+
+    let payload: List<Byte> = [0x68_u8, 0x69_u8, 0x21_u8];
+    let crypto_bytes: List<Byte> = [0x01_u8, 0x00_u8, 0x00_u8, 0x04_u8];
+    let frames: List<QuicFrame> = [
+        QuicFrame.PaddingRun(2),
+        QuicFrame.PingFrame,
+        QuicFrame.CryptoFrame { offset: 0_u64, data: crypto_bytes },
+        QuicFrame.StreamFrame { stream_id: 0_u64, offset: 0_u64, data: payload, fin: false },
+        QuicFrame.MaxData(4096_u64),
+    ];
+
+    let res = dispatch_frames(
+        &frames,
+        PnSpaceKind.Application,
+        Instant.now(),
+        &mut loss,
+        &mut cc as &mut dyn CongestionCtrl,
+        &mut flow,
+        &mut send_streams,
+        &mut recv_streams,
+    );
+    assert(res.is_ok());
+    // Stream 0 was lazily created and MaxData raised send budget from 1024 to 4096.
+    assert_eq(recv_streams.len(), 1);
+    assert_eq(flow.send_budget(), 4096_u64);
+}
+
+@test
+fn test_dispatch_frames_rejects_stream_exceeding_flow_control() {
+    let mut loss = LossDetection.new();
+    let mut cc = NewReno.new();
+    let mut flow = ConnFlowControl.new(4_u64, 4_u64, 4_u64, 4_u64, 4_u64, 4_u64);
+    let mut send_streams: List<(UInt64, SendStream)> = List.new();
+    let mut recv_streams: List<(UInt64, RecvStream)> = List.new();
+
+    let oversized: List<Byte> = [0xAA_u8, 0xBB_u8, 0xCC_u8, 0xDD_u8, 0xEE_u8];
+    let frames: List<QuicFrame> = [
+        QuicFrame.StreamFrame { stream_id: 0_u64, offset: 0_u64, data: oversized, fin: false },
+    ];
+
+    let res = dispatch_frames(
+        &frames,
+        PnSpaceKind.Application,
+        Instant.now(),
+        &mut loss,
+        &mut cc as &mut dyn CongestionCtrl,
+        &mut flow,
+        &mut send_streams,
+        &mut recv_streams,
+    );
+    assert(res is Result.Err(QuicError.TransportError { .. }));
 }

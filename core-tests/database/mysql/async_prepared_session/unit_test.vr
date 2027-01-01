@@ -1,12 +1,30 @@
 // =============================================================================
 // core-tests/database/mysql/async_prepared_session/unit_test.vr
 // =============================================================================
+// Conformance tests for core.database.mysql.async_prepared_session —
+// AsyncMysqlPreparedSession constructors, cap clamping, empty metrics, and
+// MY_ER_UNKNOWN_STMT_HANDLER.
+// =============================================================================
 
-mount core.database.mysql.async_prepared_session.{AsyncMysqlPreparedSession};
+mount core.database.mysql.async_prepared_session.{
+    AsyncMysqlPreparedSession, MY_ER_UNKNOWN_STMT_HANDLER,
+};
 
 @test
-fn test_mysql_async_prepared_session_constructors() {
-    let _s1 = AsyncMysqlPreparedSession.new();
-    let _s2 = AsyncMysqlPreparedSession.with_cache_cap(16);
-    assert(true);
+fn test_mysql_async_prepared_session_defaults_and_clamping() {
+    assert_eq(MY_ER_UNKNOWN_STMT_HANDLER, 1243);
+
+    let s_def = AsyncMysqlPreparedSession.new();
+    assert_eq(s_def.cache_cap(), 128);
+    assert_eq(s_def.cache_len(), 0);
+    assert_eq(s_def.cache_metrics().hit_ratio_per_mille(), 0);
+
+    let s_custom = AsyncMysqlPreparedSession.with_cache_cap(16);
+    assert_eq(s_custom.cache_cap(), 16);
+    assert_eq(s_custom.cache_len(), 0);
+
+    let s_zero = AsyncMysqlPreparedSession.with_cache_cap(0);
+    assert_eq(s_zero.cache_cap(), 1);
+    let s_neg = AsyncMysqlPreparedSession.with_cache_cap(-8);
+    assert_eq(s_neg.cache_cap(), 1);
 }

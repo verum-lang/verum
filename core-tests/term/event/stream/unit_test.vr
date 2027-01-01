@@ -1,8 +1,9 @@
 // =============================================================================
 // term/event/stream/unit_test.vr
 // =============================================================================
-// Unit tests for core.term.event.stream — EventStream construction and zero-ms
-// non-blocking poll on an invalid descriptor returning None cleanly.
+// Unit tests for core.term.event.stream — EventStream and AsyncEventStream
+// construction, non-blocking poll/try_read/drain_pending/reset on an invalid
+// descriptor, and async Stream/AsyncIterator completion on EOF/error.
 // =============================================================================
 
 // @test: unit
@@ -11,11 +12,27 @@
 
 mount core.sys.common.FileDesc;
 mount core.time.duration.Duration;
-mount core.term.event.stream.EventStream;
+mount core.async.async_iterator.AsyncIterator;
+mount core.term.event.stream.{EventStream, AsyncEventStream};
 
 @test
-fn test_term_event_stream_construct_and_poll_invalid_fd() {
+fn test_term_event_stream_construct_poll_drain_and_reset() {
     let _stdin_stream = EventStream.stdin();
+
     let mut invalid_stream = EventStream.new(FileDesc(-1));
-    assert(invalid_stream.poll(Duration.from_millis(0)) is None);
+    assert(invalid_stream.poll(Duration.from_millis(0)) is Maybe.None);
+    assert(invalid_stream.try_read() is Maybe.None);
+    assert(invalid_stream.poll_result(Duration.from_millis(0)) is Result.Err(_));
+    assert_eq(invalid_stream.drain_pending().len(), 0);
+    invalid_stream.reset();
+    assert_eq(invalid_stream.drain_pending().len(), 0);
+}
+
+@test
+async fn test_term_async_event_stream_invalid_fd_terminates_cleanly() {
+    let _stdin_async = AsyncEventStream.stdin();
+
+    let mut stream = AsyncEventStream.new(FileDesc(-1));
+    assert(stream.next_event().await is Maybe.None);
+    assert(stream.next().await is Maybe.None);
 }

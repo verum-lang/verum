@@ -1,12 +1,30 @@
 // =============================================================================
-// core-tests/database/mysql/prepared/unit_test.vr — PreparedSession constructors
+// core-tests/database/mysql/prepared/unit_test.vr
+// =============================================================================
+// Conformance tests for core.database.mysql.prepared — PreparedSession
+// constructors, cap clamping, empty metrics/hit-ratio, and MY_ER_UNKNOWN_STMT_HANDLER.
 // =============================================================================
 
-mount core.database.mysql.prepared.{PreparedSession};
+mount core.database.mysql.prepared.{
+    PreparedSession, MY_ER_UNKNOWN_STMT_HANDLER,
+};
 
 @test
-fn test_mysql_prepared_session_constructors() {
-    let _s1 = PreparedSession.new();
-    let _s2 = PreparedSession.with_cache_cap(32);
-    assert(true);
+fn test_mysql_prepared_session_defaults_and_cap_clamping() {
+    assert_eq(MY_ER_UNKNOWN_STMT_HANDLER, 1243);
+
+    let s_default = PreparedSession.new();
+    assert_eq(s_default.cache_cap(), 128);
+    assert_eq(s_default.cache_len(), 0);
+    assert_eq(s_default.cache_metrics().hit_ratio_per_mille(), 0);
+
+    let s_custom = PreparedSession.with_cache_cap(32);
+    assert_eq(s_custom.cache_cap(), 32);
+    assert_eq(s_custom.cache_len(), 0);
+
+    // Non-positive caps clamp safely to 1.
+    let s_zero = PreparedSession.with_cache_cap(0);
+    assert_eq(s_zero.cache_cap(), 1);
+    let s_neg = PreparedSession.with_cache_cap(-10);
+    assert_eq(s_neg.cache_cap(), 1);
 }

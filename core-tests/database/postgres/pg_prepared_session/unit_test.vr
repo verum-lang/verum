@@ -1,12 +1,43 @@
 // =============================================================================
 // core-tests/database/postgres/pg_prepared_session/unit_test.vr
 // =============================================================================
+// Conformance tests for core.database.postgres.pg_prepared_session — sync
+// PgPreparedSession and AsyncPgPreparedSession constructors, cap clamping,
+// empty invalidate/clear/metrics, and PG_INVALID_SQL_STATEMENT_NAME.
+// =============================================================================
 
-mount core.database.postgres.pg_prepared_session.{PgPreparedSession};
+mount core.database.postgres.pg_prepared_session.{
+    PgPreparedSession, AsyncPgPreparedSession, PG_INVALID_SQL_STATEMENT_NAME,
+};
 
 @test
-fn test_postgres_prepared_session_constructors() {
-    let _s1 = PgPreparedSession.new();
-    let _s2 = PgPreparedSession.with_cache_cap(64);
-    assert(true);
+fn test_postgres_prepared_session_sync_lifecycle_and_clamping() {
+    assert_eq(PG_INVALID_SQL_STATEMENT_NAME, "26000");
+
+    let mut s_def = PgPreparedSession.new();
+    assert_eq(s_def.cache_cap(), 128);
+    assert_eq(s_def.cache_len(), 0);
+    assert(!s_def.invalidate(&"SELECT 1"));
+    s_def.clear_cache_no_close();
+    assert_eq(s_def.cache_len(), 0);
+    let _m = s_def.cache_metrics();
+
+    let s_custom = PgPreparedSession.with_cache_cap(64);
+    assert_eq(s_custom.cache_cap(), 64);
+
+    let s_zero = PgPreparedSession.with_cache_cap(0);
+    assert_eq(s_zero.cache_cap(), 1);
+    let s_neg = PgPreparedSession.with_cache_cap(-5);
+    assert_eq(s_neg.cache_cap(), 1);
+}
+
+@test
+fn test_postgres_async_prepared_session_defaults_and_invalidate() {
+    let mut a_def = AsyncPgPreparedSession.new();
+    assert(!a_def.invalidate(&"SELECT 1"));
+    let _m1 = a_def.cache_metrics();
+
+    let mut a_custom = AsyncPgPreparedSession.with_cache_cap(16);
+    assert(!a_custom.invalidate(&"SELECT $1"));
+    let _m2 = a_custom.cache_metrics();
 }
