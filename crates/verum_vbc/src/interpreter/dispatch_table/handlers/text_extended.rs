@@ -476,31 +476,19 @@ fn text_extended_body(
     Ok(DispatchResult::Continue)
 }
 
-/// Render with Rust's integer Display directly into bounded scratch. Decimal
-/// u128 needs at most 39 digits, and i128::MIN also needs the sign. Only
-/// the canonical guest Text can outlive this instruction. T0272 and T0364
-/// select width from the actual box, signedness from the issued opcode.
+/// T0272 and T0364 select width from the actual box and signedness from the opcode.
 fn integer_text(
     state: &mut InterpreterState,
     value: Value,
     unsigned: bool,
 ) -> InterpreterResult<Value> {
-    use std::io::Write;
-
-    const WIDTH: usize = 40;
-    let mut bytes = [0u8; WIDTH];
-    let mut rest = bytes.as_mut_slice();
+    use super::text_storage::decimal_text;
     match (value.is_boxed_i128(), unsigned) {
-        (false, false) => write!(rest, "{}", value.as_i64()),
-        (false, true) => write!(rest, "{}", value.as_i64() as u64),
-        (true, false) => write!(rest, "{}", value.as_i128_raw() as i128),
-        (true, true) => write!(rest, "{}", value.as_i128_raw()),
+        (false, false) => decimal_text(state, value.as_i64()),
+        (false, true) => decimal_text(state, value.as_i64() as u64),
+        (true, false) => decimal_text(state, value.as_i128_raw() as i128),
+        (true, true) => decimal_text(state, value.as_i128_raw()),
     }
-    .map_err(|_| InterpreterError::InvalidOperand {
-        message: "decimal integer exceeds its representation bound".into(),
-    })?;
-    let written = WIDTH - rest.len();
-    super::string_helpers::alloc_text_bytes_value(state, &bytes[..written])
 }
 
 #[cfg(test)]

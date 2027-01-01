@@ -254,3 +254,20 @@ fn bounded_admissions_keep_relative_pc_and_do_not_pollute_exits() {
     assert_eq!(samples.admission_losses(), 1);
     assert_eq!(samples.totals(), OsrExits::default());
 }
+
+#[test]
+fn bounded_loop_scan_counts_losses_and_discards_successful_candidates() {
+    let mut scan = LoopScan::default();
+    for pc in 0..65 {
+        scan.begin(pc);
+        scan.stage("scan_live_inputs", None);
+        scan.finish(pc == 0);
+    }
+    scan.note(None, "scan_invalid_target", Some(99));
+    let mut samples = OsrSamples::default();
+    samples.record_scan(FunctionId(7), false, scan);
+    assert_eq!(samples.admissions().count(), 64);
+    assert_eq!(samples.admission_losses(), 1);
+    assert!(samples.admissions().all(|row| row.header_pc.is_some_and(|pc| pc > 0)));
+    assert_eq!(samples.totals(), OsrExits::default());
+}

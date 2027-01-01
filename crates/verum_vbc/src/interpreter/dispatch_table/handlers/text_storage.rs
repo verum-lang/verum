@@ -263,6 +263,24 @@ impl CheckedTextBytes {
     }
 }
 
+/// Share the bounded decimal renderer with native Int slots. Rendering an
+/// unboxed word must never issue a temporary boxed integer. u128 needs 39
+/// digits and i128::MIN also needs the sign.
+pub(crate) fn decimal_text(
+    state: &mut InterpreterState,
+    value: impl std::fmt::Display,
+) -> InterpreterResult<Value> {
+    use std::io::Write;
+
+    const WIDTH: usize = 40;
+    let mut bytes = [0u8; WIDTH];
+    let mut rest = bytes.as_mut_slice();
+    write!(rest, "{value}")
+        .map_err(|_| invalid("decimal integer exceeds its representation bound"))?;
+    let written = WIDTH - rest.len();
+    super::string_helpers::alloc_text_bytes_value(state, &bytes[..written])
+}
+
 /// Produce a fresh display result, even when the input will be overwritten
 /// or a formatter will mutate its buffer. Resolve a local borrow exactly as
 /// a live slot. Other reference shapes keep their original display rules.
@@ -306,6 +324,19 @@ pub(super) fn structural_text_eq(
     let a = std::str::from_utf8(a.as_slice()).ok();
     let b = std::str::from_utf8(b.as_slice()).ok();
     Ok(a.zip(b).map(|(a, b)| a == b))
+}
+
+/// Retain Tier 0's instrumentation and display fallback. Failure to prove
+/// a direct pair is reversible because concat_direct allocates only on Some.
+pub(crate) fn try_runtime_concat(
+    state: &mut InterpreterState,
+    left: Value,
+    right: Value,
+) -> InterpreterResult<Maybe<Value>> {
+    if state.grad_recording || state.cbgr_diagnostics.is_some() {
+        return Ok(None);
+    }
+    concat_direct(state, left, right)
 }
 
 /// Concat normally formats arbitrary operands. Only direct Text values

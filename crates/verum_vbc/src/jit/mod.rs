@@ -1186,9 +1186,13 @@ impl JitCache {
         debug_assert!(matches!(self.slots[idx], JitSlot::CheckLoops(_)));
         let metered = *self.metered.get_or_insert(false);
         let mut chains = List::new();
-        let verified_loops = candidate.verify(
+        #[cfg(feature = "dispatch_samples")]
+        let mut scan = osr_samples::LoopScan::default();
+        let verified_loops = candidate.verify_scanned(
             module,
             &mut chains,
+            #[cfg(feature = "dispatch_samples")]
+            Some(&mut scan),
             &mut |callee_id| {
                 if callee_id.0 as usize >= self.verified_functions {
                     return CalleeResolution::Unavailable;
@@ -1236,6 +1240,8 @@ impl JitCache {
             },
             None,
         );
+        #[cfg(feature = "dispatch_samples")]
+        self.osr_samples.record_scan(FunctionId(idx as u32), metered, scan);
         self.slots[idx] = if compiled.is_empty() {
             JitSlot::Interpreted
         } else {

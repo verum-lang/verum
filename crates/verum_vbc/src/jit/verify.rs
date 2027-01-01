@@ -264,15 +264,16 @@ impl VerifiedInstruction {
                 Instruction::GetE { .. }
                 | Instruction::SetE { .. }
                 | Instruction::MemExtended { .. }
+                | Instruction::Concat { .. }
                 | Instruction::TextExtended { .. }
                 | Instruction::TryBegin { .. }
                 | Instruction::TryEnd
                 | Instruction::BinaryI { op: BinaryIntOp::Div | BinaryIntOp::Mod, .. } => true,
                 Instruction::LoadK { .. } => self.const_bits.is_none(),
-                Instruction::DropTyped {
-                    type_ref: TypeRef::Concrete(id),
-                    ..
-                } => id == TypeId::TEXT,
+                Instruction::DropTyped { type_ref: TypeRef::Concrete(id), .. }
+                | Instruction::CloneTyped { type_ref: TypeRef::Concrete(id), .. } => {
+                    id == TypeId::TEXT
+                }
                 Instruction::GetF { .. } => {
                     !matches!(self.resolved_field_kind, Some(ScalarSlotKind::ArrayView { .. }))
                 }
@@ -1693,15 +1694,34 @@ pub fn verify_scalar_region_with_callees(
 pub(super) struct LoopCandidate(FunctionId);
 
 impl LoopCandidate {
+    #[cfg(test)]
     pub(super) fn verify(
         self,
         module: &VbcModule,
         chains: &mut List<VerifiedOsrLoop>,
         resolve_callee: &mut dyn FnMut(FunctionId) -> CalleeResolution,
     ) -> List<VerifiedOsrLoop> {
+        self.verify_scanned(
+            module,
+            chains,
+            #[cfg(feature = "dispatch_samples")]
+            None,
+            resolve_callee,
+        )
+    }
+
+    pub(super) fn verify_scanned(
+        self,
+        module: &VbcModule,
+        chains: &mut List<VerifiedOsrLoop>,
+        #[cfg(feature = "dispatch_samples")] scan: Option<&mut super::osr_samples::LoopScan>,
+        resolve_callee: &mut dyn FnMut(FunctionId) -> CalleeResolution,
+    ) -> List<VerifiedOsrLoop> {
         verify_loop_regions(
             module, self.0, &module.typed_facts, resolve_callee, LoopRoute::Image,
             Some(chains),
+            #[cfg(feature = "dispatch_samples")]
+            scan,
         )
     }
 }
@@ -3349,8 +3369,7 @@ fn compute_function_liveness(
                     read(usize::from(ref_reg.0));
                     read(usize::from(value.0));
                 }
-                Instruction::Concat { dst, a, b }
-                | Instruction::CmpG { dst, a, b, .. } => {
+                Instruction::CmpG { dst, a, b, .. } => {
                     def = Some(usize::from(dst.0));
                     read(usize::from(a.0));
                     read(usize::from(b.0));
@@ -3630,6 +3649,7 @@ fn osr_instr_def(instr: &Instruction) -> Option<Reg> {
         | Instruction::Len { dst, .. }
         | Instruction::GetE { dst, .. }
         | Instruction::GetF { dst, .. }
+        | Instruction::Concat { dst, .. }
         | Instruction::Call { dst, .. } => Some(*dst),
         Instruction::MathExtended { sub_op, operands } => {
             decode_pure_unary_math_f64(*sub_op, operands).map(|(_, dst, _)| dst)
@@ -3673,6 +3693,7 @@ fn osr_instr_uses(instr: &Instruction, mut on_use: impl FnMut(Reg)) {
                         on_use(lhs);
                         on_use(rhs);
                     }
+                    super::backend::RuntimeTextOp::IntToText { src, .. } => on_use(src),
                     super::backend::RuntimeTextOp::ByteLen { text, .. } => {
                         on_use(text);
                     }
@@ -3705,7 +3726,8 @@ fn osr_instr_uses(instr: &Instruction, mut on_use: impl FnMut(Reg)) {
                 on_use(count_r);
             }
         }
-        Instruction::BinaryI { a, b, .. }
+        Instruction::Concat { a, b, .. }
+        | Instruction::BinaryI { a, b, .. }
         | Instruction::BinaryF { a, b, .. }
         | Instruction::CmpI { a, b, .. }
         | Instruction::CmpF { a, b, .. }
@@ -3850,6 +3872,8 @@ pub fn verify_osr_loop_regions_with_callees(
         resolve_callee,
         LoopRoute::External,
         None,
+        #[cfg(feature = "dispatch_samples")]
+        None,
     );
     loops.retain_mut(|osr| expand_inline_leaves(&mut osr.region));
     loops
@@ -3869,6 +3893,8 @@ pub(crate) fn verify_portable_loop_regions(
         facts,
         &mut |_| CalleeResolution::Unavailable,
         LoopRoute::Portable,
+        None,
+        #[cfg(feature = "dispatch_samples")]
         None,
     )
 }
@@ -4041,7 +4067,17 @@ fn verify_loop_regions(
     resolve_callee: &mut dyn FnMut(FunctionId) -> CalleeResolution,
     route: LoopRoute,
     mut chains: Option<&mut List<VerifiedOsrLoop>>,
+    #[cfg(feature = "dispatch_samples")] mut scan: Option<&mut super::osr_samples::LoopScan>,
 ) -> List<VerifiedOsrLoop> {
+    // No second pass, callee lookup, or speculative evaluation for diagnostics.
+    macro_rules! trace_scan {
+        ($method:ident($($arg:expr),*)) => {
+            #[cfg(feature = "dispatch_samples")]
+            if let Some(log) = scan.as_deref_mut() {
+                log.$method($($arg),*);
+            }
+        };
+    }
     let allow_returns = route == LoopRoute::Portable;
     let mut safe_resolve = |callee: FunctionId| -> CalleeResolution {
         if callee == func_id {
@@ -4115,10 +4151,12 @@ fn verify_loop_regions(
     let mut offset = 0usize;
     while offset < body.len() {
         if decoded.len() >= MAX_JIT_INSTRUCTIONS {
+            trace_scan!(note(None, "scan_instruction_limit", Some(offset as u32)));
             return results;
         }
         let pc = offset as u32;
         let Ok(instr) = decode_instruction(body, &mut offset) else {
+            trace_scan!(note(None, "scan_decode", Some(pc)));
             return results;
         };
         let next_pc = offset as u32;
@@ -4238,7 +4276,14 @@ fn verify_loop_regions(
                             && matches!(type_ref, TypeRef::Concrete(id) if *id == TypeId::TEXT)))
             }
             Instruction::CloneTyped { dst, src, type_ref } => {
-                reg_ok(*dst) && reg_ok(*src) && is_trivial_scalar_type_ref(type_ref)
+                reg_ok(*dst)
+                    && reg_ok(*src)
+                    && (is_trivial_scalar_type_ref(type_ref)
+                        || (!allow_returns
+                            && matches!(type_ref, TypeRef::Concrete(TypeId::TEXT))
+                            && dst != src
+                            && !address_taken.contains(usize::from(dst.0))
+                            && !address_taken.contains(usize::from(src.0))))
             }
             Instruction::Not { dst, src }
             | Instruction::CvtIF { dst, src }
@@ -4314,6 +4359,9 @@ fn verify_loop_regions(
                                 && reg_ok(dst)
                                 && reg_ok(lhs)
                                 && reg_ok(rhs)
+                        }
+                        super::backend::RuntimeTextOp::IntToText { dst, src } => {
+                            reg_ok(dst) && reg_ok(src)
                         }
                         super::backend::RuntimeTextOp::ByteLen { dst, text } => {
                             reg_ok(dst) && reg_ok(text)
@@ -4416,6 +4464,8 @@ fn verify_loop_regions(
     let mut full_targets: Vec<Option<usize>> = vec![None; total_instrs];
     let mut backedges: Vec<(usize, usize)> = Vec::new();
     let mut cold_deopt_backedges: Vec<(usize, usize)> = Vec::new();
+    #[cfg(feature = "dispatch_samples")]
+    let mut first_back_target = None;
     let mut span_allowed = osr_span_filter(|k| {
         let op = &decoded[k].2;
         is_osr_op_allowed(op) || (returns && scalar_return(op))
@@ -4424,10 +4474,15 @@ fn verify_loop_regions(
         if let Some(target) = branch_target(instr, next_pc) {
             let Some(&target_idx) = u32::try_from(target).ok().and_then(|pc| pc_to_full_idx.get(&pc)) else {
                 // Invalid transfers cannot certify a new single-entry graph.
+                trace_scan!(note(None, "scan_invalid_target", Some(decoded[idx].0)));
                 chains = None;
                 continue;
             };
             full_targets[idx] = Some(target_idx);
+            #[cfg(feature = "dispatch_samples")]
+            if target_idx <= idx {
+                first_back_target.get_or_insert(decoded[target_idx].0);
+            }
             if target_idx <= idx
                 && (matches!(
                     decoded[target_idx].2,
@@ -4441,6 +4496,16 @@ fn verify_loop_regions(
                 }
             }
         }
+    }
+
+    #[cfg(feature = "dispatch_samples")]
+    if backedges.is_empty() && cold_deopt_backedges.is_empty() {
+        let why = if first_back_target.is_some() {
+            "scan_no_header"
+        } else {
+            "scan_no_backedge"
+        };
+        trace_scan!(note(None, why, first_back_target));
     }
 
     // Merge overlapping/nested pure loop intervals into disjoint outermost ranges.
@@ -4459,14 +4524,25 @@ fn verify_loop_regions(
     // Also admit disjoint loops whose hot path from header to backedge uses only
     // OSR-allowed ops while cold branches (e.g. assertion/print failures) exit to
     // Tier-0 via recoverable deopt barriers. Never overlap or swallow pure intervals.
+    // Concat also accepts arbitrary display values. Keep every prior hot
+    // interval and side exit. Only attempt a text-only bridge if no path
+    // reached the backedge without crossing such an operation.
+    let mut concat_spans = List::new();
     if !cold_deopt_backedges.is_empty() {
         // Prefer innermost spans first so an outer loop with cold branches cannot
         // swallow a smaller pure-hot-path inner loop.
         cold_deopt_backedges.sort_unstable_by_key(|&(s, e)| (e - s, s));
         let mut vis_buf: Vec<bool> = Vec::new();
         let mut dfs: Vec<usize> = Vec::new();
+        // Cold candidates are bounded by MAX_JIT_INSTRUCTIONS. Test the
+        // candidate window once instead of rescanning every prior loop for
+        // every backedge. Accepted spans are disjoint and marked only once.
+        let mut covered = List::from_elem(false, total_instrs);
+        for &(s, e) in &intervals {
+            covered.as_mut_slice()[s..=e].fill(true);
+        }
         for (s, e) in cold_deopt_backedges {
-            if intervals.iter().any(|&(ps, pe)| s <= pe && ps <= e) {
+            if covered.as_slice()[s..=e].contains(&true) {
                 continue;
             }
             let len = e - s + 1;
@@ -4475,11 +4551,21 @@ fn verify_loop_regions(
             dfs.clear();
             vis_buf[0] = true;
             dfs.push(0);
+            let mut saw_concat = false;
             let mut reaches_backedge = false;
+            #[cfg(feature = "dispatch_samples")]
+            let mut barrier = None;
             while let Some(rel) = dfs.pop() {
                 let full_k = s + rel;
                 let op = &decoded[full_k].2;
                 if !is_osr_op_allowed(op) {
+                    // Keep only visited exits, independent of DFS arm order.
+                    #[cfg(feature = "dispatch_samples")]
+                    {
+                        let pc = decoded[full_k].0;
+                        barrier = Some(barrier.map_or(pc, |old: u32| pc.min(old)));
+                    }
+                    saw_concat |= matches!(op, Instruction::Concat { .. });
                     continue;
                 }
                 if full_k == e {
@@ -4504,10 +4590,42 @@ fn verify_loop_regions(
                     }
                 }
             }
+            #[cfg(feature = "dispatch_samples")]
+            if !reaches_backedge {
+                let why = if barrier.is_some() {
+                    "scan_unsupported_instruction"
+                } else {
+                    "scan_unreachable_backedge"
+                };
+                trace_scan!(note(Some(decoded[s].0), why, barrier));
+            }
             if reaches_backedge {
+                covered.as_mut_slice()[s..=e].fill(true);
                 intervals.push((s, e));
+            } else if saw_concat && !allow_returns {
+                concat_spans.push((s, e));
             }
         }
+        // Give all ordinary intervals priority, even an enclosing one
+        // discovered later. Reject partial routes through other barriers.
+        concat_spans.retain(|&(s, e)| {
+            if covered.as_slice()[s..=e].contains(&true)
+                || !decoded.as_slice()[s..=e].iter().all(|(_, _, op)| match op {
+                    Instruction::Concat { dst, a, b } => {
+                        dst.0 < reg_limit && a.0 < reg_limit && b.0 < reg_limit
+                            && dst != a && dst != b
+                            && !address_taken.contains(usize::from(dst.0))
+                    }
+                    _ => is_osr_op_allowed(op),
+                })
+            {
+                return false;
+            }
+            covered.as_mut_slice()[s..=e].fill(true);
+            intervals.push((s, e));
+            true
+        });
+        concat_spans.sort_unstable();
         intervals.sort_unstable_by_key(|&(s, e)| (s, e));
     }
 
@@ -4537,6 +4655,7 @@ fn verify_loop_regions(
     let mut joining = false;
     let mut guarded = Map::new();
     'interval: loop {
+        trace_scan!(finish(false));
         let range = ranges.next();
         let range = if range.is_none()
             && !joining
@@ -4554,6 +4673,10 @@ fn verify_loop_regions(
             range
         };
         let Some((start_idx, end_idx)) = range else { break };
+        #[cfg(feature = "dispatch_samples")]
+        if !joining {
+            trace_scan!(begin(decoded[start_idx].0));
+        }
         // Header must be a comparison/loop-guard opcode (or `Len` for native OSR)
         // matching our O(1) OSR hook.
         if !(matches!(
@@ -4569,6 +4692,7 @@ fn verify_loop_regions(
             .iter()
             .any(|&(first, last)| first < start_idx || last > end_idx)
         {
+            trace_scan!(stage("scan_external_entry", None));
             continue 'interval;
         }
 
@@ -4591,6 +4715,7 @@ fn verify_loop_regions(
         // non-header unsupported op (e.g. cold assertion/print/format branch)
         // becomes a recoverable `deopt_to_tier0` exit barrier; loops whose
         // backedge cannot be reached without hitting a deopt are rejected.
+        let closed_concat = !joining && concat_spans.as_slice().binary_search(&(start_idx, end_idx)).is_ok();
         let mut loop_consts: Vec<Option<i64>> = vec![None; body_len];
         // Sorted by the original instruction index, including calls that
         // may turn out to be unreachable behind a cold exit.
@@ -4599,6 +4724,8 @@ fn verify_loop_regions(
         let mut loop_deopt: Vec<bool> = vec![false; body_len];
         let mut has_cold_deopt = false;
         let mut has_callee_views = false;
+        #[cfg(feature = "dispatch_samples")]
+        let mut first_unresolved = None;
         let mut loop_has_runtime_ops = false;
         let mut written_mask: Vec<bool> = vec![false; n_regs];
         let mut exit_pcs: List<u32> = List::new();
@@ -4619,6 +4746,7 @@ fn verify_loop_regions(
             // makes the loop eligible, but the operation still belongs to Tier 0.
             let valid = match instr {
                 Instruction::Ret { .. } => returns && scalar_return(instr),
+                Instruction::Concat { .. } => closed_concat,
                 _ if !is_osr_op_allowed(instr) => false,
                 Instruction::LoadK { const_id, .. } => match module.constants.get(*const_id as usize) {
                     Some(Constant::Int(v)) => {
@@ -4731,7 +4859,8 @@ fn verify_loop_regions(
                 // portable graph requires closed control flow and may hand
                 // off an interior return only after the whole-function
                 // check above ruled out alternate entries into its gap.
-                if joining || rel == 0 || allow_returns {
+                if closed_concat || joining || rel == 0 || allow_returns {
+                    trace_scan!(stage("scan_unsupported_instruction", Some(decoded[full_idx].0)));
                     continue 'interval;
                 }
                 loop_deopt[rel] = true;
@@ -4745,11 +4874,13 @@ fn verify_loop_regions(
         let needs_runtime = |instr: &Instruction, rel: usize| {
             matches!(instr, Instruction::MemExtended { sub_op, operands }
                 if super::backend::decode_list_fill(*sub_op, operands).is_some())
+                || matches!(instr, Instruction::Concat { .. })
                 || matches!(instr, Instruction::TextExtended { sub_op, operands }
                     if super::backend::decode_runtime_text_op(*sub_op, operands).is_some())
                 || matches!(instr, Instruction::LoadK { .. } if loop_consts[rel].is_none())
-                || matches!(instr, Instruction::DropTyped { type_ref: TypeRef::Concrete(id), .. }
-                    if *id == TypeId::TEXT)
+                || matches!(instr,
+                    Instruction::DropTyped { type_ref: TypeRef::Concrete(TypeId::TEXT), .. }
+                    | Instruction::CloneTyped { type_ref: TypeRef::Concrete(TypeId::TEXT), .. })
                 || matches!(instr, Instruction::TryBegin { .. } | Instruction::TryEnd)
         };
 
@@ -4841,6 +4972,12 @@ fn verify_loop_regions(
                 continue;
             }
             if loop_deopt[rel] {
+                // Consider only reachable call exits, in bytecode order.
+                // A dead call before a reachable barrier must not win.
+                #[cfg(feature = "dispatch_samples")]
+                if matches!(decoded[start_idx + rel].2, Instruction::Call { .. }) {
+                    first_unresolved.get_or_insert(rel);
+                }
                 continue;
             }
             let full_idx = start_idx + rel;
@@ -4868,9 +5005,20 @@ fn verify_loop_regions(
             }
         }
         if exit_pcs.is_empty() || !live_backedge_found {
+            #[cfg(feature = "dispatch_samples")]
+            if !live_backedge_found {
+                if let Some(rel) = first_unresolved {
+                    trace_scan!(stage("scan_unresolved_call", Some(decoded[start_idx + rel].0)));
+                } else {
+                    trace_scan!(stage("scan_no_live_backedge", None));
+                }
+            } else {
+                trace_scan!(stage("scan_no_exit", None));
+            }
             continue 'interval;
         }
 
+        trace_scan!(stage("scan_live_inputs", None));
         let header_live = loop_header_liveness(
             &decoded.as_slice()[start_idx..=end_idx],
             &succs,
@@ -5089,6 +5237,11 @@ fn verify_loop_regions(
                             }
                         }
                     }
+                    Instruction::Concat { a, b, .. } => {
+                        if usize::from(a.0) == reg || usize::from(b.0) == reg {
+                            req = Some(OsrEntryKind::TaggedValue);
+                        }
+                    }
                     Instruction::TextExtended { sub_op, operands } => {
                         if let Some(op) = super::backend::decode_runtime_text_op(*sub_op, operands)
                         {
@@ -5141,6 +5294,11 @@ fn verify_loop_regions(
                                         continue 'interval;
                                     }
                                 }
+                                super::backend::RuntimeTextOp::IntToText { src, .. } => {
+                                    if usize::from(src.0) == reg {
+                                        req = Some(OsrEntryKind::Int);
+                                    }
+                                }
                                 super::backend::RuntimeTextOp::ByteLen { text, .. } => {
                                     if usize::from(text.0) == reg
                                         && !osr_merge_entry_kind(
@@ -5154,10 +5312,8 @@ fn verify_loop_regions(
                             }
                         }
                     }
-                    Instruction::DropTyped {
-                        src,
-                        type_ref: TypeRef::Concrete(id),
-                    } if *id == TypeId::TEXT => {
+                    Instruction::DropTyped { src, type_ref: TypeRef::Concrete(TypeId::TEXT) }
+                    | Instruction::CloneTyped { src, type_ref: TypeRef::Concrete(TypeId::TEXT), .. } => {
                         if usize::from(src.0) == reg {
                             req = Some(OsrEntryKind::TaggedValue);
                         }
@@ -5297,11 +5453,15 @@ fn verify_loop_regions(
                             _ => None,
                         };
                     }
+                    Instruction::Concat { dst, .. } => {
+                        cur[usize::from(dst.0)] = Some(OsrEntryKind::TaggedValue);
+                    }
                     Instruction::TextExtended { sub_op, operands } => {
                         if let Some(op) = super::backend::decode_runtime_text_op(*sub_op, operands)
                         {
                             let (dst, kind) = match op {
-                                super::backend::RuntimeTextOp::Trim { dst, .. } => {
+                                super::backend::RuntimeTextOp::Trim { dst, .. }
+                                | super::backend::RuntimeTextOp::IntToText { dst, .. } => {
                                     (dst, OsrEntryKind::TaggedValue)
                                 }
                                 super::backend::RuntimeTextOp::HasPrefix { dst, .. }
@@ -5331,6 +5491,7 @@ fn verify_loop_regions(
                     }
                     Instruction::CloneTyped { dst, src, type_ref } => {
                         let typed_kind = match type_ref {
+                            TypeRef::Concrete(TypeId::TEXT) => Some(OsrEntryKind::TaggedValue),
                             TypeRef::Concrete(id) if *id == TypeId::FLOAT => {
                                 Some(OsrEntryKind::Float)
                             }
@@ -5595,6 +5756,11 @@ fn verify_loop_regions(
                                     None
                                 }
                             }
+                            Instruction::Concat { a, b, .. }
+                                if usize::from(a.0) == u_reg || usize::from(b.0) == u_reg =>
+                            {
+                                Some(ArrayElemKind::TaggedValue)
+                            }
                             Instruction::TextExtended { sub_op, operands } => {
                                 super::backend::decode_runtime_text_op(*sub_op, operands).and_then(
                                     |op| match op {
@@ -5633,6 +5799,11 @@ fn verify_loop_regions(
                                         {
                                             Some(ArrayElemKind::TaggedValue)
                                         }
+                                        super::backend::RuntimeTextOp::IntToText { src, .. }
+                                            if usize::from(src.0) == u_reg =>
+                                        {
+                                            Some(ArrayElemKind::Int)
+                                        }
                                         super::backend::RuntimeTextOp::ByteLen { text, .. }
                                             if usize::from(text.0) == u_reg =>
                                         {
@@ -5663,6 +5834,7 @@ fn verify_loop_regions(
                                 src: ms,
                                 type_ref,
                             } if usize::from(ms.0) == u_reg => match type_ref {
+                                TypeRef::Concrete(TypeId::TEXT) => Some(ArrayElemKind::TaggedValue),
                                 TypeRef::Concrete(id) if *id == TypeId::FLOAT => {
                                     Some(ArrayElemKind::Float)
                                 }
@@ -5880,6 +6052,7 @@ fn verify_loop_regions(
             continue 'interval;
         }
 
+        trace_scan!(stage("scan_dataflow", None));
         // Stage 3: strict forward flow-sensitive CFG dataflow verification
         // over the assembled loop region + synthetic exits.
         let mut states: Vec<List<ScalarSlotKind>> =
@@ -5946,6 +6119,18 @@ fn verify_loop_regions(
                     }
                 }
                 Instruction::TryBegin { .. } | Instruction::TryEnd => true,
+                Instruction::Concat { dst, a, b } => {
+                    if closed_concat
+                        && not_view(*dst)
+                        && req_read(&out, *a, ScalarSlotKind::TaggedValue)
+                        && req_read(&out, *b, ScalarSlotKind::TaggedValue)
+                    {
+                        out[usize::from(dst.0)] = ScalarSlotKind::TaggedValue;
+                        true
+                    } else {
+                        false
+                    }
+                }
                 Instruction::TextExtended { sub_op, operands } => {
                     if let Some(op) = super::backend::decode_runtime_text_op(*sub_op, operands) {
                         match op {
@@ -5993,6 +6178,14 @@ fn verify_loop_regions(
                                     false
                                 }
                             }
+                            super::backend::RuntimeTextOp::IntToText { dst, src } => {
+                                if not_view(dst) && req_read(&out, src, ScalarSlotKind::Int) {
+                                    out[usize::from(dst.0)] = ScalarSlotKind::TaggedValue;
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
                             super::backend::RuntimeTextOp::ByteLen { dst, text } => {
                                 if not_view(dst)
                                     && req_read(&out, text, ScalarSlotKind::TaggedValue)
@@ -6017,9 +6210,14 @@ fn verify_loop_regions(
                         false
                     }
                 }
-                Instruction::CloneTyped { dst, src, .. } => {
+                Instruction::CloneTyped { dst, src, type_ref } => {
                     let sk = out[usize::from(src.0)];
-                    if not_view(*dst) && sk.is_live_value() {
+                    // A native Text clone consumes a tagged word. Conversely a
+                    // tagged word must never fall through to a scalar Mov.
+                    let text = matches!(type_ref, TypeRef::Concrete(TypeId::TEXT));
+                    if not_view(*dst) && sk.is_live_value()
+                        && text == (sk == ScalarSlotKind::TaggedValue)
+                    {
                         out[usize::from(dst.0)] = sk;
                         true
                     } else {
@@ -6643,6 +6841,7 @@ fn verify_loop_regions(
                 _ => false,
             };
             if !step_ok {
+                trace_scan!(stage("scan_dataflow", Some(item.pc)));
                 verify_ok = false;
                 break;
             }
@@ -6705,6 +6904,7 @@ fn verify_loop_regions(
             continue 'interval;
         }
 
+        trace_scan!(stage("scan_restore", None));
         // Verify every transfer back to the VM, including a fault before
         // a destination is written and a fuel stop on a taken backedge.
         // An ambiguous word that is live in the enclosing function at `resume`
@@ -6853,6 +7053,7 @@ fn verify_loop_regions(
             }
             continue;
         }
+        trace_scan!(finish(true));
         results.push(verified);
     }
 

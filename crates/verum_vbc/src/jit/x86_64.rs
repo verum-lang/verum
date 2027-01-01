@@ -22,13 +22,13 @@
 use super::backend::{
     can_strength_reduce_div_const, compute_branch_pred_counts,
     compute_cold_deopt_store_elision_plan, compute_loop_reg_plan, compute_region_liveness,
-    decode_list_fill, decode_runtime_text_op, find_fused_branch_target, has_math_helper_calls,
+    decode_list_fill, runtime_text_args, find_fused_branch_target, has_math_helper_calls,
     has_x86_cvt_fi_calls, is_float_fast_leaf_eligible, is_fused_cmp_dst_dead,
     is_runtime_bridge_item, jit_f64_to_i64_ceil, jit_f64_to_i64_floor, jit_f64_to_i64_round,
     jit_f64_to_i64_trunc, jit_math_exp_f64, jit_math_ln_f64, signed_div_magic, try_match_diamond,
     view_fixed_len, ArmFloatBinOp, ArmFloatDepth1, ArmFloatExpr, ArmFloatLeaf, ArmFloatUnOp,
     ArmIntBinOp, ArmIntDepth1, ArmIntExpr, ArmIntLeaf, ArmIntUnOp, DiamondCmp, DiamondValue,
-    EmittedCode, LoopGprAlloc, PcMapEntry, RegionLiveness, RuntimeTextOp, X86CallingConv,
+    EmittedCode, LoopGprAlloc, PcMapEntry, RegionLiveness, X86CallingConv,
     STATUS_DEOPT_TO_TIER0, STATUS_DIVISION_BY_ZERO, STATUS_FUEL_EXHAUSTED, STATUS_NORMAL_RETURN,
     STATUS_RUNTIME_ERROR,
 };
@@ -37,8 +37,7 @@ use super::runtime_bridge::{
     jit_rt_try_begin, jit_rt_try_end, pack_list_fill_meta, pack_pc_meta, BRIDGE_DEOPT_AT_PC,
     BRIDGE_ERROR, CTX_OFF_HAS_SLOW_GUARDS, CTX_OFF_SLOT0_BITS, CTX_OFF_SLOT0_DATA,
     CTX_OFF_SLOT0_LEN, CTX_OFF_SLOT1_BITS, CTX_OFF_SLOT1_CONST_ID, CTX_OFF_SLOT1_DATA,
-    CTX_OFF_SLOT1_LEN, TEXT_OP_BYTE_LEN, TEXT_OP_EQ, TEXT_OP_HAS_PREFIX, TEXT_OP_HAS_SUFFIX,
-    TEXT_OP_TRIM,
+    CTX_OFF_SLOT1_LEN, TEXT_OP_BYTE_LEN, TEXT_OP_EQ, TEXT_OP_HAS_PREFIX,
 };
 use super::verify::{
     decode_pure_unary_math_f64, ArrayElemKind, ScalarSlotKind, VerifiedScalarRegion,
@@ -4476,21 +4475,12 @@ pub fn emit_region_for_abi(
                     retire(&mut asm, 1);
                 }
             }
-            Instruction::TextExtended { sub_op, operands } => {
+            Instruction::TextExtended { .. }
+            | Instruction::Concat { .. }
+            | Instruction::CloneTyped { type_ref: TypeRef::Concrete(TypeId::TEXT), .. } => {
                 debug_assert!(cache.snapshot_dirty_for_deopt(&liveness, idx).is_empty());
-                let op = decode_runtime_text_op(*sub_op, operands)
-                    .expect("verified RuntimeTextOp");
-                let (op_tag, dst_r, a_r, b_r_opt) = match op {
-                    RuntimeTextOp::Trim { dst, text, mode } => (TEXT_OP_TRIM, dst, text, Some(mode)),
-                    RuntimeTextOp::HasPrefix { dst, text, prefix } => {
-                        (TEXT_OP_HAS_PREFIX, dst, text, Some(prefix))
-                    }
-                    RuntimeTextOp::HasSuffix { dst, text, suffix } => {
-                        (TEXT_OP_HAS_SUFFIX, dst, text, Some(suffix))
-                    }
-                    RuntimeTextOp::Eq { dst, lhs, rhs } => (TEXT_OP_EQ, dst, lhs, Some(rhs)),
-                    RuntimeTextOp::ByteLen { dst, text } => (TEXT_OP_BYTE_LEN, dst, text, None),
-                };
+                let (op_tag, dst_r, a_r, b_r_opt) =
+                    runtime_text_args(&item.instr).expect("verified text bridge operation");
                 let ra = cache.read_int(&mut asm, RBX, a_r.0, R10);
                 if ra != R10 {
                     asm.emit_mov_rr(R10, ra);

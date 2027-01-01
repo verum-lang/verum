@@ -52,6 +52,7 @@ pub(crate) enum RuntimeTextOp {
     HasPrefix { dst: Reg, text: Reg, prefix: Reg },
     HasSuffix { dst: Reg, text: Reg, suffix: Reg },
     Eq { dst: Reg, lhs: Reg, rhs: Reg },
+    IntToText { dst: Reg, src: Reg },
     ByteLen { dst: Reg, text: Reg },
 }
 
@@ -63,6 +64,7 @@ impl RuntimeTextOp {
             | Self::HasPrefix { dst, .. }
             | Self::HasSuffix { dst, .. }
             | Self::Eq { dst, .. }
+            | Self::IntToText { dst, .. }
             | Self::ByteLen { dst, .. } => dst,
         }
     }
@@ -92,6 +94,11 @@ pub(crate) fn decode_runtime_text_op(sub_op: u8, operands: &[u8]) -> Option<Runt
             let [dst, lhs, rhs] = crate::encoding::decode_text_ternary(operands, "Text eq").ok()?;
             Some(RuntimeTextOp::Eq { dst, lhs, rhs })
         }
+        TextSubOpcode::IntToText => {
+            let [dst, src] =
+                crate::encoding::decode_text_binary(operands, "Int to Text").ok()?;
+            Some(RuntimeTextOp::IntToText { dst, src })
+        }
         TextSubOpcode::ByteLen => {
             let [dst, text] =
                 crate::encoding::decode_text_binary(operands, "Text byte_len").ok()?;
@@ -99,6 +106,30 @@ pub(crate) fn decode_runtime_text_op(sub_op: u8, operands: &[u8]) -> Option<Runt
         }
         _ => None,
     }
+}
+
+/// The two native ports use the same word order and the same bridge tags.
+pub(crate) fn runtime_text_args(instr: &Instruction) -> Option<(u8, Reg, Reg, Option<Reg>)> {
+    use super::runtime_bridge::{
+        TEXT_OP_BYTE_LEN, TEXT_OP_CLONE, TEXT_OP_CONCAT, TEXT_OP_EQ, TEXT_OP_HAS_PREFIX, TEXT_OP_HAS_SUFFIX,
+        TEXT_OP_INT_TO_TEXT, TEXT_OP_TRIM,
+    };
+    let op = match instr {
+        Instruction::CloneTyped { dst, src, type_ref: TypeRef::Concrete(TypeId::TEXT) } => {
+            return Some((TEXT_OP_CLONE, *dst, *src, None));
+        }
+        Instruction::Concat { dst, a, b } => return Some((TEXT_OP_CONCAT, *dst, *a, Some(*b))),
+        Instruction::TextExtended { sub_op, operands } => decode_runtime_text_op(*sub_op, operands)?,
+        _ => return None,
+    };
+    Some(match op {
+        RuntimeTextOp::Trim { dst, text, mode } => (TEXT_OP_TRIM, dst, text, Some(mode)),
+        RuntimeTextOp::HasPrefix { dst, text, prefix } => (TEXT_OP_HAS_PREFIX, dst, text, Some(prefix)),
+        RuntimeTextOp::HasSuffix { dst, text, suffix } => (TEXT_OP_HAS_SUFFIX, dst, text, Some(suffix)),
+        RuntimeTextOp::Eq { dst, lhs, rhs } => (TEXT_OP_EQ, dst, lhs, Some(rhs)),
+        RuntimeTextOp::IntToText { dst, src } => (TEXT_OP_INT_TO_TEXT, dst, src, None),
+        RuntimeTextOp::ByteLen { dst, text } => (TEXT_OP_BYTE_LEN, dst, text, None),
+    })
 }
 
 /// True iff `item` lowers via a `JitRuntimeBridge` callout (flushing dirty
@@ -115,7 +146,9 @@ pub(crate) fn is_runtime_bridge_item(item: &VerifiedInstruction) -> bool {
         Instruction::TextExtended { sub_op, operands } => {
             decode_runtime_text_op(*sub_op, operands).is_some()
         }
+        Instruction::Concat { .. } => true,
         Instruction::LoadK { .. } => item.const_bits.is_none(),
+        Instruction::CloneTyped { type_ref: TypeRef::Concrete(TypeId::TEXT), .. } => true,
         Instruction::DropTyped {
             src,
             type_ref: TypeRef::Concrete(id),
@@ -575,6 +608,10 @@ pub(crate) fn instr_uses_defs(
                         on_use(rhs.0);
                         on_def(dst.0);
                     }
+                    RuntimeTextOp::IntToText { dst, src } => {
+                        on_use(src.0);
+                        on_def(dst.0);
+                    }
                     RuntimeTextOp::ByteLen { dst, text } => {
                         on_use(text.0);
                         on_def(dst.0);
@@ -629,7 +666,8 @@ pub(crate) fn instr_uses_defs(
         | Instruction::LoadFalse { dst } => {
             on_def(dst.0);
         }
-        Instruction::BinaryI { dst, a, b, .. }
+        Instruction::Concat { dst, a, b }
+        | Instruction::BinaryI { dst, a, b, .. }
         | Instruction::BinaryF { dst, a, b, .. }
         | Instruction::CmpI { dst, a, b, .. }
         | Instruction::CmpF { dst, a, b, .. } => {
@@ -1000,6 +1038,11 @@ pub(crate) fn compute_loop_reg_plan(
                     disq!(src.0);
                 }
             }
+            Instruction::Concat { dst, a, b } => {
+                disq!(a.0);
+                disq!(b.0);
+                disq!(dst.0);
+            }
             Instruction::TextExtended { sub_op, operands } => {
                 if let Some(op) = decode_runtime_text_op(*sub_op, operands) {
                     match op {
@@ -1022,6 +1065,10 @@ pub(crate) fn compute_loop_reg_plan(
                             disq!(lhs.0);
                             disq!(rhs.0);
                             def_int!(dst.0, true);
+                        }
+                        RuntimeTextOp::IntToText { dst, src } => {
+                            use_int!(src.0);
+                            disq!(dst.0);
                         }
                         RuntimeTextOp::ByteLen { dst, text } => {
                             disq!(text.0);
@@ -1452,6 +1499,7 @@ pub(crate) fn instr_unconditional_def(item: &VerifiedInstruction) -> Option<u16>
         | Instruction::Len { dst, .. }
         | Instruction::GetE { dst, .. }
         | Instruction::GetF { dst, .. }
+        | Instruction::Concat { dst, .. }
         | Instruction::Call { dst, .. } => Some(dst.0),
         Instruction::MathExtended { sub_op, operands } => {
             decode_pure_unary_math_f64(*sub_op, operands).map(|(_, dst, _)| dst.0)
@@ -1717,7 +1765,11 @@ pub(crate) fn find_fused_branch_target(
         }
         match &region.instructions[j].instr {
             Instruction::Nop => j += 1,
-            Instruction::DropTyped { src, .. } if src.0 != dst => j += 1,
+            Instruction::DropTyped { src, .. }
+                if src.0 != dst && !is_runtime_bridge_item(&region.instructions[j]) =>
+            {
+                j += 1;
+            }
             Instruction::JmpNot { cond, .. } if cond.0 == dst => {
                 let (_, _, is_backedge) = region.instructions[j].branch_target?;
                 return (!is_backedge).then_some((j, true));
@@ -2409,6 +2461,11 @@ pub(crate) fn try_match_diamond(
     let mut live_out: Option<u16> = None;
     let join_kinds = &region.instructions[join_idx].in_slot_kinds;
     for k in then_range.clone().chain(else_range.clone()) {
+        // Branchless selection cannot speculate ownership or suppress a
+        // throwing call, even when the resulting slot is dead at the join.
+        if is_runtime_bridge_item(&region.instructions[k]) {
+            return None;
+        }
         let mut too_many = false;
         instr_uses_defs(
             &region.instructions[k],

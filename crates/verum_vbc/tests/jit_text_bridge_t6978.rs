@@ -1,7 +1,7 @@
 //! T6978 verification suite: extending `JitRuntimeBridge` with `TaggedValue`
 //! slots, `List<Text>` (`ArrayElemKind::TaggedValue`) views, `LoadK(String)`
 //! (inline `SmallString` + cached heap `MODULE_LITERAL`), checked `TextExtended`
-//! (`Trim`, `HasPrefix`, `HasSuffix`, `Eq`, `ByteLen`), `DropTyped(Text)`
+//! (`Trim`, `HasPrefix`, `HasSuffix`, `Eq`, `ByteLen`, `IntToText`), `DropTyped(Text)`
 //! (inline `SmallString`/`Unit` fast-path + canonical heap release), and
 //! `TryBegin`/`TryEnd` inside native OSR loops on AArch64 and x86_64
 //! (SysV AMD64 & Microsoft Win64).
@@ -348,6 +348,31 @@ fn outline_loop_shape_runs_natively_cross_arch_matches_tier0_and_zero_leaks() {
     }
 }
 
+fn alloc_bad_list(interp: &mut verum_vbc::interpreter::Interpreter) -> Value {
+    let backing = interp
+        .state
+        .heap
+        .alloc(TypeId::ARRAY, std::mem::size_of::<Value>())
+        .unwrap();
+    let hdr = interp
+        .state
+        .heap
+        .alloc(TypeId::LIST, 3 * std::mem::size_of::<i64>())
+        .unwrap();
+    // SAFETY: one initialized Value in the backing and three in the List descriptor.
+    unsafe {
+        *(backing.data_ptr() as *mut Value) = Value::from_i64(42);
+        let h = hdr.data_ptr() as *mut Value;
+        *h.add(0) = Value::from_i64(1);
+        *h.add(1) = Value::from_i64(1);
+        *h.add(2) = Value::from_ptr(backing.as_ptr());
+    }
+    Value::from_ptr(hdr.as_ptr())
+}
+
+#[path = "interpreter/jit_text_clone_osr.rs"]
+mod clone_osr;
+
 #[test]
 fn negative_controls_wrong_type_try_unwind_and_cancel_match_tier0() {
     if !host_supports_native_jit() {
@@ -358,27 +383,6 @@ fn negative_controls_wrong_type_try_unwind_and_cancel_match_tier0() {
     // inside `TextExtended::Trim`, matching Tier-0 error parity identically.
     let (mut m, func_id) = build_outline_shape_module();
     let bytes = serialize_interpreter_cache(&mut m).expect("serialize");
-
-    let alloc_bad_list = |interp: &mut verum_vbc::interpreter::Interpreter| {
-        let backing = interp
-            .state
-            .heap
-            .alloc(TypeId::ARRAY, std::mem::size_of::<Value>())
-            .unwrap();
-        let hdr = interp
-            .state
-            .heap
-            .alloc(TypeId::LIST, 3 * std::mem::size_of::<i64>())
-            .unwrap();
-        unsafe {
-            *(backing.data_ptr() as *mut Value) = Value::from_i64(42);
-            let h = hdr.data_ptr() as *mut Value;
-            *h.add(0) = Value::from_i64(1);
-            *h.add(1) = Value::from_i64(1);
-            *h.add(2) = Value::from_ptr(backing.as_ptr());
-        }
-        Value::from_ptr(hdr.as_ptr())
-    };
 
     let mut t0 = instantiate(&bytes, false, 0);
     let b0 = alloc_bad_list(&mut t0);
@@ -682,5 +686,318 @@ fn unpopulated_text_cache_rejects_positive_zero_float_in_byte_len_and_eq() {
         );
         let stats = jit.state.baseline_jit().expect("jit").runtime_bridge_stats();
         assert_eq!(stats.errors, 1, "{label} must record exactly 1 BRIDGE_ERROR");
+    }
+}
+
+/// Render each turn and either drop the owner in native code or consume it
+/// via a Tier-0 Concat. The branch keeps the render off the mandatory exit.
+fn decimal_loop(expected: &str) -> (VbcModule, FunctionId, [u32; 18]) {
+    use verum_vbc::bytecode::decode_instruction;
+    use verum_vbc::instruction::UnaryIntOp;
+
+    let mut m = VbcModule::new("decimal".into());
+    let doubled = add_str_const(&mut m, &format!("{expected}{expected}"));
+    let drop_text = |src| I::DropTyped { src, type_ref: TypeRef::Concrete(TypeId::TEXT) };
+    let body = [
+        I::LoadSmallI { dst: Reg(2), value: 0 },
+        I::LoadSmallI { dst: Reg(3), value: 2 },
+        I::CmpI { op: CompareOp::Lt, dst: Reg(4), a: Reg(2), b: Reg(3) },
+        I::JmpNot { cond: Reg(4), offset: 8 }, // 3 -> 11
+        text_binary(TextSubOpcode::IntToText, Reg(5), Reg(0)),
+        I::JmpCmp { op: CompareOp::Ne, a: Reg(2), b: Reg(1), offset: 3 }, // 5 -> 8
+        I::Concat { dst: Reg(6), a: Reg(5), b: Reg(5) },
+        I::Jmp { offset: 5 }, // 7 -> 12
+        drop_text(Reg(5)),
+        I::UnaryI { op: UnaryIntOp::Inc, dst: Reg(2), src: Reg(2) },
+        I::Jmp { offset: -8 }, // 10 -> 2
+        I::Ret { value: Reg(4) },
+        drop_text(Reg(5)),
+        I::LoadK { dst: Reg(7), const_id: doubled },
+        text_ternary(TextSubOpcode::Eq, Reg(4), Reg(6), Reg(7)),
+        drop_text(Reg(6)),
+        drop_text(Reg(7)),
+        I::Ret { value: Reg(4) },
+    ];
+    let mut f = FunctionDescriptor::new(m.intern_string("render"));
+    f.id = FunctionId(0);
+    for name in ["input", "cold_at"] {
+        f.params.push(ParamDescriptor {
+            name: m.intern_string(name),
+            type_ref: TypeRef::Concrete(TypeId::INT),
+            ..Default::default()
+        });
+    }
+    f.register_count = 8;
+    f.return_type = TypeRef::Concrete(TypeId::BOOL);
+    f.bytecode_length = encode_instructions_with_fixup(&body, &mut m.bytecode) as u32;
+    let id = m.add_function(f);
+    m.header.function_table_count = 1;
+    m.typed_facts = TypedExecutionFacts::derive_for_module(&m);
+    let mut offset = 0;
+    let pcs = body.map(|_| {
+        let pc = offset as u32;
+        decode_instruction(&m.bytecode, &mut offset).unwrap();
+        pc
+    });
+    (m, id, pcs)
+}
+
+#[test]
+fn decimal_word_reaches_both_resume_and_native_drop_without_reboxing() {
+    use verum_vbc::jit::verify::ScalarSlotKind;
+    use verum_vbc::value::ValueTableUsage;
+
+    // A valid integer can have the same *unboxed* bits as a register reference.
+    let patterned = Value::cbgr_regref(1, 2, false).to_bits() as i64;
+    for word in [-99_999, -100_000, i64::MIN, patterned] {
+        let (mut m, id, pcs) = decimal_loop(&format!("{word}"));
+        let loops = verify_osr_loop_regions(&m, id, &m.typed_facts);
+        assert_eq!(loops.len(), 1);
+        let region = &loops[0].region;
+        let at = |i: usize| &region.instructions[region.pc_to_index[&pcs[i]]];
+        assert!(region.has_runtime_ops && !at(4).deopt_to_tier0);
+        assert_eq!(at(4).in_slot_kinds[0], ScalarSlotKind::Int);
+        assert!(at(6).deopt_to_tier0 && !at(8).deopt_to_tier0);
+        for pc in [5, 6, 8] {
+            assert_eq!(at(pc).in_slot_kinds[5], ScalarSlotKind::TaggedValue);
+        }
+        assert!(emit_aarch64(region).unwrap().deopt_pcs.contains(&pcs[6]));
+        for abi in [X86CallingConv::SysV, X86CallingConv::Win64] {
+            for metered in [false, true] {
+                assert!(emit_region_for_abi(region, metered, abi).deopt_pcs.contains(&pcs[6]));
+            }
+        }
+        if !host_supports_native_jit() {
+            continue;
+        }
+
+        let bytes = serialize_interpreter_cache(&mut m).unwrap();
+        for limit in [0, 10_000] {
+            let mut tier0 = instantiate(&bytes, false, limit);
+            let mut jit = instantiate(&bytes, true, limit);
+            let input = Value::from_i64(word);
+            let entries = || ValueTableUsage::current_thread().boxed_i64.entries;
+            let before = entries();
+            let mut retained = None;
+            let mut clean = 0;
+            let mut deopt = 0;
+            for trigger in [0, 2, 1, 0] {
+                let args = [input, Value::from_i64(trigger)];
+                let expected = tier0.execute_function_with_args(id, &args).unwrap();
+                assert_eq!(expected, Value::from_bool(trigger < 2));
+                let prior = jit.state.baseline_jit()
+                    .map(|cache| cache.runtime_bridge_stats())
+                    .unwrap_or_default();
+                assert_eq!(jit.execute_function_with_args(id, &args).unwrap(), expected);
+                let cache = jit.state.baseline_jit().unwrap();
+                let after = cache.runtime_bridge_stats();
+                // The first cold arm executes exactly one native conversion
+                // before Tier 0 receives and consumes the owner.
+                if trigger == 0 {
+                    assert_eq!(after.runtime_calls, prior.runtime_calls + 1);
+                }
+                if trigger < 2 {
+                    deopt += 1;
+                } else {
+                    clean += 1;
+                }
+                let exits = cache.live_frame_exits();
+                assert_eq!((exits.returned, exits.deoptimized), (clean, deopt));
+                assert!(after.native_continuations > prior.native_continuations);
+                assert_eq!((after.reentries, after.errors), (0, 0));
+                assert_eq!(entries(), before);
+                if limit != 0 {
+                    assert_eq!(jit.state.global_instruction_count, tier0.state.global_instruction_count);
+                }
+                let held = (jit.state.heap.object_count(), jit.state.heap.allocated());
+                // The first cold arm also initializes the module literal.
+                assert_eq!(*retained.get_or_insert(held), held);
+            }
+        }
+    }
+}
+
+#[test]
+fn decimal_budget_and_full_width_fallback_preserve_the_guest_value() {
+    use verum_vbc::interpreter::InterpreterError;
+
+    let (mut m, id, pcs) = decimal_loop(&format!("{}", i128::MIN));
+    let bytes = serialize_interpreter_cache(&mut m).unwrap();
+    for native in [false, true] {
+        if native && !host_supports_native_jit() {
+            continue;
+        }
+        // A boxed i128 must reach the ordinary width-aware handler intact.
+        let mut vm = instantiate(&bytes, native, 0);
+        let args = [Value::from_i128(i128::MIN), Value::from_i64(0)];
+        assert_eq!(vm.execute_function_with_args(id, &args).unwrap(), Value::from_bool(true));
+        if native {
+            assert_eq!(vm.state.baseline_jit().unwrap().runtime_bridge_stats().runtime_calls, 0);
+        }
+        for limit in [4, 5] {
+            let mut stopped = instantiate(&bytes, native, limit);
+            let before = stopped.state.heap.object_count();
+            let args = [Value::from_i64(-100_000), Value::from_i64(0)];
+            let err = stopped.execute_function_with_args(id, &args).unwrap_err();
+            assert!(matches!(err, InterpreterError::InstructionLimitExceeded { count, limit: cap }
+                if cap == limit && count == limit + 1));
+            let state = &stopped.state;
+            assert_eq!(state.call_stack.current().unwrap().pc, pcs[limit as usize]);
+            assert_eq!(state.heap.object_count(), before + usize::from(limit == 5));
+            assert_eq!(state.get_reg(Reg(0)), args[0]);
+            if limit == 5 {
+                let owner = state.get_reg(Reg(5));
+                assert!(owner.is_regular_ptr() && state.heap.contains(owner.as_ptr()));
+            }
+        }
+    }
+}
+
+fn concat_graph(expected: &str, suffix: TypeId, method: bool) -> (VbcModule, FunctionId, [u32; 22]) {
+    use verum_vbc::bytecode::decode_instruction;
+    use verum_vbc::instruction::{RegRange, UnaryIntOp};
+
+    let mut m = VbcModule::new("direct_text".into());
+    let separator = add_str_const(&mut m, ":");
+    let output = add_str_const(&mut m, expected);
+    let drop_text = |src| I::DropTyped { src, type_ref: TypeRef::Concrete(TypeId::TEXT) };
+    let mut body = [
+        I::LoadSmallI { dst: Reg(2), value: 0 },
+        I::LoadSmallI { dst: Reg(3), value: 2 },
+        I::CmpI { op: CompareOp::Lt, dst: Reg(4), a: Reg(2), b: Reg(3) },
+        I::JmpNot { cond: Reg(4), offset: 16 }, // 3 -> 19
+        I::Nop,
+        text_binary(TextSubOpcode::IntToText, Reg(5), Reg(0)),
+        I::LoadK { dst: Reg(6), const_id: separator },
+        I::Concat { dst: Reg(7), a: Reg(5), b: Reg(6) },
+        drop_text(Reg(5)),
+        drop_text(Reg(6)),
+        I::Concat { dst: Reg(6), a: Reg(7), b: Reg(1) },
+        drop_text(Reg(7)),
+        I::LoadK { dst: Reg(7), const_id: output },
+        text_ternary(TextSubOpcode::Eq, Reg(4), Reg(6), Reg(7)),
+        drop_text(Reg(7)),
+        drop_text(Reg(6)),
+        I::JmpNot { cond: Reg(4), offset: 5 }, // 16 -> 21
+        I::UnaryI { op: UnaryIntOp::Inc, dst: Reg(2), src: Reg(2) },
+        I::Jmp { offset: -16 }, // 18 -> 2
+        I::LoadTrue { dst: Reg(4) },
+        I::Ret { value: Reg(4) },
+        I::Ret { value: Reg(4) },
+    ];
+    if method {
+        // Static admission only. One path can still reach the backedge
+        // without crossing a method call and its implicit receiver loan.
+        body[4] = I::JmpCmp { op: CompareOp::Ne, a: Reg(2), b: Reg(0), offset: 13 };
+        body[12] = I::Mov { dst: Reg(8), src: Reg(6) };
+        body[13] = I::RefLocal { dst: Reg(7), src: Reg(1) };
+        body[14] = I::SetCallWitness { type_args: vec![TypeRef::Concrete(TypeId::TEXT)] };
+        body[15] = I::CallM {
+            dst: Reg(6), receiver: Reg(7), method_id: 0,
+            args: RegRange { start: Reg(8), count: 1 },
+        };
+    }
+    // Bare join/2 is dispatched by the runtime. This test needs a
+    // normal function whose bytecode can actually be selected.
+    let mut f = FunctionDescriptor::new(m.intern_string("render_pair"));
+    f.id = FunctionId(0);
+    for (name, ty) in [("value", TypeId::INT), ("suffix", suffix)] {
+        f.params.push(ParamDescriptor {
+            name: m.intern_string(name),
+            type_ref: TypeRef::Concrete(ty),
+            ..Default::default()
+        });
+    }
+    f.register_count = 9;
+    f.return_type = TypeRef::Concrete(TypeId::BOOL);
+    f.bytecode_length = encode_instructions_with_fixup(&body, &mut m.bytecode) as u32;
+    let id = m.add_function(f);
+    m.header.function_table_count = 1;
+    m.typed_facts = TypedExecutionFacts::derive_for_module(&m);
+    let mut offset = 0;
+    let pcs = body.map(|_| {
+        let pc = offset as u32;
+        decode_instruction(&m.bytecode, &mut offset).unwrap();
+        pc
+    });
+    (m, id, pcs)
+}
+
+#[test]
+fn concat_keeps_method_loan_and_display_outside_the_native_prefix() {
+    let (m, id, pcs) = concat_graph("", TypeId::TEXT, true);
+    let loops = verify_osr_loop_regions(&m, id, &m.typed_facts);
+    assert_eq!(loops.len(), 1);
+    let region = &loops[0].region;
+    let at = |i: usize| &region.instructions[region.pc_to_index[&pcs[i]]];
+    assert!(!at(4).deopt_to_tier0 && !at(17).deopt_to_tier0);
+    assert!(at(5).deopt_to_tier0);
+    assert!(!region.has_runtime_ops);
+    for pc in [7, 10, 13, 14, 15] {
+        assert!(at(pc).deopt_to_tier0);
+    }
+}
+
+#[test]
+fn concat_direct_or_display_fallback_preserves_owners_and_charges() {
+    use verum_vbc::jit::verify::ScalarSlotKind;
+    for (word, suffix, ty, text, indirect) in [
+        (8, Value::from_small_string("x").unwrap(), TypeId::TEXT, "8:x", false),
+        (-100_000, Value::from_small_string("Å").unwrap(), TypeId::TEXT, "-100000:Å", false),
+        (-100_000, Value::from_i64(42), TypeId::INT, "-100000:42", true),
+    ] {
+        let (mut m, id, pcs) = concat_graph(text, ty, false);
+        let loops = verify_osr_loop_regions(&m, id, &m.typed_facts);
+        assert_eq!(loops.len(), 1);
+        let region = &loops[0].region;
+        assert!(region.has_runtime_ops);
+        for pc in [7, 10] {
+            let item = &region.instructions[region.pc_to_index[&pcs[pc]]];
+            let I::Concat { a, b, .. } = &item.instr else { panic!("missing Concat") };
+            assert!(!item.deopt_to_tier0);
+            assert_eq!(item.in_slot_kinds[usize::from(a.0)], ScalarSlotKind::TaggedValue);
+            assert_eq!(item.in_slot_kinds[usize::from(b.0)], ScalarSlotKind::TaggedValue);
+        }
+        for emitted in [
+            emit_aarch64(region).unwrap(),
+            emit_region_for_abi(region, false, X86CallingConv::SysV),
+            emit_region_for_abi(region, true, X86CallingConv::Win64),
+        ] {
+            for pc in [7, 10] {
+                assert!(emitted.deopt_pcs.contains(&pcs[pc]));
+            }
+        }
+        if !host_supports_native_jit() {
+            continue;
+        }
+        let bytes = serialize_interpreter_cache(&mut m).unwrap();
+        for limit in [0, 10_000] {
+            let mut tier0 = instantiate(&bytes, false, limit);
+            let mut jit = instantiate(&bytes, true, limit);
+            let args = [Value::from_i64(word), suffix];
+            let mut retained = None;
+            for round in 1..=3u64 {
+                let expected = tier0.execute_function_with_args(id, &args).unwrap();
+                assert_eq!(expected, Value::from_bool(true));
+                assert_eq!(jit.execute_function_with_args(id, &args).unwrap(), expected);
+                let cache = jit.state.baseline_jit().unwrap();
+                let exits = cache.live_frame_exits();
+                let stats = cache.runtime_bridge_stats();
+                let fallbacks = if indirect { 2 * round } else { 0 };
+                assert_eq!((exits.returned, exits.deoptimized), (round, fallbacks));
+                assert_eq!((stats.reentries, stats.errors), (fallbacks, 0));
+                assert!(stats.native_continuations >= round * if indirect { 4 } else { 6 });
+                if limit != 0 {
+                    assert_eq!(jit.state.global_instruction_count, tier0.state.global_instruction_count);
+                }
+                let heap = |vm: &verum_vbc::interpreter::Interpreter| {
+                    let h = &vm.state.heap;
+                    (h.object_count(), h.allocated(), h.stats().total_allocs, h.stats().total_frees)
+                };
+                let held = heap(&jit);
+                assert_eq!(held, heap(&tier0));
+                assert_eq!(*retained.get_or_insert((held.0, held.1)), (held.0, held.1));
+            }
+        }
     }
 }

@@ -302,6 +302,14 @@ fn text(
     }
     let storage = super::text_storage::TextStorage::checked(state, source)
         .map_err(preparation_error)?;
+    text_storage_operation(state, storage, budget)
+}
+
+fn text_storage_operation(
+    state: &InterpreterState,
+    storage: super::text_storage::TextStorage,
+    budget: &mut Budget,
+) -> InterpreterResult<(Operation, usize)> {
     let len = storage.readable_prefix(state).map_err(preparation_error)?;
     let data = storage.data;
     // Capacity is a reservation, not Text's value. Like its declared Clone,
@@ -1216,15 +1224,59 @@ pub(super) fn copy_byte_list(state: &mut InterpreterState, source: Value) -> Int
 fn copy_text(state: &mut InterpreterState, source: Value, limits: CopyLimits)
     -> InterpreterResult<Value>
 {
+    copy_text_root(state, limits, |state, budget| text(state, source, budget))
+        .map(|(value, _)| value)
+}
+
+// Both entrants charge exactly one root and use the same allocation journal.
+// Report the declared payload charge, including a separate buffer if present.
+#[inline]
+fn copy_text_root(
+    state: &mut InterpreterState,
+    limits: CopyLimits,
+    prepare: impl FnOnce(&InterpreterState, &mut Budget) -> InterpreterResult<(Operation, usize)>,
+) -> InterpreterResult<(Value, u64)> {
     let mut budget = Budget::new(limits);
     budget.step()?;
-    let (operation, allocations) = text(state, source, &mut budget)?;
+    let (operation, allocations) = prepare(state, &mut budget)?;
     if let Operation::Identity(value) = operation {
-        return Ok(value);
+        return Ok((value, 0));
     }
+    let bytes = (limits.max_allocation_bytes - budget.bytes) as u64;
     transact(state, allocations, |transaction, state| {
-        transaction.prepare(state, &operation).map(|output| output.value)
+        transaction.prepare(state, &operation).map(|output| (output.value, bytes))
     })
+}
+
+/// Only a verified concrete Text clone may use this entry. A refused carrier
+/// leaves PC and storage untouched. Once admitted, typed failures are final.
+/// The native caller publishes the sole output and must not retry this PC.
+pub(crate) fn try_runtime_clone_text(
+    state: &mut InterpreterState,
+    source: Value,
+    pc: u32,
+) -> Option<InterpreterResult<(Value, u64)>> {
+    if state.grad_recording || state.cbgr_diagnostics.is_some() {
+        return None;
+    }
+    let storage = if source.is_small_string() {
+        None
+    } else {
+        if state.heap.epoch() > u64::from(u16::MAX) {
+            return None;
+        }
+        let storage = super::text_storage::TextStorage::checked(state, source).ok()?;
+        if !storage.private_read(state) {
+            return None;
+        }
+        Some(storage)
+    };
+    let limits = state.config.typed_copy_limits;
+    state.call_stack.set_pc(pc);
+    Some(copy_text_root(state, limits, |state, budget| match storage {
+        Some(storage) => text_storage_operation(state, storage, budget),
+        None => Ok((Operation::Identity(source), 0)),
+    }))
 }
 
 fn execute_schedule(state: &mut InterpreterState, schedule: Schedule) -> InterpreterResult<List<Value>> {

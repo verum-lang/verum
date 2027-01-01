@@ -1,7 +1,7 @@
 //! Completed live OSR transitions in one JIT cache. These are exact counters,
 //! independent of the dispatch sampler's period and randomized selection.
 use super::{FunctionId, JitCache, LiveFrameExits};
-use verum_common::{Maybe, OrderedMap};
+use verum_common::{List, Maybe, OrderedMap};
 
 const MAX_ROWS: usize = 4096;
 
@@ -41,11 +41,55 @@ pub struct AdmissionSample {
     pub depth: Maybe<usize>,
     pub metered: bool,
     pub outcome: &'static str,
+    /// For scan_* details, the candidate header if one was identified.
+    pub header_pc: Maybe<u32>,
+    /// Original guest opcode associated with this decision, if available.
     pub pc: Maybe<u32>,
     pub attempts: u64,
 }
 
-type AdmissionKey = (u32, Maybe<usize>, bool, &'static str, Maybe<u32>);
+type AdmissionKey = (u32, Maybe<usize>, bool, &'static str, Maybe<u32>, Maybe<u32>);
+type Failure = (Maybe<u32>, &'static str, Maybe<u32>);
+
+// A resolver can compile another slot. Accumulate the bounded details
+// locally, then merge them into the image after the resolver returns.
+#[derive(Default)]
+pub(super) struct LoopScan {
+    rows: List<Failure>,
+    lost: u64,
+    pending: Maybe<Failure>,
+}
+
+impl LoopScan {
+    pub(super) fn note(&mut self, header: Maybe<u32>, why: &'static str, pc: Maybe<u32>) {
+        if self.rows.len() < 64 {
+            self.rows.push((header, why, pc));
+        } else {
+            self.lost = self.lost.saturating_add(1);
+        }
+    }
+
+    // Early continuations reject the current interval at its last stage.
+    // A successful interval clears pending before beginning the next one.
+    pub(super) fn begin(&mut self, header: u32) {
+        self.pending = Some((Some(header), "scan_control_flow", None));
+    }
+
+    pub(super) fn stage(&mut self, why: &'static str, pc: Maybe<u32>) {
+        if let Some(row) = &mut self.pending {
+            row.1 = why;
+            row.2 = pc;
+        }
+    }
+
+    pub(super) fn finish(&mut self, accepted: bool) {
+        if let Some((header, why, pc)) = self.pending.take()
+            && !accepted
+        {
+            self.note(header, why, pc);
+        }
+    }
+}
 
 /// Retain the first 4096 distinct sites. Later sites contribute to the
 /// unattributed counts without evicting or merging any retained site.
@@ -110,7 +154,17 @@ impl OsrSamples {
         outcome: &'static str,
         pc: Maybe<u32>,
     ) {
-        let key = (id.0, depth, metered, outcome, pc);
+        self.add_admission((id.0, depth, metered, outcome, None, pc));
+    }
+
+    pub(super) fn record_scan(&mut self, id: FunctionId, metered: bool, scan: LoopScan) {
+        self.admission_losses = self.admission_losses.saturating_add(scan.lost);
+        for (header, why, pc) in scan.rows {
+            self.add_admission((id.0, None, metered, why, header, pc));
+        }
+    }
+
+    fn add_admission(&mut self, key: AdmissionKey) {
         let count = if self.admissions.len() < MAX_ROWS {
             self.admissions.entry(key).or_default()
         } else {
@@ -150,11 +204,12 @@ impl OsrSamples {
         self.admissions
             .iter()
             .map(
-                |(&(id, depth, metered, outcome, pc), &attempts)| AdmissionSample {
+                |(&(id, depth, metered, outcome, header_pc, pc), &attempts)| AdmissionSample {
                     function_id: FunctionId(id),
                     depth,
                     metered,
                     outcome,
+                    header_pc,
                     pc,
                     attempts,
                 },

@@ -708,3 +708,76 @@ fn distinct_guard_pcs_share_identical_recovery_programs_but_not_different_source
         );
     }
 }
+
+#[test]
+fn decimal_bridge_checks_the_retired_prefix_before_any_allocation() {
+    use crate::interpreter::dispatch_table::handlers::cbgr::drop_typed_text;
+    use super::runtime_bridge::{
+        BRIDGE_DEOPT_AT_PC, BRIDGE_OK, JitRuntimeContext, TEXT_OP_INT_TO_TEXT, jit_rt_text_op,
+        pack_pc_meta,
+    };
+
+    let mut state = InterpreterState::new(Arc::new(VbcModule::new("budget".into())));
+    state.call_stack.push_frame(FunctionId(0), 1, 0, Reg(0)).unwrap();
+    state.registers.push_frame(1);
+    state.set_reg(Reg(0), Value::from_i64(-100_000));
+    let before = state.heap.stats().total_allocs;
+    let meta = pack_pc_meta(u16::from(TEXT_OP_INT_TO_TEXT), 17);
+    for retired in [4u64, 3] {
+        let mut bridge = JitRuntimeContext::new(&mut state, 0, &mut [], &[], 12, 8, true, None);
+        bridge.retired_ptr = &retired;
+        bridge.out_value = 91;
+        // SAFETY: The state, context and retired count remain live and exclusively
+        // accessible through this synchronous call. There are no native views.
+        let status = unsafe { jit_rt_text_op(&mut bridge, meta, -100_000, 0) };
+        assert_eq!(state.get_reg(Reg(0)).try_as_i64(), Some(-100_000));
+        if retired == 4 {
+            assert_eq!((status, bridge.out_value), (BRIDGE_DEOPT_AT_PC, 91));
+            assert_eq!((bridge.stats.reentries, bridge.stats.runtime_calls), (1, 0));
+            assert_eq!(state.heap.stats().total_allocs, before);
+        } else {
+            assert_eq!(status, BRIDGE_OK);
+            assert_eq!(bridge.stats.native_continuations, 1);
+            assert_eq!(state.heap.stats().total_allocs, before + 1);
+            let owner = Value::from_bits(bridge.out_value as u64);
+            assert!(owner.is_regular_ptr() && state.heap.contains(owner.as_ptr()));
+            state.set_reg(Reg(0), owner);
+            drop_typed_text(&mut state, Reg(0)).unwrap();
+            assert!(state.get_reg(Reg(0)).is_unit());
+            assert!(!state.heap.contains(owner.as_ptr()));
+        }
+    }
+}
+
+#[test]
+fn decimal_envelope_and_mandatory_side_exit_do_not_speculate() {
+    use crate::instruction::TextSubOpcode;
+    let op = TextSubOpcode::IntToText as u8;
+    assert!(backend::decode_runtime_text_op(op, &[3]).is_none());
+    assert!(backend::decode_runtime_text_op(op, &[3, 0, 1]).is_none());
+    assert!(backend::decode_runtime_text_op(op, &[3, 0]).is_some());
+
+    let code = [
+        I::LoadI { dst: Reg(0), value: 1_000_000 },
+        I::LoadI { dst: Reg(1), value: 1_000_002 },
+        I::LoadI { dst: Reg(2), value: 1_000_001 },
+        I::JmpCmp { op: CompareOp::Ge, a: Reg(0), b: Reg(1), offset: 7 }, // 3 -> 10
+        I::JmpCmp { op: CompareOp::Ne, a: Reg(0), b: Reg(2), offset: 4 }, // 4 -> 8
+        I::TextExtended { sub_op: op, operands: vec![3, 0] },
+        I::Concat { dst: Reg(2), a: Reg(3), b: Reg(3) },
+        I::Jmp { offset: 4 }, // 7 -> 11
+        I::UnaryI { op: UnaryIntOp::Inc, dst: Reg(0), src: Reg(0) },
+        I::Jmp { offset: -6 }, // 9 -> 3
+        I::Ret { value: Reg(0) },
+        I::DropTyped { src: Reg(2), type_ref: TypeRef::Concrete(TypeId::TEXT) },
+        I::DropTyped { src: Reg(3), type_ref: TypeRef::Concrete(TypeId::TEXT) },
+        I::Ret { value: Reg(0) },
+    ];
+    let loops = regions(VbcModule::new("mandatory".into()), &code);
+    assert_eq!(loops.len(), 1);
+    let region = &loops[0].region;
+    let render = &region.instructions[2];
+    assert!(matches!(render.instr, I::TextExtended { .. }));
+    assert!(render.deopt_to_tier0);
+    assert!(!region.has_runtime_ops);
+}

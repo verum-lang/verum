@@ -770,7 +770,10 @@ fn admission_profile_separates_failed_bodies_osr_and_live_probes() {
             cache
                 .osr_samples()
                 .admissions()
-                .find(|r| r.function_id == ENTRY && r.depth == depth && r.metered == metered)
+                .find(|r| {
+                    r.function_id == ENTRY && r.depth == depth && r.metered == metered
+                        && !r.outcome.starts_with("scan_")
+                })
                 .unwrap()
         };
         let refusal = row(Some(0));
@@ -782,8 +785,93 @@ fn admission_profile_separates_failed_bodies_osr_and_live_probes() {
         assert_eq!(scan.attempts, 1);
     }
     let samples = cache.osr_samples();
-    assert_eq!(samples.admissions().count(), 4);
+    assert_eq!(samples.admissions().count(), 6);
+    assert_eq!(
+        samples.admissions().filter(|r| {
+            r.outcome == "scan_no_backedge" && r.header_pc.is_none()
+                && r.pc.is_none() && r.attempts == 1
+        }).count(),
+        2
+    );
     assert_eq!(samples.admission_losses(), 0);
     assert_eq!(samples.rows().count(), 0);
     assert_eq!(cache.live_frame_exits(), LiveFrameExits::default());
+}
+
+#[cfg(feature = "dispatch_samples")]
+#[test]
+fn osr_scan_distinguishes_header_barrier_call_and_reachable_bypass() {
+    use crate::{bytecode::decode_instruction, instruction::RegRange};
+    for (has_header, bypass, op, expected) in [
+        (false, false, I::Nop, "scan_no_header"),
+        (true, false, I::DebugPrint { value: Reg(0) }, "scan_unsupported_instruction"),
+        (true, false, I::Call {
+            dst: Reg(2), func_id: 1, args: RegRange::new(Reg(0), 0),
+        }, "scan_unresolved_call"),
+        (true, true, I::DebugPrint { value: Reg(0) }, ""),
+    ] {
+        let mut module = VbcModule::new("scan".into());
+        let jump = |offset| I::JmpCmp {
+            op: CompareOp::Ge, a: Reg(0), b: Reg(1), offset,
+        };
+        let body = [
+            I::NewList { dst: Reg(2), capacity_hint: 0 },
+            I::LoadI { dst: Reg(0), value: 0 },
+            I::LoadI { dst: Reg(1), value: 4 },
+            if has_header { jump(5) } else { I::Nop },
+            if bypass {
+                I::JmpCmp { op: CompareOp::Lt, a: Reg(0), b: Reg(1), offset: 2 }
+            } else {
+                I::Nop
+            },
+            op,
+            I::UnaryI { op: UnaryIntOp::Inc, dst: Reg(0), src: Reg(0) },
+            I::Jmp { offset: -4 },
+            I::Ret { value: Reg(0) },
+        ];
+        // Metered mode permits a getter but cannot link this non-getter.
+        let leaf = [
+            I::Nop,
+            I::LoadI { dst: Reg(0), value: 1 },
+            I::Ret { value: Reg(0) },
+        ];
+        for (name, ops) in [("main", body.as_slice()), ("leaf", leaf.as_slice())] {
+            let mut f = FunctionDescriptor::new(module.intern_string(name));
+            f.id = FunctionId(module.functions.len() as u32);
+            f.register_count = 3;
+            f.return_type = TypeRef::Concrete(TypeId::INT);
+            f.bytecode_offset = module.bytecode.len() as u32;
+            f.bytecode_length = encode_instructions_with_fixup(ops, &mut module.bytecode) as u32;
+            module.add_function(f);
+        }
+        module.header.function_table_count = 2;
+        module.typed_facts = TypedExecutionFacts::derive_for_module(&module);
+        let m = Arc::new(module);
+        let mut off = 0;
+        let pcs = body.map(|_| {
+            let pc = off as u32;
+            decode_instruction(&m.bytecode, &mut off).unwrap();
+            pc
+        });
+        let mut cache = JitCache::new(&m, 2);
+        cache.select_metering(true);
+        assert!(cache.get_or_compile(&m, ENTRY).is_none());
+        for _ in 0..2 {
+            let entered = cache.get_or_compile_osr_loop(&m, ENTRY, pcs[3]).is_some();
+            assert_eq!(entered, bypass && host_supports_native_jit());
+        }
+        let mut scans = cache.osr_samples().admissions()
+            .filter(|row| row.outcome.starts_with("scan_"));
+        if !bypass {
+            let row = scans.next().unwrap();
+            assert_eq!(row.function_id, ENTRY);
+            assert!(row.metered);
+            assert_eq!(row.outcome, expected);
+            assert_eq!(row.attempts, 1);
+            assert_eq!(row.header_pc, has_header.then_some(pcs[3]));
+            assert_eq!(row.pc, Some(pcs[if has_header { 5 } else { 3 }]));
+        }
+        assert_eq!(scans.next(), None);
+        assert_eq!(cache.osr_samples().admission_losses(), 0);
+    }
 }

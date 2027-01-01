@@ -56,12 +56,19 @@ const ELEM_KIND_FLOAT: u8 = 1;
 const ELEM_KIND_BOOL: u8 = 2;
 const ELEM_KIND_UNIT: u8 = 3;
 
+/// Concrete Extended::CloneTyped<Text>, never a bitwise Move of a heap owner.
+/// Returns a separately droppable word in out_value. Native writeback and
+/// instruction retirement remain the caller's responsibility.
+pub(crate) const TEXT_OP_CLONE: u8 = 6;
+
 /// Runtime text sub-operation tags packed into `jit_rt_text_op`'s `packed_meta` (T6978).
 pub(crate) const TEXT_OP_TRIM: u8 = 0;
 pub(crate) const TEXT_OP_HAS_PREFIX: u8 = 1;
 pub(crate) const TEXT_OP_HAS_SUFFIX: u8 = 2;
 pub(crate) const TEXT_OP_EQ: u8 = 3;
 pub(crate) const TEXT_OP_BYTE_LEN: u8 = 4;
+pub(crate) const TEXT_OP_INT_TO_TEXT: u8 = 5;
+pub(crate) const TEXT_OP_CONCAT: u8 = 7;
 
 /// Per-cache telemetry for native JIT runtime bridge executions (T6963).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -552,10 +559,10 @@ pub(crate) unsafe extern "C" fn jit_rt_load_const(
 }
 
 /// Pure-Rust runtime bridge trampoline for checked `TextExtended` operations
-/// (`Trim`, `HasPrefix`, `HasSuffix`, `Eq`, `ByteLen`) (T6978).
+/// (`Trim`, `HasPrefix`, `HasSuffix`, `Eq`, `ByteLen`, `IntToText`).
 ///
 /// Delegates directly to canonical `text_storage::*` helpers and writes the
-/// resulting 64-bit word (raw `TaggedValue` bits for `Trim`, `0`/`1` `Bool`
+/// resulting 64-bit word (raw `TaggedValue` bits for `Trim` and `IntToText`, `0`/`1` `Bool`
 /// for predicates, `i64` length for `ByteLen`) into `ctx.out_value`.
 pub(crate) unsafe extern "C" fn jit_rt_text_op(
     ctx_ptr: *mut JitRuntimeContext,
@@ -579,10 +586,36 @@ pub(crate) unsafe extern "C" fn jit_rt_text_op(
     }
     let op_tag = (packed_meta & 0xFF) as u8;
     let vbc_pc = (packed_meta >> 32) as u32;
+    // IntToText consumes an unboxed signed word. Every bit pattern, including
+    // one matching a CBGR tag, has already passed the Int slot check.
     let a = Value::from_bits(arg_a as u64);
-    if a.is_cbgr_regref() {
+    if op_tag != TEXT_OP_INT_TO_TEXT && a.is_cbgr_regref() {
         ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
         return BRIDGE_DEOPT_AT_PC;
+    }
+    if op_tag == TEXT_OP_CONCAT {
+        let b = Value::from_bits(arg_b as u64);
+        if b.is_cbgr_regref() {
+            ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+            return BRIDGE_DEOPT_AT_PC;
+        }
+        // A TaggedValue is not proof of a direct, readable UTF-8 Text.
+        // Only the canonical direct path may allocate here. Formatting stays
+        // at this PC in Tier 0 with both operands and the destination intact.
+        let Some(rendered) = text_storage::try_runtime_concat(state, a, b).transpose() else {
+            ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+            return BRIDGE_DEOPT_AT_PC;
+        };
+        state.call_stack.set_pc(vbc_pc);
+        return match rendered {
+            Ok(owner) => {
+                ctx.out_value = owner.to_bits() as i64;
+                ctx.stats.runtime_calls = ctx.stats.runtime_calls.saturating_add(1);
+                ctx.stats.native_continuations = ctx.stats.native_continuations.saturating_add(1);
+                BRIDGE_OK
+            }
+            Err(err) => bridge_err(ctx, vbc_pc, Opcode::Concat, err),
+        };
     }
     if matches!(op_tag, TEXT_OP_HAS_PREFIX | TEXT_OP_HAS_SUFFIX | TEXT_OP_EQ) {
         let b = Value::from_bits(arg_b as u64);
@@ -590,6 +623,27 @@ pub(crate) unsafe extern "C" fn jit_rt_text_op(
             ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
             return BRIDGE_DEOPT_AT_PC;
         }
+    }
+    if op_tag == TEXT_OP_CLONE {
+        // Cached slices confer no authority to copy. Preserve the source and
+        // its cache entry, and never publish the fresh owner into a guest
+        // register until the native call site has accepted BRIDGE_OK.
+        let Some(result) = crate::interpreter::dispatch_table::handlers::try_runtime_clone_text(
+            state, a, vbc_pc,
+        ) else {
+            ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+            return BRIDGE_DEOPT_AT_PC;
+        };
+        return match result {
+            Ok((value, bytes)) => {
+                ctx.out_value = value.to_bits() as i64;
+                ctx.stats.allocated_bytes = ctx.stats.allocated_bytes.saturating_add(bytes);
+                ctx.stats.runtime_calls = ctx.stats.runtime_calls.saturating_add(1);
+                ctx.stats.native_continuations = ctx.stats.native_continuations.saturating_add(1);
+                BRIDGE_OK
+            }
+            Err(err) => bridge_err(ctx, vbc_pc, Opcode::Extended, err),
+        };
     }
     state.call_stack.set_pc(vbc_pc);
     let res: Result<i64, InterpreterError> = match op_tag {
@@ -654,6 +708,9 @@ pub(crate) unsafe extern "C" fn jit_rt_text_op(
             } else {
                 text_storage::eq_checked(state, a, b).map(i64::from)
             }
+        }
+        TEXT_OP_INT_TO_TEXT => {
+            text_storage::decimal_text(state, arg_a).map(|v| v.to_bits() as i64)
         }
         TEXT_OP_BYTE_LEN => {
             let mut sa = [0u8; 6];
@@ -862,3 +919,7 @@ pub(crate) unsafe extern "C" fn jit_rt_try_end(
         Err(err) => bridge_err(ctx, vbc_pc, Opcode::TryEnd, err),
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/interpreter/jit_text_clone.rs"]
+mod clone_tests;

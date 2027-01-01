@@ -204,6 +204,7 @@ pub(super) mod envelope;
 pub(super) mod extended;
 mod retain_copy;
 mod copy_typed;
+pub(crate) use copy_typed::try_runtime_clone_text;
 pub(crate) mod text_storage;
 mod byte_span;
 pub(super) mod ffi_extended;
