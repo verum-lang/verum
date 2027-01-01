@@ -83,11 +83,16 @@ impl Case {
     }
 
     fn replay(&self) -> Result<Receipt<'_>, Rejection> {
+        let review = self.approved.prepare_entailment(&self.targets())?;
+        self.submit(|streams| review.replay(streams))
+    }
+
+    fn submit<T>(&self, check: impl FnOnce(&[Submission<'_>]) -> T) -> T {
         let bytes = self
             .packets
             .each_ref()
             .map(|p| serde_json::to_vec(p).unwrap());
-        self.approved.prepare_entailment(&self.targets())?.replay(&[
+        check(&[
             Submission {
                 target_sha256: self.pins[0].as_str(),
                 evidence: Some(&bytes[0]),
@@ -227,6 +232,216 @@ fn the_record_is_derived_from_checked_order_only() {
             }
         );
     }
+}
+
+#[test]
+fn equal_affine_goals_require_both_source_occurrences_on_each_arm() {
+    const FORMULA: &str = "result >= 0";
+    for (separator, second) in [(" && ", (0, 1)), ("\n    ensures ", (1, 0))] {
+        let floor = FLOOR.replace(FORMULA, &format!("{FORMULA}{separator}{FORMULA}"));
+        let source = format!("{SCORE}\n{floor}");
+        let file = FilePlan::prepare(&source, Scope::WholeFile).unwrap();
+        let selection = file.selections().nth(1).unwrap();
+        let plan = selection.plan();
+        let statement = branches::statement(selection).unwrap();
+        let goals = statement["goals"].as_array().unwrap();
+        assert_eq!(goals.len(), 4);
+        assert_ne!(goals[0]["id"], goals[2]["id"]);
+        for arm in 0..2 {
+            assert_eq!(goals[arm]["premises"], goals[arm + 2]["premises"]);
+            assert_eq!(goals[arm]["targets"], goals[arm + 2]["targets"]);
+        }
+
+        // The same proof works twice. Only the source occurrence changes.
+        let mut case = Case::with_floor(false, &floor);
+        let packet = case.packets[1]["records"].as_array_mut().unwrap();
+        packet.extend_from_within(..);
+        for row in &mut packet[2..] {
+            row["id"] = goals[2]["id"].clone();
+        }
+        let complete = packet.clone();
+        let review = case.approved.prepare_entailment(&case.targets()).unwrap();
+        let result = case.submit(|s| review.replay_detailed(s)).unwrap();
+        assert_eq!(
+            serde_json::to_value(&result).unwrap(),
+            serde_json::to_value(case.replay().unwrap()).unwrap()
+        );
+        assert_eq!(result.outcome, Outcome::Proved);
+        let rows = result.functions[1].receipt["records"].as_array().unwrap();
+        assert_eq!(rows.len(), 4);
+        let mut starts = source.match_indices(FORMULA);
+        for (i, (slot, component)) in [(0usize, 0usize), second].into_iter().enumerate() {
+            let leaf = &plan.ensures[slot].conjuncts[component];
+            let start = starts.next().unwrap().0;
+            assert_eq!(leaf.formula.span.start as usize, start);
+            assert_eq!(leaf.formula.span.end as usize, start + FORMULA.len());
+            for j in [2 * i, 2 * i + 1] {
+                assert_eq!(rows[j]["outcome"], ["unreachable", "proved"][j % 2]);
+                for row in [&goals[j], &rows[j]] {
+                    assert_eq!(row["slot"], slot);
+                    assert_eq!(row["component"], component);
+                    assert_eq!(row["id"], leaf.id.as_str());
+                    assert_eq!(row["arm"], ["then", "else"][j % 2]);
+                }
+            }
+        }
+
+        // Every proper subset, including empty. The first omitted position
+        // is the first zero bit of the mask in source order.
+        for mask in 0u8..15 {
+            let kept: List<_> = (0usize..4)
+                .filter(|i| mask & (1 << i) != 0)
+                .map(|i| &complete[i])
+                .collect();
+            case.packets[1]["records"] = json!(kept);
+            let error = case.submit(|s| review.replay_detailed(s)).unwrap_err();
+            assert_eq!(error.rejection, Rejection::BranchCount(1));
+            let gap = error.first_missing.unwrap();
+            let ordinal = mask.trailing_ones() as usize;
+            let (slot, component) = [(0, 0), second][ordinal / 2];
+            let leaf = &plan.ensures[slot].conjuncts[component];
+            assert_eq!((gap.function, gap.ordinal), (1, ordinal));
+            assert_eq!((gap.slot, gap.component), (slot, component));
+            assert_eq!(gap.id, leaf.id.as_str());
+            assert_eq!(gap.span, &leaf.formula.span);
+            assert_eq!(gap.arm, Some(["then", "else"][ordinal % 2]));
+        }
+
+        // The apparent gap after row zero is ambiguous if the rest of the
+        // submitted selectors are reordered, repeated or foreign.
+        for tail in [
+            json!([complete[0], complete[3], complete[2]]),
+            json!([complete[0], complete[2], complete[2]]),
+            json!([complete[0], complete[2], {"id":"other","arm":"else"}]),
+        ] {
+            case.packets[1]["records"] = tail;
+            let error = case.submit(|s| review.replay_detailed(s)).unwrap_err();
+            assert_eq!(error.rejection, Rejection::BranchCount(1));
+            assert_eq!(error.first_missing, None);
+        }
+
+        for (ordinal, other) in [(0, &complete[2..]), (2, &complete[..2])] {
+            // Losing a whole pair is a coverage failure. Replacing it with
+            // the other pair preserves the count but fails at the first ID.
+            case.packets[1]["records"] = json!(other);
+            assert_eq!(case.replay().unwrap_err(), Rejection::BranchCount(1));
+            case.packets[1]["records"] = json!([other[0], other[1], other[0], other[1]]);
+            assert_eq!(
+                case.replay().unwrap_err(),
+                Rejection::Selector {
+                    function: 1,
+                    ordinal,
+                }
+            );
+        }
+    }
+}
+
+#[test]
+fn only_a_pinned_ordered_subset_can_identify_a_missing_direct_row() {
+    let mut case = Case::new(false);
+    let review = case.approved.prepare_entailment(&case.targets()).unwrap();
+    let rows = case.packets[0]["records"].clone();
+    case.packets[0]["records"] = json!([rows[1]]);
+    let error = case.submit(|s| review.replay_detailed(s)).unwrap_err();
+    assert_eq!(error.rejection, Rejection::BranchCount(0));
+    let gap = error.first_missing.unwrap();
+    assert_eq!((gap.function, gap.ordinal), (0, 0));
+    assert_eq!((gap.slot, gap.component), (0, 0));
+    assert_eq!(gap.arm, None);
+    assert_eq!(rows[0]["id"], gap.id);
+
+    for (input, rejection) in [
+        (
+            json!([rows[1], rows[0]]),
+            Rejection::Selector {
+                function: 0,
+                ordinal: 0,
+            },
+        ),
+        (
+            json!([rows[0], rows[1], rows[1]]),
+            Rejection::BranchCount(0),
+        ),
+    ] {
+        case.packets[0]["records"] = input;
+        let error = case.submit(|s| review.replay_detailed(s)).unwrap_err();
+        assert_eq!(error.rejection, rejection);
+        assert_eq!(error.first_missing, None);
+    }
+    case.packets[0]["records"] = json!([rows[1]]);
+    case.packets[0]["statement_sha256"] = json!("other");
+    let error = case.submit(|s| review.replay_detailed(s)).unwrap_err();
+    assert_eq!(error.rejection, Rejection::Coverage(Failure::Target(0)));
+    assert_eq!(error.first_missing, None);
+}
+
+#[test]
+fn a_short_stream_never_outranks_pins_duplicate_selectors_or_byte_limits() {
+    let mut case = Case::new(false);
+    // Address preflight must still precede the first arithmetic witness.
+    case.packets[0]["records"][0]["inputs"] = json!([0]);
+    case.packets[1]["records"].as_array_mut().unwrap().remove(0);
+    let review = case.approved.prepare_entailment(&case.targets()).unwrap();
+    let first = serde_json::to_vec(&case.packets[0]).unwrap();
+    let inspect = |target: &str, tail: &[u8]| {
+        review
+            .replay_detailed(&[
+                Submission {
+                    target_sha256: case.pins[0].as_str(),
+                    evidence: Some(&first),
+                },
+                Submission {
+                    target_sha256: target,
+                    evidence: Some(tail),
+                },
+            ])
+            .unwrap_err()
+    };
+    let target = case.pins[1].as_str();
+    let packet = &case.packets[1];
+    let raw = packet.to_string();
+    for (key, duplicate) in [
+        (r#""records":"#, r#""record\u0073":[],"records":"#),
+        (r#""id":"#, r#""\u0069d":"other","id":"#),
+        (r#""arm":"#, r#""a\u0072m":"then","arm":"#),
+        (
+            r#""statement_sha256":"#,
+            r#""statement_sha25\u0036":"other","statement_sha256":"#,
+        ),
+    ] {
+        let changed = raw.replacen(key, duplicate, 1);
+        assert_ne!(changed, raw);
+        assert_eq!(&serde_json::from_str::<Value>(&changed).unwrap(), packet);
+        let error = inspect(target, changed.as_bytes());
+        assert_eq!(error.rejection, Rejection::Malformed(1));
+        assert_eq!(error.first_missing, None);
+    }
+
+    let mut changed = packet.clone();
+    changed["records"][0]["id"] = case.packets[0]["records"][0]["id"].clone();
+    for external in [true, false] {
+        let other = case.pins[0].as_str();
+        if !external {
+            changed["statement_sha256"] = json!(other);
+        }
+        let error = inspect(
+            if external { other } else { target },
+            &serde_json::to_vec(&changed).unwrap(),
+        );
+        assert_eq!(error.rejection, Rejection::Coverage(Failure::Target(1)));
+        assert_eq!(error.first_missing, None);
+    }
+
+    let mut bytes = raw.into_bytes();
+    bytes.resize(MAX_BYTES, b' ');
+    let error = inspect(target, &bytes);
+    assert_eq!(error.rejection, Rejection::BranchCount(1));
+    assert_eq!(error.first_missing.unwrap().arm, Some("then"));
+    bytes.push(b' ');
+    let error = inspect(target, &bytes);
+    assert_eq!(error.rejection, Rejection::Coverage(Failure::Limit));
+    assert_eq!(error.first_missing, None);
 }
 
 #[test]

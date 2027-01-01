@@ -183,6 +183,83 @@ fn counterexample_requires_a_fully_verified_tail() {
 }
 
 #[test]
+fn missing_first_or_last_goal_keeps_both_cli_outcomes_unknown() {
+    for bad in [false, true] {
+        let mut c = Case::new(bad);
+        let other = Case::new(!bad);
+        let owner = Approved::whole(&c.src, &c.whole).unwrap();
+        let review = owner
+            .prepare_entailment(&[
+                Required {
+                    declaration: "keep",
+                    profile: direct::PROFILE,
+                    statement_sha256: &c.targets[0],
+                },
+                Required {
+                    declaration: "floor_at_zero",
+                    profile: branches::PROFILE,
+                    statement_sha256: &c.targets[1],
+                },
+            ])
+            .unwrap();
+        let inspect = |case: &Case| {
+            let bytes = case
+                .packets
+                .each_ref()
+                .map(|x| serde_json::to_vec(x).unwrap());
+            let submitted = [0usize, 1].map(|i| Submission {
+                target_sha256: &case.targets[i],
+                evidence: Some(&bytes[i]),
+            });
+            review.replay_detailed(&submitted)
+        };
+        assert_eq!(
+            inspect(&c).unwrap().outcome,
+            if bad {
+                Outcome::Refuted
+            } else {
+                Outcome::Proved
+            }
+        );
+
+        // Dropping the last row leaves a genuine counterexample in the
+        // first function of the bad file. Neither file can yield a receipt.
+        for (i, ordinal, arm) in [(0usize, 0usize, None), (1, 1, Some("else"))] {
+            let saved = c.packets[i].clone();
+            let removed = c.packets[i]["records"]
+                .as_array_mut()
+                .unwrap()
+                .remove(ordinal);
+            let error = inspect(&c).unwrap_err();
+            assert_eq!(error.rejection, Rejection::BranchCount(i));
+            let gap = error.first_missing.unwrap();
+            assert_eq!((gap.function, gap.ordinal, gap.arm), (i, ordinal, arm));
+            assert_eq!(removed["id"], gap.id);
+
+            let cli = c.execute(&c.args()).unwrap_err();
+            assert_eq!(cli, reject(error.rejection));
+            assert_eq!(cli["outcome"], "unknown");
+            assert_eq!(cli["code"], "coverage");
+            assert!(cli.get("functions").is_none());
+
+            // A real statement for the other file takes precedence over
+            // the tempting gap, even when the second function is unchanged.
+            assert_ne!(c.targets[i], other.targets[i]);
+            c.packets[i]["statement_sha256"] = json!(other.targets[i]);
+            let mismatch = inspect(&c).unwrap_err();
+            assert_eq!(mismatch.rejection, Rejection::Coverage(Failure::Target(i)));
+            assert_eq!(mismatch.first_missing, None);
+            let cli = c.execute(&c.args()).unwrap_err();
+            assert_eq!(cli, reject(mismatch.rejection));
+            assert_eq!(cli["outcome"], "unknown");
+            assert_eq!(cli["code"], "statement_mismatch");
+            assert!(cli.get("functions").is_none());
+            c.packets[i] = saved;
+        }
+    }
+}
+
+#[test]
 fn evidence_addresses_distinguish_models_from_packet_errors() {
     for bad in [false, true] {
         let mut c = Case::new(bad);

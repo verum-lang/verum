@@ -58,6 +58,26 @@ impl From<Failure> for Rejection {
     }
 }
 
+/// An absent row in the approved statement. All fields come from the
+/// receiver's plan. Indices refer to the full inventory before any omissions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct MissingRecord<'a> {
+    pub function: usize,
+    pub ordinal: usize,
+    pub slot: usize,
+    pub component: usize,
+    pub id: &'a str,
+    pub arm: Maybe<&'a str>,
+    pub span: &'a crate::SourceSpan,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReplayDiagnostic<'a> {
+    pub rejection: Rejection,
+    /// Present only for BranchCount on a strict ordered subsequence.
+    pub first_missing: Maybe<MissingRecord<'a>>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
@@ -154,6 +174,47 @@ struct Job<'a> {
 }
 
 impl Job<'_> {
+    // A short stream can also contain reordered, duplicated or foreign
+    // selectors. Verify the entire subsequence before naming the first gap.
+    fn first_missing(
+        &self,
+        function: usize,
+        records: &[Object<Address>],
+    ) -> Maybe<MissingRecord<'_>> {
+        let goals = &self.statement.goals;
+        if records.len() >= goals.len() {
+            return None;
+        }
+        let mut remaining = records;
+        let mut gap = None;
+        for (ordinal, goal) in goals.iter().enumerate() {
+            if remaining.first().is_some_and(|r| r.0 == goal.address) {
+                remaining = &remaining[1..];
+                continue;
+            }
+            // Skipping this goal must leave room for every remaining row.
+            if goals.len() - ordinal <= remaining.len() {
+                return None;
+            }
+            gap.get_or_insert((ordinal, goal));
+            if remaining.is_empty() {
+                break;
+            }
+        }
+        let (ordinal, goal) = gap?;
+        let slot = self.selection.plan().ensures.get(goal.slot)?;
+        let leaf = slot.conjuncts.get(goal.component)?;
+        Some(MissingRecord {
+            function,
+            ordinal,
+            slot: goal.slot,
+            component: goal.component,
+            id: &goal.address.id,
+            arm: goal.address.arm.as_deref(),
+            span: &leaf.formula.span,
+        })
+    }
+
     // The only caller supplies a freshly computed client receipt. Do not
     // publish a summary if its ordered records fail to cover the statement.
     fn checked_outcome(&self, receipt: &Value, evidence: &[u8]) -> Maybe<Outcome> {
@@ -259,6 +320,29 @@ impl<'a> Review<'a> {
     /// Check every function and every (component ID, arm) before the first
     /// arithmetic witness. No producer receipt or verdict is accepted as input.
     pub fn replay(&self, submitted: &[Submission<'_>]) -> Result<Receipt<'a>, Rejection> {
+        self.replay_inner(submitted, None)
+    }
+
+    /// The same replay with an optional source address for missing evidence
+    /// rows. The gap describes selectors in the failing packet only. It says
+    /// nothing about the remaining functions, domain witnesses or proofs.
+    pub fn replay_detailed(
+        &self,
+        submitted: &[Submission<'_>],
+    ) -> Result<Receipt<'a>, ReplayDiagnostic<'_>> {
+        let mut first_missing = None;
+        self.replay_inner(submitted, Some(&mut first_missing))
+            .map_err(|rejection| ReplayDiagnostic {
+                rejection,
+                first_missing,
+            })
+    }
+
+    fn replay_inner<'r>(
+        &'r self,
+        submitted: &[Submission<'_>],
+        first_missing: Maybe<&mut Maybe<MissingRecord<'r>>>,
+    ) -> Result<Receipt<'a>, Rejection> {
         if submitted.is_empty() || submitted.len() != self.jobs.len() {
             return Err(Failure::Count.into());
         }
@@ -282,6 +366,9 @@ impl<'a> Review<'a> {
                 return Err(Failure::Target(i).into());
             }
             if header.records.is_empty() || header.records.len() != job.statement.goals.len() {
+                if let Some(detail) = first_missing {
+                    *detail = job.first_missing(i, &header.records);
+                }
                 return Err(Rejection::BranchCount(i));
             }
             for (ordinal, (Object(got), want)) in header
