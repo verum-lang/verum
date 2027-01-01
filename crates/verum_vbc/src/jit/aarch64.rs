@@ -694,6 +694,7 @@ impl AArch64Assembler {
 #[cfg(any(test, target_arch = "aarch64"))]
 pub(super) fn emit_borrowed_group(
     readers: &[super::borrowed_run::Reader],
+    window: super::borrowed_run::ReaderWindow,
 ) -> Result<List<u8>, JitCompileError> {
     let mut asm = AArch64Assembler::new();
     asm.emit_stp_pre(X29, X30, SP, -48);
@@ -710,7 +711,7 @@ pub(super) fn emit_borrowed_group(
         asm.emit_str_x(31, X19, 0);
         asm.emit_mov_reg(X0, X19);
         asm.emit_mov_reg(X1, X20);
-        asm.emit_add_imm(X2, X19, (super::STACK_REG_WINDOW as u32 + index as u32) * 8);
+        asm.emit_add_imm(X2, X19, (window.registers() as u32 + index as u32) * 8);
         asm.emit_mov_reg(X3, X22);
         asm.emit_add_imm(X4, X21, u32::from(reader.view_start) * 16);
         asm.emit_movz_x(X5, 0, 0);

@@ -19,6 +19,30 @@ pub(super) const MAX_READERS: usize = 16;
 const MAX_VIEWS: usize = MAX_JIT_VIEWS * MAX_READERS;
 const _: () = assert!((STACK_REG_WINDOW + MAX_READERS) * 8 < 4096 && MAX_VIEWS * 16 < 4096);
 
+/// Every child uses the same register prefix. A group keeps its results
+/// immediately above the widest native frame, including inline scratch.
+/// Guest depth and frame capacity are independent admission constraints.
+#[derive(Clone, Copy)]
+pub(super) struct ReaderWindow(u16);
+
+impl ReaderWindow {
+    pub(super) fn new(registers: u16) -> Option<Self> {
+        (1..=super::verify::MAX_JIT_REGISTERS)
+            .contains(&registers)
+            .then_some(Self(registers))
+    }
+
+    pub(super) fn registers(self) -> usize {
+        usize::from(self.0)
+    }
+
+    // A single call writes its result through the ordinary ABI out pointer.
+    #[inline]
+    fn slots(self, readers: usize) -> usize {
+        self.registers() + if readers == 1 { 0 } else { readers }
+    }
+}
+
 /// RX addresses belong to the owning cache, including a reused unary entry.
 pub(super) struct Reader {
     pub(super) entry_ptr: usize,
@@ -191,6 +215,7 @@ pub(super) struct Group {
     operations: u32,
     frames: usize,
     room: usize,
+    window: ReaderWindow,
     segments: u64,
     loops: bool,
     // Includes a possible outgoing loan. That call has no native result.
@@ -221,7 +246,7 @@ impl JitCache {
         state: &mut InterpreterState,
         caller: FunctionId,
         pc: u32,
-    ) -> Option<()> {
+    ) -> Option<u16> {
         let sequence = self.borrowed_sequence(&state.module, caller, pc)?;
         let reference = handlers::borrowed_receiver(state, sequence.receiver)?;
         let mut group = Group {
@@ -233,6 +258,7 @@ impl JitCache {
             operations: u32::try_from(sequence.len()).ok()?,
             frames: 0,
             room: 0,
+            window: ReaderWindow(1),
             segments: 0,
             loops: false,
             loans: 0,
@@ -290,6 +316,8 @@ impl JitCache {
                     let room = usize::from(entry.frame_reg_count)
                         .checked_add(usize::try_from(entry.nested_registers).ok()?)?;
                     group.room = group.room.max(room);
+                    let child = ReaderWindow::new(entry.register_count())?;
+                    group.window.0 = group.window.0.max(child.0);
                     group.segments = group.segments.checked_add(entry.max_segment_steps)?;
                     group.loops |= entry.has_backedge;
                     layouts[readers.len()] = entry.view_params();
@@ -321,33 +349,41 @@ impl JitCache {
                 return None;
             }
             group.entry = reader.entry_ptr;
-            if group.loans == 1
-                && let Some(next) = self.reader_neighbor(caller, pc)
-            {
-                group.edge = handlers::ReaderEdge::link(
-                    &state.module,
-                    caller,
-                    group.resume,
-                    group.receiver,
-                    &group.writes,
-                    next,
-                );
-            }
-            self.install_borrowed_group(caller, pc, group);
-            return Some(());
+            return self.install_borrowed_group(&state.module, caller, pc, group);
         }
         #[cfg(target_arch = "aarch64")]
-        let bytes = super::aarch64::emit_borrowed_group(readers.as_slice()).ok()?;
+        let bytes = super::aarch64::emit_borrowed_group(readers.as_slice(), group.window).ok()?;
         #[cfg(target_arch = "x86_64")]
-        let bytes = super::x86_64::emit_borrowed_group(readers.as_slice());
+        let bytes = super::x86_64::emit_borrowed_group(readers.as_slice(), group.window);
         #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         let bytes = List::<u8>::new();
         if bytes.is_empty() {
             return None;
         }
         group.entry = self.arena.allocate(bytes.as_slice()).ok()?.as_ptr() as usize;
-        self.install_borrowed_group(caller, pc, group);
-        Some(())
+        self.install_borrowed_group(&state.module, caller, pc, group)
+    }
+
+    // Keep preparation and deferred-site probes off the installed route.
+    // Reuse the exact ordinal just resolved by installation in this body.
+    #[cold]
+    #[inline(never)]
+    fn resolve_readers(
+        &mut self,
+        state: &mut InterpreterState,
+        caller: FunctionId,
+        pc: u32,
+        route: BorrowedRoute,
+    ) -> Option<u16> {
+        if route == BorrowedRoute::Prepare
+            && (!self.prepare_borrowed_calls(&state.module, caller, pc)
+                || !self.borrowed_group_can_link(caller, pc, |operand| {
+                    handlers::borrowed_site_present(state, caller, operand)
+                }))
+        {
+            return None;
+        }
+        self.link_readers(state, caller, pc)
     }
 
     fn run_readers(
@@ -357,26 +393,24 @@ impl JitCache {
         pc: u32,
         route: BorrowedRoute,
     ) -> InterpreterResult<bool> {
-        if route == BorrowedRoute::Prepare
-            && (!self.prepare_borrowed_calls(&state.module, caller, pc)
-                || !self.borrowed_group_can_link(caller, pc, |operand| {
-                    handlers::borrowed_site_present(state, caller, operand)
-                }))
-        {
-            return Ok(false);
-        }
-        let selected = match route {
-            BorrowedRoute::Native(index) => self.borrowed_group_at(caller, pc, index),
-            BorrowedRoute::Prepare | BorrowedRoute::Link => self
-                .link_readers(state, caller, pc)
-                .and_then(|()| self.borrowed_group(caller, pc)),
+        let index = match route {
+            BorrowedRoute::Native(index) => index,
+            BorrowedRoute::Prepare | BorrowedRoute::Link => {
+                let Some(index) = self.resolve_readers(state, caller, pc, route) else {
+                    return Ok(false);
+                };
+                index
+            }
         };
-        let Some(group) = selected else {
+        let Some(body) = self.reader_body(caller) else {
+            return Ok(false);
+        };
+        let Some(group) = body.native_at(pc, index) else {
             return Ok(false);
         };
         let count = group.results.len() as u64;
         let mut returned = 0;
-        let result = group.invoke(state, caller, self, &mut returned);
+        let result = group.invoke(state, caller, body, &mut returned);
         if count > 1 && returned != 0 {
             self.borrowed_exits = self.borrowed_exits.saturating_add(1);
             self.borrowed_calls_count = self.borrowed_calls_count.saturating_add(count);
@@ -393,6 +427,34 @@ struct Admission {
 }
 
 impl Group {
+    // Check the complete static layout at the one transition to a
+    // ready pair. Retain neither the neighboring address nor a live view.
+    #[cold]
+    pub(super) fn link_edge(
+        &mut self,
+        module: &crate::module::VbcModule,
+        caller: FunctionId,
+        next: &Self,
+        boundary: (u32, u16),
+    ) {
+        if self.loans == 1
+            && self.results.len() == 1
+            && self.receiver == next.receiver
+            && next.loans == 1
+            && next.results.len() == 1
+            && next.views.checked_suffix(&self.views).is_some()
+        {
+            self.edge = handlers::ReaderEdge::link(
+                module,
+                caller,
+                self.resume,
+                self.receiver,
+                &self.writes,
+                boundary,
+            );
+        }
+    }
+
     #[inline]
     fn admit(
         &self,
@@ -427,7 +489,7 @@ impl Group {
         &self,
         state: &mut InterpreterState,
         caller: FunctionId,
-        cache: &JitCache,
+        body: &super::borrowed_calls::Body,
         returned: &mut u64,
     ) -> InterpreterResult<bool> {
         let Some(first) = self.admit(state, caller, true) else {
@@ -444,21 +506,18 @@ impl Group {
         // Shape only. Do not access any field belonging to the second
         // reader until its branch has committed and it has a fresh loan.
         let transfer = self.edge.as_deref().and_then(|edge| {
-            let next = cache.borrowed_group_at(caller, edge.next_pc, edge.next_index)?;
-            if next.receiver != self.receiver || next.loans != 1 || next.results.len() != 1 {
-                return None;
-            }
-            Some((edge, next, next.views.checked_suffix(&self.views)?))
+            let next = body.native_at(edge.next_pc, edge.next_index)?;
+            Some((edge, next))
         });
         let slots = self.views.slots;
-        let width = transfer.map_or(slots, |(_, next, _)| slots.max(next.views.slots));
+        let width = transfer.map_or(slots, |(_, next)| slots.max(next.views.slots));
         let views = storage[..width].write_copy_of_slice(&EMPTY[..width]);
         if !self.views.resolve(state, reference, &mut views[..slots])
             || !self.invoke_window(state, caller, first, &views[..slots], returned)?
         {
             return Ok(false);
         }
-        let Some((edge, next, suffix)) = transfer else {
+        let Some((edge, next)) = transfer else {
             return Ok(true);
         };
         // A view table can survive only this one uninterrupted, closed
@@ -482,17 +541,20 @@ impl Group {
             && second.reference.bits() == reference.bits()
         {
             let views = &mut views[..next.views.slots];
-            if !suffix.is_empty()
-                && !handlers::jit_views::resolve_reader_views(
+            if slots < next.views.slots {
+                // link_edge admitted a complete, unshifted window with
+                // exactly the same descriptors up to the end of our table.
+                let checks = next.views.windows[0].checks.as_slice();
+                if !handlers::jit_views::resolve_reader_views(
                     state,
                     base,
                     Some(second.reference),
                     0,
-                    suffix,
+                    &checks[slots..],
                     views,
-                )
-            {
-                return Ok(true);
+                ) {
+                    return Ok(true);
+                }
             }
             #[cfg(test)]
             self.transfer_attempts
@@ -510,10 +572,13 @@ impl Group {
         views: &[JitArrayView],
         returned: &mut u64,
     ) -> InterpreterResult<bool> {
-        let mut window = [0i64; STACK_REG_WINDOW + MAX_READERS];
+        const LIMIT: usize = STACK_REG_WINDOW + MAX_READERS;
+        let mut storage = [std::mem::MaybeUninit::<i64>::uninit(); LIMIT];
+        let len = self.window.slots(self.results.len());
+        let window = storage[..len].write_copy_of_slice(&[0; LIMIT][..len]);
         let exit = run_native_window(
             self.entry,
-            &mut window,
+            window,
             NativeViews::Fixed(views),
             NATIVE_FUEL,
             &mut 0,
@@ -528,7 +593,7 @@ impl Group {
         let results = if self.results.len() == 1 {
             std::slice::from_ref(&exit.value)
         } else {
-            &window[STACK_REG_WINDOW..STACK_REG_WINDOW + self.results.len()]
+            &window[self.window.registers()..]
         };
         for (i, (&rep, &raw)) in self.results.iter().zip(results).enumerate() {
             values[i + 1] = match rep {

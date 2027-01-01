@@ -1,18 +1,25 @@
 //! A maximum-size group with distinct physical layouts. No synthetic entry runs.
 use crate::jit::{
     aarch64::emit_borrowed_group,
-    borrowed_run::{MAX_READERS, Reader},
+    borrowed_run::{MAX_READERS, Reader, ReaderWindow},
     verify::{MAX_JIT_REGISTERS, MAX_JIT_VIEWS},
 };
 use verum_common::List;
 
 #[test]
 fn borrowed_group_aarch64_preserves_full_offsets_and_exits_from_every_reader() {
+    for registers in [1, 13, MAX_JIT_REGISTERS] {
+        check_result_offsets(registers);
+    }
+}
+
+fn check_result_offsets(registers: u16) {
+    let window = ReaderWindow::new(registers).unwrap();
     let readers = List::from_iter((0..MAX_READERS).map(|index| Reader {
         entry_ptr: 0x1000 + index * 4,
         view_start: (index * MAX_JIT_VIEWS) as u16,
     }));
-    let code = emit_borrowed_group(readers.as_slice()).unwrap();
+    let code = emit_borrowed_group(readers.as_slice(), window).unwrap();
     let words = List::from_iter(
         code.as_slice()
             .chunks_exact(4)
@@ -42,7 +49,7 @@ fn borrowed_group_aarch64_preserves_full_offsets_and_exits_from_every_reader() {
         };
         assert_eq!(
             add(setup[3], 0x9100_0262),
-            8 * (u32::from(MAX_JIT_REGISTERS) + seen as u32)
+            8 * (u32::from(registers) + seen as u32)
         );
         assert_eq!(
             add(setup[5], 0x9100_02a4),
@@ -75,7 +82,7 @@ fn borrowed_group_aarch64_keeps_absolute_targets_across_slabs() {
         entry_ptr,
         view_start: 0,
     });
-    let code = emit_borrowed_group(&readers).unwrap();
+    let code = emit_borrowed_group(&readers, ReaderWindow::new(7).unwrap()).unwrap();
     let mut targets = List::new();
     let mut value = None;
     for chunk in code.as_slice().chunks_exact(4) {

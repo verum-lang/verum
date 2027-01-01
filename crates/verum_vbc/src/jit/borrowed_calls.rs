@@ -326,8 +326,6 @@ impl Body {
                         continue;
                     }
                     let index = plan.groups.len() as u16;
-                    plan.by_pc
-                        .insert(plan.steps[usize::from(chain.begin)].pc, index);
                     plan.groups.push(Group {
                         receiver: chain.receiver,
                         type_id,
@@ -363,6 +361,13 @@ impl Body {
             return None;
         }
         plan.steps.truncate(complete);
+        // A lone reader has no native route. Keep its precise wire slice
+        // for preparation, without allocating a one-entry hash table.
+        if plan.groups.len() > 1 {
+            plan.by_pc.reserve(plan.groups.len());
+            plan.by_pc
+                .insert(plan.steps[usize::from(plan.groups[0].begin)].pc, 0);
+        }
         // Only physically adjacent sites share one native invocation.
         // Across a gap the two sites reuse their own compiled entries,
         // each with a fresh loan, guard checks and point of resumption.
@@ -370,6 +375,8 @@ impl Body {
             let (left, right) = plan.groups.as_mut_slice().split_at_mut(i);
             let previous = &mut left[i - 1];
             let next = &mut right[0];
+            plan.by_pc
+                .insert(plan.steps[usize::from(next.begin)].pc, i as u16);
             if !previous.same_root(next) {
                 continue;
             }
@@ -387,8 +394,17 @@ impl Body {
         Some(Box::new(plan))
     }
 
+    // Only cold planning inspects an isolated call. Dispatch and linking
+    // still require the image-local index of a possible multi-site body.
+    fn wire_index(&self, pc: u32) -> Option<u16> {
+        if let [only] = self.groups.as_slice() {
+            return (self.steps[usize::from(only.begin)].pc == pc).then_some(0);
+        }
+        self.by_pc.get(&pc).copied()
+    }
+
     fn prepare(&mut self, module: &VbcModule, slots: &[JitSlot], pc: u32) -> bool {
-        let Some(&start) = self.by_pc.get(&pc) else {
+        let Some(start) = self.wire_index(pc) else {
             return false;
         };
         let index = usize::from(start);
@@ -425,13 +441,54 @@ impl Body {
         cursor > start
     }
 
+    // The second installation is the only point at which this adjacent
+    // pair can become complete. Neither native descriptor can be replaced
+    // without discarding the whole image-local Body.
+    #[cold]
+    fn link_edge(&mut self, module: &VbcModule, caller: FunctionId, next: u16) {
+        let i = usize::from(next);
+        let Some([a, b]) = self.groups.as_mut_slice().get_mut(i.saturating_sub(1)..=i) else {
+            return;
+        };
+        if !a.unary
+            || !b.unary
+            || a.prepares_call
+            || b.prepares_call
+            || a.limit != next
+            || Some(b.limit) != next.checked_add(1)
+            || !a.same_root(b)
+        {
+            return;
+        }
+        if let (Some(Ready::Native(first)), Some(Ready::Native(second))) =
+            (a.ready.as_deref_mut(), b.ready.as_deref())
+        {
+            let pc = self.steps[usize::from(b.begin)].pc;
+            first.link_edge(module, caller, second, (pc, next));
+        }
+    }
+
+    // The dispatch probe and each edge already resolved by_pc. Retain
+    // the exact Ref check for both lookups on this one borrowed Body.
+    #[inline]
+    pub(super) fn native_at(&self, pc: u32, index: u16) -> Option<&super::borrowed_run::Group> {
+        let head = self.groups.get(usize::from(index))?;
+        if self.steps.get(usize::from(head.begin))?.pc != pc {
+            return None;
+        }
+        match head.ready.as_deref()? {
+            Ready::Native(group) => Some(group),
+            _ => None,
+        }
+    }
+
     fn selected<'a>(
         &'a self,
         slots: &'a [JitSlot],
         caller: FunctionId,
         pc: u32,
     ) -> Option<Sequence<'a>> {
-        let &start = self.by_pc.get(&pc)?;
+        let start = self.wire_index(pc)?;
         let head = &self.groups[usize::from(start)];
         if head.linked <= start {
             return None;
@@ -537,27 +594,9 @@ impl JitCache {
             .selected(self.slots.as_slice(), caller, pc)
     }
 
-    /// Return an image-local ordinal, never the address of a live view.
-    /// Either site may warm first. The second must still be Ready::Native
-    /// at transfer time, with the same exact Ref boundary.
-    #[cold]
-    pub(super) fn reader_neighbor(&self, caller: FunctionId, pc: u32) -> Option<(u32, u16)> {
-        let body = self.borrowed_plans.get(&caller)?.as_deref()?;
-        let &index = body.by_pc.get(&pc)?;
-        let next = index.checked_add(1)?;
-        let a = body.groups.get(usize::from(index))?;
-        let b = body.groups.get(usize::from(next))?;
-        if !a.unary
-            || !b.unary
-            || a.prepares_call
-            || b.prepares_call
-            || a.limit != next
-            || b.limit != next.checked_add(1)?
-            || !a.same_root(b)
-        {
-            return None;
-        }
-        Some((body.steps.get(usize::from(b.begin))?.pc, next))
+    #[inline]
+    pub(super) fn reader_body(&self, caller: FunctionId) -> Option<&Body> {
+        self.borrowed_plans.get(&caller)?.as_deref()
     }
 
     fn ready_borrowed_plan(&self, caller: FunctionId, pc: u32) -> Option<&Ready> {
@@ -578,17 +617,20 @@ impl JitCache {
             .is_some_and(|ready| ready.can_link(present))
     }
 
-    fn update_borrowed_plan(&mut self, caller: FunctionId, pc: u32, next: Ready) {
-        if let Some(body) = self
-            .borrowed_plans
-            .get_mut(&caller)
-            .and_then(Option::as_deref_mut)
-            && let Some(&index) = body.by_pc.get(&pc)
-            && let Some(plan) = body.groups[usize::from(index)].ready.as_deref_mut()
-            && matches!(plan, Ready::Fresh | Ready::Waiting(_))
-        {
-            *plan = next;
+    fn update_borrowed_plan(
+        &mut self,
+        caller: FunctionId,
+        pc: u32,
+        next: Ready,
+    ) -> Option<(&mut Body, u16)> {
+        let body = self.borrowed_plans.get_mut(&caller)?.as_deref_mut()?;
+        let &index = body.by_pc.get(&pc)?;
+        let plan = body.groups[usize::from(index)].ready.as_deref_mut()?;
+        if !matches!(plan, Ready::Fresh | Ready::Waiting(_)) {
+            return None;
         }
+        *plan = next;
+        Some((body, index))
     }
 
     pub(crate) fn defer_borrowed_group(&mut self, caller: FunctionId, pc: u32, call_pc: u32) {
@@ -597,47 +639,43 @@ impl JitCache {
             Some(operand) => Ready::Waiting(operand),
             None => Ready::Unaddressable,
         };
-        self.update_borrowed_plan(caller, pc, next);
+        let _ = self.update_borrowed_plan(caller, pc, next);
     }
 
-    // The probe already resolved by_pc. Recheck the indexed group's
-    // exact Ref boundary on the same image without hashing the PC again.
-    #[inline]
+    #[cfg(test)]
     pub(super) fn borrowed_group_at(
         &self,
         caller: FunctionId,
         pc: u32,
         index: u16,
     ) -> Option<&super::borrowed_run::Group> {
-        let body = self.borrowed_plans.get(&caller)?.as_deref()?;
-        let head = body.groups.get(usize::from(index))?;
-        if body.steps.get(usize::from(head.begin))?.pc != pc {
-            return None;
-        }
-        match head.ready.as_deref()? {
-            Ready::Native(group) => Some(group),
-            _ => None,
-        }
+        self.reader_body(caller)?.native_at(pc, index)
     }
 
+    #[cfg(test)]
     pub(super) fn borrowed_group(
         &self,
         caller: FunctionId,
         pc: u32,
     ) -> Option<&super::borrowed_run::Group> {
-        match self.ready_borrowed_plan(caller, pc)? {
-            Ready::Native(group) => Some(group),
-            _ => None,
-        }
+        let body = self.reader_body(caller)?;
+        body.native_at(pc, *body.by_pc.get(&pc)?)
     }
 
+    #[cold]
     pub(super) fn install_borrowed_group(
         &mut self,
+        module: &VbcModule,
         caller: FunctionId,
         pc: u32,
         group: super::borrowed_run::Group,
-    ) {
-        self.update_borrowed_plan(caller, pc, Ready::Native(group));
+    ) -> Option<u16> {
+        let (body, index) = self.update_borrowed_plan(caller, pc, Ready::Native(group))?;
+        body.link_edge(module, caller, index);
+        if let Some(next) = index.checked_add(1) {
+            body.link_edge(module, caller, next);
+        }
+        Some(index)
     }
 
     #[cfg(test)]

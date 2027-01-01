@@ -1729,6 +1729,76 @@ fn integer_versions_stay_private_until_an_observable_exit() {
 }
 
 #[test]
+fn reader_edge_cannot_smuggle_another_invocation_or_an_ambient_alias() {
+    use crate::instruction::RegRange;
+    let link = |src, cold, tail| {
+        let mut module = VbcModule::new("reader_boundary".into());
+        let mut f = FunctionDescriptor::new(module.intern_string("test"));
+        f.id = ID;
+        f.register_count = SLOTS;
+        let ops = [
+            I::Mov {
+                dst: Reg(10),
+                src: Reg(src),
+            },
+            I::LoadUnit { dst: Reg(2) },
+            I::JmpIf {
+                cond: Reg(10),
+                offset: 2,
+            },
+            cold,
+            tail,
+            I::Ref {
+                dst: Reg(11),
+                src: Reg(0),
+            },
+            I::Ret { value: Reg(2) },
+        ];
+        f.bytecode_length = encode_instructions_with_fixup(&ops, &mut module.bytecode) as u32;
+        module.add_function(f);
+        let mut pc = 0;
+        for _ in 0..5 {
+            decode_instruction(&module.bytecode, &mut pc).unwrap();
+        }
+        let writes = [(Reg(2), 1), (Reg(4), 1), (Reg(8), 0)];
+        super::ReaderEdge::link(&module, ID, 0, Reg(0), &writes, (pc as u32, 1)).is_some()
+    };
+    let cold = || I::Ret { value: Reg(4) };
+    let unit = || I::LoadUnit { dst: Reg(9) };
+    // The branch reads the original result even when its first slot was
+    // overwritten. The other result alias is independently admissible.
+    assert!(link(2, cold(), unit()));
+    assert!(link(4, cold(), unit()));
+    assert!(!link(8, cold(), unit()));
+    assert!(!link(9, cold(), unit()));
+    assert!(!link(
+        2,
+        cold(),
+        I::Mov {
+            dst: Reg(0),
+            src: Reg(1)
+        }
+    ));
+    assert!(!link(
+        2,
+        cold(),
+        I::CallM {
+            dst: Reg(3),
+            receiver: Reg(0),
+            method_id: 0,
+            args: RegRange::new(Reg(1), 0),
+        }
+    ));
+    assert!(!link(
+        2,
+        I::BindMethodReceiver {
+            type_ref: TypeRef::Concrete(TypeId::INT),
+        },
+        unit()
+    ));
+}
+
+#[test]
 fn reader_edge_respects_arm_accounting_versions_and_late_guards() {
     use super::ReaderEdge;
     use crate::instruction::CompareOp;

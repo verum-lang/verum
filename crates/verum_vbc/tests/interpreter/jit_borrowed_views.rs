@@ -311,3 +311,58 @@ fn reader_edge_resolves_only_the_missing_suffix_at_the_second_ref() {
         }
     }
 }
+
+#[test]
+fn reader_edge_fresh_field_requires_its_own_exact_extent() {
+    let prefix = [ROOT, field(1, 0, None)];
+    let extended = [ROOT, prefix[1], field(2, 1, Some(2))];
+    let plan = ViewPlan::pack(&[&prefix], readers(1).as_mut_slice()).unwrap();
+    let next = ViewPlan::pack(&[&extended], readers(1).as_mut_slice()).unwrap();
+    let suffix = next.checked_suffix(&plan).unwrap();
+    let mut vm = Interpreter::new(VbcModule::new("checked_suffix".into()).into());
+    vm.state
+        .call_stack
+        .push_frame(FunctionId(0), 1, 0, Reg(0))
+        .unwrap();
+    vm.state.registers.push_frame(1);
+    let fixed = vm.alloc_list(&[8, 9].map(Value::from_i64)).unwrap();
+    for len in [2, 1, 3, 0, 2] {
+        let input = [1, 2, 3].map(Value::from_i64);
+        let later = vm.alloc_list(&input[..len]).unwrap();
+        let owner = row_with_fields(&mut vm, [fixed, later, fixed]);
+        vm.state.set_reg(Reg(0), owner);
+        let loan = handlers::borrowed_receiver(&vm.state, Reg(0)).unwrap();
+        let mut views = [JitArrayView::default(); 3];
+        assert!(plan.resolve(&vm.state, loan, &mut views[..2]));
+        assert!(views[2].data.is_null());
+        let valid = handlers::jit_views::resolve_reader_views(
+            &vm.state,
+            0,
+            Some(loan),
+            0,
+            suffix,
+            &mut views,
+        );
+        assert_eq!(valid, len == 2);
+        assert_eq!(
+            valid,
+            next.resolve(&vm.state, loan, &mut [JitArrayView::default(); 3])
+        );
+        assert_eq!(views[2].data.is_null(), !valid);
+    }
+}
+
+#[test]
+fn reader_window_excludes_unreachable_slots_and_preserves_group_outputs() {
+    use super::{ReaderWindow, STACK_REG_WINDOW};
+
+    assert!(ReaderWindow::new(0).is_none());
+    assert!(ReaderWindow::new((STACK_REG_WINDOW + 1) as u16).is_none());
+    for registers in [1, 13, STACK_REG_WINDOW] {
+        let w = ReaderWindow::new(registers as u16).unwrap();
+        assert_eq!(w.slots(1), registers);
+        for readers in 2..=MAX_READERS {
+            assert_eq!(w.slots(readers), registers + readers);
+        }
+    }
+}

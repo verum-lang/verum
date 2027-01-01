@@ -87,7 +87,7 @@ fn image() -> verum_common::List<u8> {
     image_for(&wire())
 }
 
-fn image_for(ops: &[I]) -> verum_common::List<u8> {
+fn division_module(ops: &[I]) -> crate::VbcModule {
     // The first child's nonzero result must already be visible at the
     // fault. The second reader divides by the field minus one.
     let divide = [
@@ -113,7 +113,11 @@ fn image_for(ops: &[I]) -> verum_common::List<u8> {
         },
         I::Ret { value: Reg(3) },
     ];
-    let mut m = module(ops, Mutability::Immutable, &divide, 4);
+    module(ops, Mutability::Immutable, &divide, 4)
+}
+
+fn image_for(ops: &[I]) -> verum_common::List<u8> {
+    let mut m = division_module(ops);
     let mut other = m.types[0].clone();
     other.id = OTHER;
     other.name = m.intern_string("OtherRow");
@@ -930,11 +934,12 @@ fn writable_deopt_separates_the_native_window_limit_from_guest_capacity() {
 #[test]
 fn inline_writable_exit_has_the_same_fault_pc_in_all_abis() {
     use crate::jit::{
-        X86CallingConv, aarch64, x86_64,
+        X86CallingConv, aarch64,
         verify::{
             CalleeResolution, MAX_JIT_REGISTERS, classify_inline_leaf,
             verify_scalar_region_with_callees,
         },
+        x86_64,
     };
 
     for width in [4, MAX_JIT_REGISTERS - 2] {
@@ -947,7 +952,10 @@ fn inline_writable_exit_has_the_same_fault_pc_in_all_abis() {
                 CalleeResolution::InlineLeaf(classify_inline_leaf(m, id, &m.typed_facts).unwrap())
             })
             .unwrap();
-        assert_eq!((region.frame_reg_count, region.register_count), (width, width + 2));
+        assert_eq!(
+            (region.frame_reg_count, region.register_count),
+            (width, width + 2)
+        );
         for metered in [false, true] {
             let arm = aarch64::emit_region(&region, metered).unwrap();
             assert!(arm.deopt_pcs.contains(&div));
@@ -959,14 +967,8 @@ fn inline_writable_exit_has_the_same_fault_pc_in_all_abis() {
     }
 }
 
-#[test]
-fn reader_edge_late_fault_replays_only_the_unpaid_ref() {
-    use crate::instruction::CompareOp;
-    if !host_supports_native_jit() {
-        return;
-    }
+fn edge_ops(op: crate::instruction::CompareOp) -> verum_common::List<I> {
     let mut ops = wire();
-    let first = crate::bytecode::encode_instruction(&ops[0], &mut Default::default()) as u32;
     // No literal tail. The second site overwrites the first loan after
     // the transfer, and must charge its own Ref exactly once on a miss.
     for (index, op) in [
@@ -975,7 +977,7 @@ fn reader_edge_late_fault_replays_only_the_unpaid_ref() {
             value: 0,
         },
         I::CmpI {
-            op: CompareOp::Ne,
+            op,
             dst: Reg(7),
             a: Reg(4),
             b: Reg(6),
@@ -991,6 +993,16 @@ fn reader_edge_late_fault_replays_only_the_unpaid_ref() {
     {
         ops.insert(5 + index, op);
     }
+    ops
+}
+
+#[test]
+fn reader_edge_late_fault_replays_only_the_unpaid_ref() {
+    if !host_supports_native_jit() {
+        return;
+    }
+    let ops = edge_ops(crate::instruction::CompareOp::Ne);
+    let first = crate::bytecode::encode_instruction(&ops[0], &mut Default::default()) as u32;
     let bytes = image_for(&ops);
     let mut slow = machine(&bytes, JitPolicy::Disabled);
     let mut fast = machine(&bytes, JitPolicy::AllowNative);
@@ -1017,4 +1029,173 @@ fn reader_edge_late_fault_replays_only_the_unpaid_ref() {
         slow.state.call_stack.stack_trace()
     );
     assert_eq!(hits(&fast), (0, 0));
+}
+
+#[test]
+fn reader_edge_links_if_second_window_warmed_first() {
+    use crate::{bytecode::decode_instruction, instruction::CompareOp};
+    if !host_supports_native_jit() {
+        return;
+    }
+    // Negative controls take a separate incoming edge directly to the
+    // second Ref. The branch from the first reader must not be required
+    // for that site to become hot or survive later direct arrivals.
+    let mut ops = wire();
+    let end = ops.split_off(5);
+    ops.extend([
+        I::LoadI {
+            dst: Reg(6),
+            value: 0,
+        },
+        I::CmpI {
+            op: CompareOp::Ne,
+            dst: Reg(7),
+            a: Reg(4),
+            b: Reg(6),
+        },
+        I::JmpIf {
+            cond: Reg(7),
+            offset: 2,
+        },
+        I::Ret { value: Reg(4) },
+    ]);
+    ops.extend(end);
+    let skip = ops.len() - 5;
+    // The forward edge starts at the last instruction in this prefix.
+    for (i, op) in [
+        I::GetF {
+            dst: Reg(8),
+            obj: Reg(0),
+            field_idx: 0,
+        },
+        I::LoadI {
+            dst: Reg(9),
+            value: 0,
+        },
+        I::CmpI {
+            op: CompareOp::Lt,
+            dst: Reg(10),
+            a: Reg(8),
+            b: Reg(9),
+        },
+        I::JmpIf {
+            cond: Reg(10),
+            offset: skip as i32 + 1,
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        ops.insert(i, op);
+    }
+    let bytes = image_for(&ops);
+    let mut fast = machine(&bytes, JitPolicy::AllowNative);
+    let mut slow = machine(&bytes, JitPolicy::Disabled);
+    let mut pc = 0;
+    let mut entries = verum_common::List::new();
+    for _ in &ops {
+        let here = pc;
+        if matches!(
+            decode_instruction(&fast.state.module.bytecode, &mut pc).unwrap(),
+            I::Ref { .. }
+        ) {
+            entries.push(here as u32);
+        }
+    }
+    let &[first, second] = entries.as_slice() else {
+        panic!("two Ref boundaries")
+    };
+    let run_one = |vm: &mut Interpreter, field| {
+        let input = row(vm, ROW, field);
+        let before = vm.state.stats.cbgr_stats.tier0_refs;
+        let got = vm.execute_function_with_args(ROOT, &[input]).unwrap();
+        assert_eq!(got.try_as_i64(), Some(12 / (field - 1)));
+        assert_eq!(
+            vm.state.stats.cbgr_stats.tier0_refs - before,
+            if field < 0 { 1 } else { 2 }
+        );
+    };
+    for value in [-3, -5] {
+        run_one(&mut fast, value);
+        run_one(&mut slow, value);
+    }
+    let cache = fast.state.baseline_jit().unwrap();
+    assert!(cache.borrowed_group(ROOT, first).is_none());
+    assert!(cache.borrowed_group(ROOT, second).is_some());
+    for (value, attempts) in [(4, 0), (5, 1), (-2, 1), (7, 2)] {
+        run_one(&mut fast, value);
+        run_one(&mut slow, value);
+        let cache = fast.state.baseline_jit().unwrap();
+        let seen = cache.borrowed_group(ROOT, first).map_or(0, |group| {
+            group
+                .transfer_attempts
+                .load(std::sync::atomic::Ordering::Relaxed)
+        });
+        assert_eq!(seen, attempts, "input {value}");
+        assert_eq!(hits(&fast), (0, 0));
+    }
+}
+
+#[test]
+fn reader_edges_with_identical_ref_pcs_stay_local_to_each_caller() {
+    use crate::{FunctionId, bytecode::encode_instructions_with_fixup, instruction::CompareOp};
+    if !host_supports_native_jit() {
+        return;
+    }
+    // Same image, receiver, callees and relative PCs. Only EqI/NeI differs.
+    let ops = edge_ops(CompareOp::Ne);
+    let first = crate::bytecode::encode_instruction(&ops[0], &mut Default::default()) as u32;
+    let mut m = division_module(&ops);
+    let mut inverse = m.get_function(ROOT).unwrap().clone();
+    let other = FunctionId(m.functions.len() as u32);
+    inverse.id = other;
+    inverse.name = m.intern_string("inverse");
+    inverse.bytecode_offset = m.bytecode.len() as u32;
+    let size = encode_instructions_with_fixup(&edge_ops(CompareOp::Eq), &mut m.bytecode);
+    assert_eq!(size as u32, inverse.bytecode_length);
+    assert_eq!(m.add_function(inverse), other);
+    m.finalize_header();
+    m.typed_facts = crate::typed_facts::TypedExecutionFacts::derive_for_module(&m);
+    let bytes = crate::serialize::serialize_interpreter_cache(&mut m).unwrap();
+    let mut fast = machine(&bytes, JitPolicy::AllowNative);
+    let mut slow = machine(&bytes, JitPolicy::Disabled);
+
+    let call = |vm: &mut Interpreter, caller, field, taken| {
+        let record = row(vm, ROW, field);
+        let refs = vm.state.stats.cbgr_stats.tier0_refs;
+        let result = vm.execute_function_with_args(caller, &[record]).unwrap();
+        let expected = if taken { 12 / (field - 1) } else { field };
+        assert_eq!(result.try_as_i64(), Some(expected));
+        assert_eq!(
+            vm.state.stats.cbgr_stats.tier0_refs - refs,
+            1 + u64::from(taken)
+        );
+    };
+    let callers = [ROOT, other];
+    for (caller, field) in [(ROOT, 5), (other, 0)] {
+        let cache = fast.state.baseline_jit().unwrap();
+        assert!(cache.borrowed_group(caller, first).is_none());
+        for _ in 0..3 {
+            call(&mut slow, caller, field, true);
+            call(&mut fast, caller, field, true);
+        }
+    }
+    let attempts = |vm: &Interpreter| {
+        let cache = vm.state.baseline_jit().unwrap();
+        callers.map(|caller| {
+            cache
+                .borrowed_group(caller, first)
+                .unwrap()
+                .transfer_attempts
+                .load(std::sync::atomic::Ordering::Relaxed)
+        })
+    };
+    let mut expected = attempts(&fast);
+    assert!(expected.iter().all(|&hits| hits > 0));
+    for (i, field, taken) in [(0, 0, false), (1, 0, true), (1, 5, false), (0, 5, true)] {
+        call(&mut slow, callers[i], field, taken);
+        call(&mut fast, callers[i], field, taken);
+        expected[i] += u64::from(taken);
+        assert_eq!(attempts(&fast), expected);
+    }
 }

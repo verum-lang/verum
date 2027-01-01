@@ -3814,12 +3814,16 @@ pub(super) fn emit_region(region: &VerifiedScalarRegion, metered: bool) -> Emitt
 
 /// Chain prelinked read-only entries using the ordinary unmetered JitEntryFn ABI.
 #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
-pub(super) fn emit_borrowed_group(readers: &[super::borrowed_run::Reader]) -> List<u8> {
-    emit_borrowed_group_for_abi(readers, X86CallingConv::host())
+pub(super) fn emit_borrowed_group(
+    readers: &[super::borrowed_run::Reader],
+    window: super::borrowed_run::ReaderWindow,
+) -> List<u8> {
+    emit_borrowed_group_for_abi(readers, window, X86CallingConv::host())
 }
 
 fn emit_borrowed_group_for_abi(
     readers: &[super::borrowed_run::Reader],
+    window: super::borrowed_run::ReaderWindow,
     abi: X86CallingConv,
 ) -> List<u8> {
     if readers.is_empty() || readers.len() > super::borrowed_run::MAX_READERS {
@@ -3852,7 +3856,7 @@ fn emit_borrowed_group_for_abi(
     asm.emit_sub_imm(RSP, frame);
 
     for (index, reader) in readers.iter().enumerate() {
-        let result = ((super::STACK_REG_WINDOW + index) * 8) as i32;
+        let result = ((window.registers() + index) * 8) as i32;
         let views = i32::from(reader.view_start) * 16;
         // A child may clobber its register file and incoming stack slots.
         // Each result lives beyond the full scratch file until group commit.

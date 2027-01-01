@@ -1,7 +1,7 @@
 //! Cross-host encoding checks. The synthetic child addresses are never executed.
 use super::{X86CallingConv, emit_borrowed_group_for_abi};
 use crate::jit::{
-    borrowed_run::{MAX_READERS, Reader},
+    borrowed_run::{MAX_READERS, Reader, ReaderWindow},
     verify::{MAX_JIT_REGISTERS, MAX_JIT_VIEWS},
 };
 use verum_common::List;
@@ -12,12 +12,19 @@ fn contains(code: &[u8], pattern: &[u8]) -> bool {
 
 #[test]
 fn borrowed_group_sysv_and_win64_share_one_balanced_exit() {
+    for registers in [1, 13, MAX_JIT_REGISTERS] {
+        check_result_offsets(registers);
+    }
+}
+
+fn check_result_offsets(registers: u16) {
+    let window = ReaderWindow::new(registers).unwrap();
     let readers = List::from_iter((0..MAX_READERS).map(|index| Reader {
         entry_ptr: 0x1234_5000 + index,
         view_start: (index * MAX_JIT_VIEWS) as u16,
     }));
     for abi in [X86CallingConv::SysV, X86CallingConv::Win64] {
-        let code = emit_borrowed_group_for_abi(readers.as_slice(), abi);
+        let code = emit_borrowed_group_for_abi(readers.as_slice(), window, abi);
         let code = code.as_slice();
         let win = abi == X86CallingConv::Win64;
         let frame = if win { 56 } else { 8 };
@@ -47,17 +54,32 @@ fn borrowed_group_sysv_and_win64_share_one_balanced_exit() {
             let setup = &code[cursor..call];
             assert!(setup.starts_with(&[0x48, 0x31, 0xc0, 0x48, 0x89, 0x03])); // regs[0] = 0
             assert!(setup.ends_with(&(reader.entry_ptr as u32).to_le_bytes()));
-            let out = if win {
-                [0x4c, 0x8d, 0x83]
+            let result = ((usize::from(registers) + i) * 8) as u32;
+            // RBX-relative LEA uses a signed byte through offset 127, then
+            // a dword. Exercise both forms in the same sequence of calls.
+            if let Ok(short) = i8::try_from(result) {
+                let out = if win {
+                    [0x4c, 0x8d, 0x43]
+                } else {
+                    [0x48, 0x8d, 0x53]
+                };
+                assert!(
+                    setup
+                        .windows(4)
+                        .any(|w| w[..3] == out && w[3] == short as u8)
+                );
             } else {
-                [0x48, 0x8d, 0x93]
-            };
-            let result = ((usize::from(MAX_JIT_REGISTERS) + i) * 8) as u32;
-            assert!(
-                setup
-                    .windows(7)
-                    .any(|w| w[..3] == out && w[3..] == result.to_le_bytes())
-            );
+                let out = if win {
+                    [0x4c, 0x8d, 0x83]
+                } else {
+                    [0x48, 0x8d, 0x93]
+                };
+                assert!(
+                    setup
+                        .windows(7)
+                        .any(|w| w[..3] == out && w[3..] == result.to_le_bytes())
+                );
+            }
             if i > 0 {
                 let view = if win {
                     [0x4d, 0x8d, 0x94, 0x24]
@@ -105,7 +127,7 @@ fn borrowed_group_x86_keeps_absolute_targets_across_slabs() {
         view_start: 0,
     });
     for abi in [X86CallingConv::SysV, X86CallingConv::Win64] {
-        let code = emit_borrowed_group_for_abi(&readers, abi);
+        let code = emit_borrowed_group_for_abi(&readers, ReaderWindow::new(7).unwrap(), abi);
         let mut targets = List::new();
         for call in code.as_slice().windows(13) {
             if call[10..] == [0x41, 0xff, 0xd3] {

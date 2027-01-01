@@ -336,6 +336,8 @@ fn a_partly_warm_run_waits_for_the_missing_child_before_installation() {
     assert_eq!(probe(&cache), Some(BorrowedRoute::Prepare));
     assert!(cache.prepare_borrowed_calls(&m, ROOT, 0));
     assert_eq!(probe(&cache), Some(BorrowedRoute::Link));
+    // A real ordinal and PC still cannot authorize an uninstalled entry.
+    assert!(cache.borrowed_group_at(ROOT, 0, 0).is_none());
     let full = cache.borrowed_sequence(&m, ROOT, 0).unwrap();
     assert_eq!(full.steps.as_ptr(), base);
     assert_eq!(full.len(), 24);
@@ -538,6 +540,27 @@ fn separate_routes_require_the_actual_frame_and_a_restartable_native_window() {
     assert!(!accepts(|c| c.has_runtime_ops = true));
     assert!(!accepts(|c| c.has_deopt_ops = true));
     assert!(!accepts(|c| c.view_params[0].writable = true));
+}
+
+#[test]
+fn isolated_reader_keeps_the_exact_wire_without_a_dispatch_index() {
+    let mut ops = wire();
+    ops.truncate(5);
+    ops.push(I::Ret { value: Reg(4) });
+    let pc = boundaries(&ops)[1];
+    let m = image(&ops, Mutability::Immutable);
+    let mut cache = JitCache::new(&m, 3);
+    cache.select_metering(false);
+    assert!(!cache.prepare_borrowed_calls(&m, ROOT, pc));
+    let body = cache.borrowed_plans[&ROOT].as_deref().unwrap();
+    assert_eq!(body.by_pc.capacity(), 0);
+    assert_eq!(body.wire_index(pc), Some(0));
+    for other in [0, pc + 1] {
+        assert_eq!(body.wire_index(other), None);
+    }
+    assert!(cache.excludes_reader_groups(&m, ROOT));
+    assert_eq!(cache.borrowed_route(&m, ROOT, pc, |_| unreachable!()), None);
+    assert!(!cache.borrowed_group_can_link(ROOT, pc, |_| unreachable!()));
 }
 
 #[test]
