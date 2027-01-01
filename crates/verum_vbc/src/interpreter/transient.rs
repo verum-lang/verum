@@ -335,6 +335,11 @@ impl Sites {
         self.verified = verified;
     }
 
+    #[inline]
+    pub(crate) fn has_active_local_borrows(&self, depth: usize) -> bool {
+        self.local_lists.has_active_cleanup_for(depth)
+    }
+
     pub(super) fn enter(&mut self, depth: usize, module: &Arc<VbcModule>) -> bool {
         let saved = self.active;
         self.cancel();

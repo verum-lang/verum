@@ -25,18 +25,22 @@ use super::JitCompileError;
 use super::backend::{
     can_strength_reduce_div_const, compute_branch_pred_counts,
     compute_cold_deopt_store_elision_plan, compute_loop_reg_plan, compute_region_liveness,
-    decode_list_fill, encode_aarch64_fmov_imm8, find_fused_branch_target, has_math_helper_calls,
-    is_float_fast_leaf_eligible, is_fused_cmp_dst_dead, jit_math_exp_f64, jit_math_ln_f64,
-    signed_div_magic, try_match_diamond, view_fixed_len, ArmFloatBinOp, ArmFloatDepth1,
-    ArmFloatExpr, ArmFloatLeaf, ArmFloatUnOp, ArmIntBinOp, ArmIntDepth1, ArmIntExpr, ArmIntLeaf,
-    ArmIntUnOp, DiamondCmp, DiamondValue, LoopGprAlloc, RegionLiveness,
+    decode_list_fill, decode_runtime_text_op, encode_aarch64_fmov_imm8, find_fused_branch_target,
+    has_math_helper_calls, is_float_fast_leaf_eligible, is_fused_cmp_dst_dead,
+    is_runtime_bridge_item, jit_math_exp_f64, jit_math_ln_f64, signed_div_magic,
+    try_match_diamond, view_fixed_len, ArmFloatBinOp, ArmFloatDepth1, ArmFloatExpr, ArmFloatLeaf,
+    ArmFloatUnOp, ArmIntBinOp, ArmIntDepth1, ArmIntExpr, ArmIntLeaf, ArmIntUnOp, DiamondCmp,
+    DiamondValue, LoopGprAlloc, RegionLiveness, RuntimeTextOp,
 };
 pub use super::backend::{
     EmittedCode as EmittedAArch64, PcMapEntry, STATUS_DEOPT_TO_TIER0, STATUS_DIVISION_BY_ZERO,
     STATUS_FUEL_EXHAUSTED, STATUS_NORMAL_RETURN, STATUS_RUNTIME_ERROR,
 };
 use super::runtime_bridge::{
-    jit_rt_list_fill, pack_list_fill_meta, BRIDGE_DEOPT_AT_PC, BRIDGE_ERROR,
+    jit_rt_drop_typed_text, jit_rt_list_fill, jit_rt_load_const, jit_rt_text_op,
+    jit_rt_try_begin, jit_rt_try_end, pack_list_fill_meta, pack_pc_meta, BRIDGE_DEOPT_AT_PC,
+    BRIDGE_ERROR, TEXT_OP_BYTE_LEN, TEXT_OP_EQ, TEXT_OP_HAS_PREFIX, TEXT_OP_HAS_SUFFIX,
+    TEXT_OP_TRIM,
 };
 use super::verify::{
     decode_pure_unary_math_f64, ArrayElemKind, ScalarSlotKind, VerifiedScalarRegion,
@@ -46,6 +50,8 @@ use crate::instruction::{
     UnaryFloatOp, UnaryIntOp,
 };
 use crate::typed_facts::ValueRep;
+use crate::types::{TypeId, TypeRef};
+use crate::value::nanbox::NAN_UNIT_HEADER;
 use verum_common::List;
 
 // Callee-saved ABI frame registers + scratch registers:
@@ -1097,7 +1103,9 @@ impl RegCache {
             }
         }
         for e in &mut self.gete_cse {
-            if e.is_some_and(|x| x.elem == ArrayElemKind::Int && x.hw == hw) {
+            if e.is_some_and(|x| {
+                matches!(x.elem, ArrayElemKind::Int | ArrayElemKind::TaggedValue) && x.hw == hw
+            }) {
                 *e = None;
             }
         }
@@ -1130,7 +1138,10 @@ impl RegCache {
                 .gete_cse
                 .iter()
                 .flatten()
-                .any(|x| x.elem == ArrayElemKind::Int && x.hw == hw)
+                .any(|x| {
+                    matches!(x.elem, ArrayElemKind::Int | ArrayElemKind::TaggedValue)
+                        && x.hw == hw
+                })
             || self.getf_cse.iter().flatten().any(|x| {
                 matches!(x.kind, ScalarSlotKind::Int | ScalarSlotKind::Bool) && x.hw == hw
             })
@@ -3346,19 +3357,14 @@ pub(super) fn emit_region(
             native_offset: asm.byte_pos()?,
         });
 
-        let is_runtime_list_fill = !item.deopt_to_tier0
-            && matches!(
-                &item.instr,
-                Instruction::MemExtended { sub_op, operands }
-                    if decode_list_fill(*sub_op, operands).is_some()
-            );
+        let is_runtime_bridge = is_runtime_bridge_item(item);
 
         if metered {
             // A guard leaves the failing instruction to Tier 0. An actual
             // branch (including an exhausted backedge) retires the branch.
             // Runtime bridge ops flush `idx - segment` inline before calling
             // into Rust and account for their own +1 step on completion/error.
-            if is_runtime_list_fill {
+            if is_runtime_bridge {
                 retire(&mut asm, idx - segment);
                 segment = idx + 1;
                 unpaid_prefix.push(0);
@@ -3571,7 +3577,270 @@ pub(super) fn emit_region(
         let need_mem = store_elision.needs_mem_store[idx];
         let region_len = region.instructions.len();
         match &item.instr {
-            Instruction::Nop | Instruction::DropTyped { .. } => {}
+            Instruction::Nop => {}
+            Instruction::DropTyped { src, type_ref } => {
+                if matches!(type_ref, TypeRef::Concrete(id) if *id == TypeId::TEXT)
+                    && item
+                        .in_slot_kinds
+                        .get(usize::from(src.0))
+                        .copied()
+                        == Some(ScalarSlotKind::TaggedValue)
+                {
+                    debug_assert!(cache.snapshot_dirty_for_deopt(&liveness, idx).is_empty());
+                    let rv = cache.read_int(&mut asm, regs_reg, src.0, X10);
+                    if rv != X10 {
+                        asm.emit_mov_reg(X10, rv);
+                    }
+                    // Inline fast-path for `Unit` (`0x7FFB_0000_0000_0000`) and
+                    // `SmallString` (`(val >> 48) == 0x7FFC`): zero callout.
+                    asm.emit_mov_i64(X9, NAN_UNIT_HEADER as i64);
+                    asm.emit_cmp_x(X10, X9);
+                    let fast_unit_br = asm.pos();
+                    asm.emit(0);
+                    asm.emit_lsr_48(X11, X10);
+                    asm.emit_movz_x(X12, 0x7FFC, 0);
+                    asm.emit_cmp_x(X11, X12);
+                    let fast_small_br = asm.pos();
+                    asm.emit(0);
+
+                    // Slow path: call `jit_rt_drop_typed_text(ctx, meta, val_bits, 0)`.
+                    let meta = pack_pc_meta(src.0, item.pc);
+                    asm.emit_ldr_x(X0, SP, (ctx_off / 8) as u16);
+                    asm.emit_mov_i64(X1, meta as i64);
+                    asm.emit_mov_reg(X2, X10);
+                    asm.emit_movz_x(X3, 0, 0);
+                    if metered {
+                        asm.emit_str_x(X6, X5, 0);
+                        asm.emit_stp_pre(X5, X6, SP, -16);
+                    }
+                    asm.emit_mov_i64(X12, jit_rt_drop_typed_text as *const () as usize as i64);
+                    asm.emit_blr(X12);
+                    if metered {
+                        asm.emit_ldp_post(X5, X6, SP, 16);
+                    }
+                    asm.emit_cmp_imm(X0, 0);
+                    let ok_br = asm.pos();
+                    asm.emit(0);
+                    asm.emit_cmp_imm(X0, BRIDGE_ERROR);
+                    let err_br = asm.pos();
+                    asm.emit(0);
+                    deopt_stubs.push(DeoptStub {
+                        branch_word_index: err_br,
+                        branch_kind: PatchKind::BCond(COND_EQ),
+                        status: STATUS_RUNTIME_ERROR,
+                        vbc_pc: item.pc,
+                        flush: DeoptFlushState::default(),
+                    });
+                    let deopt_br = asm.pos();
+                    asm.emit(0);
+                    deopt_stubs.push(DeoptStub {
+                        branch_word_index: deopt_br,
+                        branch_kind: PatchKind::B,
+                        status: STATUS_DEOPT_TO_TIER0,
+                        vbc_pc: item.pc,
+                        flush: DeoptFlushState::default(),
+                    });
+
+                    let done_pos = asm.pos();
+                    asm.patch_branch(fast_unit_br, done_pos, &PatchKind::BCond(COND_EQ))?;
+                    asm.patch_branch(fast_small_br, done_pos, &PatchKind::BCond(COND_EQ))?;
+                    asm.patch_branch(ok_br, done_pos, &PatchKind::BCond(COND_EQ))?;
+                    cache.clear();
+                    asm.emit_mov_i64(X9, NAN_UNIT_HEADER as i64);
+                    asm.emit_str_x(X9, regs_reg, src.0);
+                    if metered {
+                        retire(&mut asm, 1);
+                    }
+                }
+            }
+            Instruction::TryBegin { handler_offset } => {
+                debug_assert!(cache.snapshot_dirty_for_deopt(&liveness, idx).is_empty());
+                let handler_pc = i64::from(item.next_pc) + i64::from(*handler_offset);
+                let meta = pack_pc_meta(0, item.pc);
+                asm.emit_ldr_x(X0, SP, (ctx_off / 8) as u16);
+                asm.emit_mov_i64(X1, meta as i64);
+                asm.emit_mov_i64(X2, handler_pc);
+                asm.emit_movz_x(X3, 0, 0);
+                if metered {
+                    asm.emit_str_x(X6, X5, 0);
+                    asm.emit_stp_pre(X5, X6, SP, -16);
+                }
+                asm.emit_mov_i64(X12, jit_rt_try_begin as *const () as usize as i64);
+                asm.emit_blr(X12);
+                if metered {
+                    asm.emit_ldp_post(X5, X6, SP, 16);
+                }
+                cache.clear();
+                asm.emit_cmp_imm(X0, 0);
+                let ok_br = asm.pos();
+                asm.emit(0);
+                let deopt_br = asm.pos();
+                asm.emit(0);
+                deopt_stubs.push(DeoptStub {
+                    branch_word_index: deopt_br,
+                    branch_kind: PatchKind::B,
+                    status: STATUS_DEOPT_TO_TIER0,
+                    vbc_pc: item.pc,
+                    flush: DeoptFlushState::default(),
+                });
+                let ok_pos = asm.pos();
+                asm.patch_branch(ok_br, ok_pos, &PatchKind::BCond(COND_EQ))?;
+                if metered {
+                    retire(&mut asm, 1);
+                }
+            }
+            Instruction::TryEnd => {
+                debug_assert!(cache.snapshot_dirty_for_deopt(&liveness, idx).is_empty());
+                let meta = pack_pc_meta(0, item.pc);
+                asm.emit_ldr_x(X0, SP, (ctx_off / 8) as u16);
+                asm.emit_mov_i64(X1, meta as i64);
+                asm.emit_movz_x(X2, 0, 0);
+                asm.emit_movz_x(X3, 0, 0);
+                if metered {
+                    asm.emit_str_x(X6, X5, 0);
+                    asm.emit_stp_pre(X5, X6, SP, -16);
+                }
+                asm.emit_mov_i64(X12, jit_rt_try_end as *const () as usize as i64);
+                asm.emit_blr(X12);
+                if metered {
+                    asm.emit_ldp_post(X5, X6, SP, 16);
+                }
+                cache.clear();
+                asm.emit_cmp_imm(X0, 0);
+                let ok_br = asm.pos();
+                asm.emit(0);
+                asm.emit_cmp_imm(X0, BRIDGE_ERROR);
+                let err_br = asm.pos();
+                asm.emit(0);
+                deopt_stubs.push(DeoptStub {
+                    branch_word_index: err_br,
+                    branch_kind: PatchKind::BCond(COND_EQ),
+                    status: STATUS_RUNTIME_ERROR,
+                    vbc_pc: item.pc,
+                    flush: DeoptFlushState::default(),
+                });
+                let deopt_br = asm.pos();
+                asm.emit(0);
+                deopt_stubs.push(DeoptStub {
+                    branch_word_index: deopt_br,
+                    branch_kind: PatchKind::B,
+                    status: STATUS_DEOPT_TO_TIER0,
+                    vbc_pc: item.pc,
+                    flush: DeoptFlushState::default(),
+                });
+                let ok_pos = asm.pos();
+                asm.patch_branch(ok_br, ok_pos, &PatchKind::BCond(COND_EQ))?;
+                if metered {
+                    retire(&mut asm, 1);
+                }
+            }
+            Instruction::TextExtended { sub_op, operands } => {
+                debug_assert!(cache.snapshot_dirty_for_deopt(&liveness, idx).is_empty());
+                let op = decode_runtime_text_op(*sub_op, operands)
+                    .expect("verified RuntimeTextOp");
+                let (op_tag, dst_r, a_r, b_r_opt) = match op {
+                    RuntimeTextOp::Trim { dst, text, mode } => (TEXT_OP_TRIM, dst, text, Some(mode)),
+                    RuntimeTextOp::HasPrefix { dst, text, prefix } => {
+                        (TEXT_OP_HAS_PREFIX, dst, text, Some(prefix))
+                    }
+                    RuntimeTextOp::HasSuffix { dst, text, suffix } => {
+                        (TEXT_OP_HAS_SUFFIX, dst, text, Some(suffix))
+                    }
+                    RuntimeTextOp::Eq { dst, lhs, rhs } => (TEXT_OP_EQ, dst, lhs, Some(rhs)),
+                    RuntimeTextOp::ByteLen { dst, text } => (TEXT_OP_BYTE_LEN, dst, text, None),
+                };
+                let ra = cache.read_int(&mut asm, regs_reg, a_r.0, X10);
+                if ra != X10 {
+                    asm.emit_mov_reg(X10, ra);
+                }
+                if let Some(br) = b_r_opt {
+                    let rb = cache.read_int(&mut asm, regs_reg, br.0, X11);
+                    if rb != X11 {
+                        asm.emit_mov_reg(X11, rb);
+                    }
+                } else {
+                    asm.emit_movz_x(X11, 0, 0);
+                }
+
+                // Inline SmallString fast-path for `TextExtended::Eq`: when both
+                // operands have tag `0x7FFC`, byte equality is exact 64-bit equality.
+                let fast_done = if op_tag == TEXT_OP_EQ {
+                    asm.emit_lsr_48(X9, X10);
+                    asm.emit_movz_x(X12, 0x7FFC, 0);
+                    asm.emit_cmp_x(X9, X12);
+                    let slow_a = asm.pos();
+                    asm.emit(0);
+                    asm.emit_lsr_48(X9, X11);
+                    asm.emit_cmp_x(X9, X12);
+                    let slow_b = asm.pos();
+                    asm.emit(0);
+                    asm.emit_cmp_x(X10, X11);
+                    asm.emit_cset_x(X10, COND_EQ);
+                    let done_b = asm.pos();
+                    asm.emit(0);
+                    let slow_pos = asm.pos();
+                    asm.patch_branch(slow_a, slow_pos, &PatchKind::BCond(COND_NE))?;
+                    asm.patch_branch(slow_b, slow_pos, &PatchKind::BCond(COND_NE))?;
+                    Some(done_b)
+                } else {
+                    None
+                };
+
+                let meta = pack_pc_meta(u16::from(op_tag), item.pc);
+                asm.emit_ldr_x(X0, SP, (ctx_off / 8) as u16);
+                asm.emit_mov_i64(X1, meta as i64);
+                asm.emit_mov_reg(X2, X10);
+                asm.emit_mov_reg(X3, X11);
+                if metered {
+                    asm.emit_str_x(X6, X5, 0);
+                    asm.emit_stp_pre(X5, X6, SP, -16);
+                }
+                asm.emit_mov_i64(X12, jit_rt_text_op as *const () as usize as i64);
+                asm.emit_blr(X12);
+                if metered {
+                    asm.emit_ldp_post(X5, X6, SP, 16);
+                }
+                asm.emit_cmp_imm(X0, 0);
+                let ok_br = asm.pos();
+                asm.emit(0);
+                asm.emit_cmp_imm(X0, BRIDGE_ERROR);
+                let err_br = asm.pos();
+                asm.emit(0);
+                deopt_stubs.push(DeoptStub {
+                    branch_word_index: err_br,
+                    branch_kind: PatchKind::BCond(COND_EQ),
+                    status: STATUS_RUNTIME_ERROR,
+                    vbc_pc: item.pc,
+                    flush: DeoptFlushState::default(),
+                });
+                let deopt_br = asm.pos();
+                asm.emit(0);
+                deopt_stubs.push(DeoptStub {
+                    branch_word_index: deopt_br,
+                    branch_kind: PatchKind::B,
+                    status: STATUS_DEOPT_TO_TIER0,
+                    vbc_pc: item.pc,
+                    flush: DeoptFlushState::default(),
+                });
+                let ok_pos = asm.pos();
+                asm.patch_branch(ok_br, ok_pos, &PatchKind::BCond(COND_EQ))?;
+                asm.emit_ldr_x(X12, SP, (ctx_off / 8) as u16);
+                asm.emit_ldr_x(X10, X12, 0);
+
+                if let Some(done_b) = fast_done {
+                    let merge_pos = asm.pos();
+                    asm.patch_branch(done_b, merge_pos, &PatchKind::B)?;
+                }
+                cache.clear();
+                let rd = cache.alloc_dst(&mut asm, regs_reg, &liveness, idx, dst_r.0, 31, 31);
+                if rd != X10 {
+                    asm.emit_mov_reg(rd, X10);
+                }
+                cache.finish_int_store(&mut asm, regs_reg, dst_r.0, rd, need_mem);
+                if metered {
+                    retire(&mut asm, 1);
+                }
+            }
             Instruction::Mov { dst, src } | Instruction::CloneTyped { dst, src, .. } => {
                 if dst != src {
                     let kind = item
@@ -3579,7 +3848,10 @@ pub(super) fn emit_region(
                         .get(usize::from(src.0))
                         .copied()
                         .unwrap_or(ScalarSlotKind::Unknown);
-                    if matches!(kind, ScalarSlotKind::Int | ScalarSlotKind::Bool) {
+                    if matches!(
+                        kind,
+                        ScalarSlotKind::Int | ScalarSlotKind::Bool | ScalarSlotKind::TaggedValue
+                    ) {
                         if let Some(cval) = cache.known_const_val(src.0)
                             && !need_mem
                             && cache.can_bind_lazy_const(dst.0)
@@ -3682,30 +3954,80 @@ pub(super) fn emit_region(
                     need_mem,
                 );
             }
-            Instruction::LoadK { dst, .. } => {
-                let bits = item.const_bits.expect("verified LoadK constant bits");
-                let is_float = region
-                    .instructions
-                    .get(idx + 1)
-                    .and_then(|next| next.in_slot_kinds.get(usize::from(dst.0)))
-                    .is_some_and(|k| *k == ScalarSlotKind::Float);
-                if is_float {
-                    cache.emit_load_float_const(
-                        &mut asm,
-                        regs_reg,
-                        &liveness,
-                        idx,
-                        dst.0,
-                        bits as u64,
-                        need_mem,
-                    );
-                } else if !need_mem && cache.can_bind_lazy_const(dst.0) {
-                    cache.bind_lazy_const(dst.0, bits);
+            Instruction::LoadK { dst, const_id } => {
+                if let Some(bits) = item.const_bits {
+                    let is_float = region
+                        .instructions
+                        .get(idx + 1)
+                        .and_then(|next| next.in_slot_kinds.get(usize::from(dst.0)))
+                        .is_some_and(|k| *k == ScalarSlotKind::Float);
+                    if is_float {
+                        cache.emit_load_float_const(
+                            &mut asm,
+                            regs_reg,
+                            &liveness,
+                            idx,
+                            dst.0,
+                            bits as u64,
+                            need_mem,
+                        );
+                    } else if !need_mem && cache.can_bind_lazy_const(dst.0) {
+                        cache.bind_lazy_const(dst.0, bits);
+                    } else {
+                        let rd = cache.alloc_dst(&mut asm, regs_reg, &liveness, idx, dst.0, 31, 31);
+                        asm.emit_mov_i64(rd, bits);
+                        cache.finish_int_store(&mut asm, regs_reg, dst.0, rd, need_mem);
+                        cache.set_known_const(dst.0, Some(bits));
+                    }
                 } else {
+                    // Heap string constant (> 6 UTF-8 bytes): load via canonical `literal_cache`.
+                    debug_assert!(cache.snapshot_dirty_for_deopt(&liveness, idx).is_empty());
+                    let meta = pack_pc_meta(0, item.pc);
+                    asm.emit_ldr_x(X0, SP, (ctx_off / 8) as u16);
+                    asm.emit_mov_i64(X1, meta as i64);
+                    asm.emit_mov_i64(X2, i64::from(*const_id));
+                    asm.emit_movz_x(X3, 0, 0);
+                    if metered {
+                        asm.emit_str_x(X6, X5, 0);
+                        asm.emit_stp_pre(X5, X6, SP, -16);
+                    }
+                    asm.emit_mov_i64(X12, jit_rt_load_const as *const () as usize as i64);
+                    asm.emit_blr(X12);
+                    if metered {
+                        asm.emit_ldp_post(X5, X6, SP, 16);
+                    }
+                    cache.clear();
+                    asm.emit_cmp_imm(X0, 0);
+                    let ok_br = asm.pos();
+                    asm.emit(0);
+                    asm.emit_cmp_imm(X0, BRIDGE_ERROR);
+                    let err_br = asm.pos();
+                    asm.emit(0);
+                    deopt_stubs.push(DeoptStub {
+                        branch_word_index: err_br,
+                        branch_kind: PatchKind::BCond(COND_EQ),
+                        status: STATUS_RUNTIME_ERROR,
+                        vbc_pc: item.pc,
+                        flush: DeoptFlushState::default(),
+                    });
+                    let deopt_br = asm.pos();
+                    asm.emit(0);
+                    deopt_stubs.push(DeoptStub {
+                        branch_word_index: deopt_br,
+                        branch_kind: PatchKind::B,
+                        status: STATUS_DEOPT_TO_TIER0,
+                        vbc_pc: item.pc,
+                        flush: DeoptFlushState::default(),
+                    });
+                    let ok_pos = asm.pos();
+                    asm.patch_branch(ok_br, ok_pos, &PatchKind::BCond(COND_EQ))?;
+                    asm.emit_ldr_x(X12, SP, (ctx_off / 8) as u16);
                     let rd = cache.alloc_dst(&mut asm, regs_reg, &liveness, idx, dst.0, 31, 31);
-                    asm.emit_mov_i64(rd, bits);
+                    asm.emit_ldr_x(rd, X12, 0);
                     cache.finish_int_store(&mut asm, regs_reg, dst.0, rd, need_mem);
-                    cache.set_known_const(dst.0, Some(bits));
+                    if metered {
+                        retire(&mut asm, 1);
+                    }
                 }
             }
             Instruction::LoadUnit { dst } => {
@@ -4480,7 +4802,7 @@ pub(super) fn emit_region(
                             res_vn,
                             need_mem,
                         ),
-                        ArrayElemKind::Int => cache.emit_int_cse_hit(
+                        ArrayElemKind::Int | ArrayElemKind::TaggedValue => cache.emit_int_cse_hit(
                             &mut asm,
                             regs_reg,
                             &liveness,
@@ -4566,6 +4888,16 @@ pub(super) fn emit_region(
                             cache.set_reg_vn(dst.0, res_vn);
                             cache.insert_gete_cse(view_idx, idx_op, elem, res_vn, rd);
                         }
+                        ArrayElemKind::TaggedValue => {
+                            let rd = cache.alloc_dst(&mut asm, regs_reg, &liveness, idx, dst.0, 31, 31);
+                            if rd != X11 {
+                                asm.emit_mov_reg(rd, X11);
+                            }
+                            cache.finish_int_store(&mut asm, regs_reg, dst.0, rd, need_mem);
+                            let res_vn = cache.fresh_vn();
+                            cache.set_reg_vn(dst.0, res_vn);
+                            cache.insert_gete_cse(view_idx, idx_op, elem, res_vn, rd);
+                        }
                     }
                 }
             }
@@ -4637,6 +4969,9 @@ pub(super) fn emit_region(
                         asm.emit_orr_x(X11, X12, X9);
                         let data_hw = pinned.load_view_data(&mut asm, view_idx, X12);
                         asm.emit_str_x_reg_scaled3(X11, data_hw, ridx);
+                    }
+                    ArrayElemKind::TaggedValue => {
+                        unreachable!("verified SetE rejects TaggedValue")
                     }
                 }
                 cache.clear_gete_cse();

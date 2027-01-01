@@ -652,6 +652,7 @@ enum OsrWrite {
     Float(Reg),
     Bool(Reg),
     Unit(Reg),
+    TaggedValue(Reg),
     Alias { dst: Reg, src: Reg },
     Field { dst: Reg, owner: u8, index: u16 },
 }
@@ -665,6 +666,7 @@ impl OsrWrite {
             K::Float => Some(Self::Float(dst)),
             K::Bool => Some(Self::Bool(dst)),
             K::Unit => Some(Self::Unit(dst)),
+            K::TaggedValue => Some(Self::TaggedValue(dst)),
             K::ArrayView {
                 source_field: Some((owner, index)),
                 ..
@@ -810,6 +812,7 @@ impl OsrResumes {
                 OsrWrite::Float(dst) => (dst, ScalarSlotKind::Float),
                 OsrWrite::Bool(dst) => (dst, ScalarSlotKind::Bool),
                 OsrWrite::Unit(dst) => (dst, ScalarSlotKind::Unit),
+                OsrWrite::TaggedValue(dst) => (dst, ScalarSlotKind::TaggedValue),
                 OsrWrite::Alias { dst, src } => {
                     let value = state.registers.get(base, src);
                     state.registers.set(base, dst, value);
@@ -1577,6 +1580,7 @@ fn box_slot_value(raw: i64, kind: ScalarSlotKind) -> InterpreterResult<Value> {
     match kind {
         ScalarSlotKind::Float => Ok(Value::from_f64(f64::from_bits(raw as u64))),
         ScalarSlotKind::Bool => Ok(Value::from_bool(raw != 0)),
+        ScalarSlotKind::TaggedValue => Ok(Value::from_bits(raw as u64)),
         ScalarSlotKind::Unit
         | ScalarSlotKind::ArrayView { .. }
         | ScalarSlotKind::RecordView { .. } => Ok(Value::unit()),
@@ -1859,9 +1863,12 @@ fn execute_live_frame(
         }
 
         if entry.has_runtime_ops
-            && state
+            && (state
                 .registers
                 .has_native_cell_in_window(reg_base, entry.frame_reg_count)
+                || state.config.typed_copy_limits.max_work == 0
+                || state.current_exception.is_some()
+                || state.has_active_local_borrows())
         {
             return Ok(LiveJitStep::Skipped);
         }
@@ -2004,6 +2011,7 @@ fn unbox_slot_kind(val: Value, kind: ScalarSlotKind) -> Option<i64> {
         ScalarSlotKind::Float => val.is_float().then(|| val.as_f64().to_bits() as i64),
         ScalarSlotKind::Bool => val.is_bool().then(|| i64::from(val.as_bool())),
         ScalarSlotKind::Unit => val.is_unit().then_some(0),
+        ScalarSlotKind::TaggedValue => Some(val.to_bits() as i64),
         _ => None,
     }
 }
@@ -2280,9 +2288,12 @@ pub(crate) fn try_execute_live_osr_loop(
         }
 
         if loop_entry.has_runtime_ops
-            && state
+            && (state
                 .registers
                 .has_native_cell_in_window(reg_base, loop_entry.frame_reg_count)
+                || state.config.typed_copy_limits.max_work == 0
+                || state.current_exception.is_some()
+                || state.has_active_local_borrows())
         {
             return Ok(LiveJitStep::Skipped);
         }

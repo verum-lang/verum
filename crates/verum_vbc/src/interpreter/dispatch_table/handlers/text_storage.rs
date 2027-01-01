@@ -80,7 +80,7 @@ pub(super) fn adopt_owned(
 mod tests;
 
 /// Return the initialized byte length and the observable storage capacity.
-pub(super) fn extents(state: &InterpreterState, receiver: Value) -> InterpreterResult<(usize, usize)> {
+pub(crate) fn extents(state: &InterpreterState, receiver: Value) -> InterpreterResult<(usize, usize)> {
     let value = super::cbgr_helpers::resolve_receiver(state, receiver)?;
     if value.is_small_string() {
         let len = value.as_small_string().len();
@@ -435,7 +435,7 @@ pub(super) fn slice_checked(
 }
 
 /// Byte-exact prefix check directly on validated Text storage (NUL-safe, zero-alloc).
-pub(super) fn has_prefix(
+pub(crate) fn has_prefix(
     state: &InterpreterState,
     receiver: Value,
     prefix: Value,
@@ -452,7 +452,7 @@ pub(super) fn has_prefix(
 }
 
 /// Byte-exact suffix check directly on validated Text storage (NUL-safe, zero-alloc).
-pub(super) fn has_suffix(
+pub(crate) fn has_suffix(
     state: &InterpreterState,
     receiver: Value,
     suffix: Value,
@@ -471,7 +471,7 @@ pub(super) fn has_suffix(
 /// Checked Text trim (mode: 0 = both, 1 = start, 2 = end) returning an independent Text.
 /// Leading trim strips ASCII whitespace (`32, 9, 10, 13, 12`); trailing trim strips
 /// Unicode `White_Space` scalars — preserving `Text.trim` / `trim_start` / `trim_end`.
-pub(super) fn trim_checked(
+pub(crate) fn trim_checked(
     state: &mut InterpreterState,
     receiver: Value,
     mode_val: Value,
@@ -718,7 +718,7 @@ pub(super) fn fxhash_checked(
 /// Byte-exact equality between two checked borrowed `Text` values without
 /// constructing intermediate `BYTE_SLICE` views. Preserves embedded NULs and
 /// full CBGR validation on references/heap storage.
-pub(super) fn eq_checked(
+pub(crate) fn eq_checked(
     state: &InterpreterState,
     lhs_val: Value,
     rhs_val: Value,
@@ -756,7 +756,7 @@ pub(super) fn cmp_checked(
 }
 
 /// A read capability obtained from live storage, valid until the next mutation.
-pub(super) struct TextStorage {
+pub(crate) struct TextStorage {
     pub object: heap::Object,
     pub data: *const u8,
     pub len: usize,
@@ -882,7 +882,7 @@ impl TextStorage {
     /// Validate both the descriptor and its backing allocation for shared reads.
     /// Allows concurrent read projections on the same buffer while enforcing
     /// producer receipts, generation/epoch checks, and `Capabilities::READ`.
-    fn read_extent(&self, state: &InterpreterState) -> InterpreterResult<usize> {
+    pub(crate) fn read_extent(&self, state: &InterpreterState) -> InterpreterResult<usize> {
         self.validate_release(state)?;
         self.readable_prefix(state)
     }

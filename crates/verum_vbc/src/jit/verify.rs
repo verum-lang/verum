@@ -63,6 +63,8 @@ const MAX_RECORD_VIEW_FIELDS: usize = 256;
 pub enum ArrayElemKind {
     Float,
     Int,
+    /// Raw 64-bit NaN-boxed `Value` elements (e.g. `List<Text>`, T6978).
+    TaggedValue,
 }
 
 /// Concrete storage kind of a declaration-verified borrowed view passed to or
@@ -262,7 +264,15 @@ impl VerifiedInstruction {
                 Instruction::GetE { .. }
                 | Instruction::SetE { .. }
                 | Instruction::MemExtended { .. }
+                | Instruction::TextExtended { .. }
+                | Instruction::TryBegin { .. }
+                | Instruction::TryEnd
                 | Instruction::BinaryI { op: BinaryIntOp::Div | BinaryIntOp::Mod, .. } => true,
+                Instruction::LoadK { .. } => self.const_bits.is_none(),
+                Instruction::DropTyped {
+                    type_ref: TypeRef::Concrete(id),
+                    ..
+                } => id == TypeId::TEXT,
                 Instruction::GetF { .. } => {
                     !matches!(self.resolved_field_kind, Some(ScalarSlotKind::ArrayView { .. }))
                 }
@@ -310,6 +320,8 @@ pub enum ScalarSlotKind {
     Float,
     Bool,
     Unit,
+    /// Opaque 64-bit NaN-boxed `Value` bits carried verbatim (e.g. `Text` / `SmallString`, T6978).
+    TaggedValue,
     /// Declaration-verified borrowed `&List<T>` / `&[T; N]` parameter, a
     /// derived record-field array/list (`source_field = Some((owner_view_idx, field_idx))`),
     /// or an exact `Mov` alias of one.
@@ -346,7 +358,10 @@ impl ScalarSlotKind {
     /// materialized into Tier-0 registers upon deoptimization.
     #[inline]
     pub fn is_live_value(self) -> bool {
-        matches!(self, Self::Int | Self::Float | Self::Bool | Self::Unit)
+        matches!(
+            self,
+            Self::Int | Self::Float | Self::Bool | Self::Unit | Self::TaggedValue
+        )
     }
 
     /// True iff this slot holds a scalar or verified view suitable for `Mov`.
@@ -2428,6 +2443,7 @@ pub(super) fn verify_resolved_region(
                 out[usize::from(dst.0)] = match elem {
                     ArrayElemKind::Float => ScalarSlotKind::Float,
                     ArrayElemKind::Int => ScalarSlotKind::Int,
+                    ArrayElemKind::TaggedValue => ScalarSlotKind::TaggedValue,
                 };
             }
             Instruction::SetE { arr, idx, value } => {
@@ -2447,6 +2463,12 @@ pub(super) fn verify_resolved_region(
                 let expected_val = match elem {
                     ArrayElemKind::Float => ScalarSlotKind::Float,
                     ArrayElemKind::Int => ScalarSlotKind::Int,
+                    ArrayElemKind::TaggedValue => {
+                        return Err(JitRejectReason::UnsupportedInstruction {
+                            pc,
+                            detail: "SetE rejected on TaggedValue ArrayView".into(),
+                        });
+                    }
                 };
                 require_read(pc, &out, *value, expected_val)?;
             }
@@ -2496,6 +2518,12 @@ pub(super) fn verify_resolved_region(
                 let expected_val = match elem {
                     ArrayElemKind::Float => ScalarSlotKind::Float,
                     ArrayElemKind::Int => ScalarSlotKind::Int,
+                    ArrayElemKind::TaggedValue => {
+                        return Err(JitRejectReason::UnsupportedInstruction {
+                            pc,
+                            detail: "ListFill rejected on TaggedValue ArrayView".into(),
+                        });
+                    }
                 };
                 require_read(pc, &out, val_r, expected_val)?;
             }
@@ -3182,6 +3210,7 @@ enum OsrEntryKind {
     Float,
     Bool,
     Unit,
+    TaggedValue,
     Array {
         elem: Option<ArrayElemKind>,
         writable: bool,
@@ -3618,6 +3647,13 @@ fn osr_instr_def(instr: &Instruction) -> Option<Reg> {
         Instruction::MathExtended { sub_op, operands } => {
             decode_pure_unary_math_f64(*sub_op, operands).map(|(_, dst, _)| dst)
         }
+        Instruction::TextExtended { sub_op, operands } => {
+            super::backend::decode_runtime_text_op(*sub_op, operands).map(|op| op.dst())
+        }
+        Instruction::DropTyped {
+            src,
+            type_ref: TypeRef::Concrete(id),
+        } if *id == TypeId::TEXT => Some(*src),
         _ => None,
     }
 }
@@ -3625,6 +3661,37 @@ fn osr_instr_def(instr: &Instruction) -> Option<Reg> {
 fn osr_instr_uses(instr: &Instruction, mut on_use: impl FnMut(Reg)) {
     match instr {
         Instruction::Ret { value } => on_use(*value),
+        Instruction::DropTyped {
+            src,
+            type_ref: TypeRef::Concrete(id),
+        } if *id == TypeId::TEXT => {
+            on_use(*src);
+        }
+        Instruction::TextExtended { sub_op, operands } => {
+            if let Some(op) = super::backend::decode_runtime_text_op(*sub_op, operands) {
+                match op {
+                    super::backend::RuntimeTextOp::Trim { text, mode, .. } => {
+                        on_use(text);
+                        on_use(mode);
+                    }
+                    super::backend::RuntimeTextOp::HasPrefix { text, prefix, .. } => {
+                        on_use(text);
+                        on_use(prefix);
+                    }
+                    super::backend::RuntimeTextOp::HasSuffix { text, suffix, .. } => {
+                        on_use(text);
+                        on_use(suffix);
+                    }
+                    super::backend::RuntimeTextOp::Eq { lhs, rhs, .. } => {
+                        on_use(lhs);
+                        on_use(rhs);
+                    }
+                    super::backend::RuntimeTextOp::ByteLen { text, .. } => {
+                        on_use(text);
+                    }
+                }
+            }
+        }
         Instruction::Mov { src, .. }
         | Instruction::CloneTyped { src, .. }
         | Instruction::Not { src, .. }
@@ -4036,7 +4103,6 @@ fn verify_loop_regions(
     // A reference may reach a slot indirectly through a later Deref or a
     // call. Until the last alias can be proved dead, a direct-use analysis
     // alone cannot discard the value, even after copying the reference.
-    let mut address_taken = RegisterSet::default();
     let mut offset = 0usize;
     while offset < body.len() {
         if decoded.len() >= MAX_JIT_INSTRUCTIONS {
@@ -4046,24 +4112,6 @@ fn verify_loop_regions(
         let Ok(instr) = decode_instruction(body, &mut offset) else {
             return results;
         };
-        match &instr {
-            Instruction::Ref { src, .. }
-            | Instruction::RefMut { src, .. }
-            | Instruction::RefLocal { src, .. }
-            | Instruction::RefObj { src, .. }
-            | Instruction::RefChecked { src, .. }
-            | Instruction::RefUnsafe { src, .. }
-            // Shared and mutable method receivers can borrow a caller
-            // register implicitly. Only dispatch knows the selected shape.
-            | Instruction::CallM { receiver: src, .. }
-            | Instruction::CallContextMethod { receiver: src, .. } => {
-                if src.0 >= desc.register_count {
-                    return results;
-                }
-                address_taken.insert(usize::from(src.0));
-            }
-            _ => {}
-        }
         let next_pc = offset as u32;
         pc_to_full_idx.insert(pc, decoded.len());
         decoded.push((pc, next_pc, instr));
@@ -4071,6 +4119,76 @@ fn verify_loop_regions(
     let total_instrs = decoded.len();
     if total_instrs == 0 {
         return results;
+    }
+
+    // Collect every CFG join / handler target so straight-line `RefLocal -> CallM`
+    // receivers can be distinguished from implicit value-slot borrows.
+    let mut is_cfg_target = vec![false; total_instrs];
+    for &(_, next_pc, ref instr) in &decoded {
+        if let Some(target) = branch_target(instr, next_pc)
+            && let Ok(tpc) = u32::try_from(target)
+            && let Some(&ti) = pc_to_full_idx.get(&tpc)
+        {
+            is_cfg_target[ti] = true;
+        }
+        if let Instruction::TryBegin { handler_offset } = instr
+            && let Ok(hpc) = u32::try_from(i64::from(next_pc) + i64::from(*handler_offset))
+            && let Some(&hi) = pc_to_full_idx.get(&hpc)
+        {
+            is_cfg_target[hi] = true;
+        }
+    }
+    let mut address_taken = RegisterSet::default();
+    for (idx, &(_, _, ref instr)) in decoded.iter().enumerate() {
+        match instr {
+            Instruction::Ref { src, .. }
+            | Instruction::RefMut { src, .. }
+            | Instruction::RefLocal { src, .. }
+            | Instruction::RefObj { src, .. }
+            | Instruction::RefChecked { src, .. }
+            | Instruction::RefUnsafe { src, .. }
+            | Instruction::CallContextMethod { receiver: src, .. } => {
+                if src.0 >= desc.register_count {
+                    return results;
+                }
+                address_taken.insert(usize::from(src.0));
+            }
+            // Shared and mutable method receivers can borrow a caller register
+            // implicitly, EXCEPT when the receiver was straight-line produced by
+            // a `Ref*` instruction in the same basic block (`borrow_method_receiver`
+            // passes an existing CBGR reference through without exposing this slot).
+            Instruction::CallM { receiver: src, .. } => {
+                if src.0 >= desc.register_count {
+                    return results;
+                }
+                let mut already_ref = false;
+                let mut k = idx;
+                while k > 0 && !is_cfg_target[k] {
+                    k -= 1;
+                    match &decoded[k].2 {
+                        Instruction::Nop
+                        | Instruction::SetCallWitness { .. }
+                        | Instruction::BindMethodReceiver { .. }
+                        | Instruction::BindProtocolReceiver { .. } => continue,
+                        Instruction::Ref { dst, .. }
+                        | Instruction::RefMut { dst, .. }
+                        | Instruction::RefLocal { dst, .. }
+                        | Instruction::RefChecked { dst, .. }
+                        | Instruction::RefUnsafe { dst, .. }
+                            if *dst == *src =>
+                        {
+                            already_ref = true;
+                            break;
+                        }
+                        _ => break,
+                    }
+                }
+                if !already_ref {
+                    address_taken.insert(usize::from(src.0));
+                }
+            }
+            _ => {}
+        }
     }
 
     // Resolve all branch targets across the function and collect ONLY backward
@@ -4095,14 +4213,20 @@ fn verify_loop_regions(
                     && match module.constants.get(*const_id as usize) {
                         Some(Constant::Int(_)) => true,
                         Some(Constant::Float(v)) => exact_float_literal(*v),
+                        Some(Constant::String(sid)) if !allow_returns => {
+                            module.get_string(*sid).is_some()
+                        }
                         _ => false,
                     }
             }
             Instruction::DropTyped { src, type_ref } => {
                 // The native scalar drop does not revoke a CBGR slot.
+                // Native Text drop (T6978) delegates heap pointers through `JitRuntimeBridge`.
                 reg_ok(*src)
                     && !address_taken.contains(usize::from(src.0))
-                    && is_trivial_scalar_type_ref(type_ref)
+                    && (is_trivial_scalar_type_ref(type_ref)
+                        || (!allow_returns
+                            && matches!(type_ref, TypeRef::Concrete(id) if *id == TypeId::TEXT)))
             }
             Instruction::CloneTyped { dst, src, type_ref } => {
                 reg_ok(*dst) && reg_ok(*src) && is_trivial_scalar_type_ref(type_ref)
@@ -4154,6 +4278,41 @@ fn verify_loop_regions(
                         },
                     )
             }
+            Instruction::TextExtended { sub_op, operands } if !allow_returns => {
+                super::backend::decode_runtime_text_op(*sub_op, operands).is_some_and(|op| {
+                    let ver = module.header.version_minor;
+                    match op {
+                        super::backend::RuntimeTextOp::Trim { dst, text, mode } => {
+                            ver >= crate::format::TEXT_SLICE_OPS_VERSION
+                                && reg_ok(dst)
+                                && reg_ok(text)
+                                && reg_ok(mode)
+                        }
+                        super::backend::RuntimeTextOp::HasPrefix { dst, text, prefix } => {
+                            ver >= crate::format::TEXT_SLICE_OPS_VERSION
+                                && reg_ok(dst)
+                                && reg_ok(text)
+                                && reg_ok(prefix)
+                        }
+                        super::backend::RuntimeTextOp::HasSuffix { dst, text, suffix } => {
+                            ver >= crate::format::TEXT_SLICE_OPS_VERSION
+                                && reg_ok(dst)
+                                && reg_ok(text)
+                                && reg_ok(suffix)
+                        }
+                        super::backend::RuntimeTextOp::Eq { dst, lhs, rhs } => {
+                            ver >= crate::format::TEXT_EQ_CMP_OPS_VERSION
+                                && reg_ok(dst)
+                                && reg_ok(lhs)
+                                && reg_ok(rhs)
+                        }
+                        super::backend::RuntimeTextOp::ByteLen { dst, text } => {
+                            reg_ok(dst) && reg_ok(text)
+                        }
+                    }
+                })
+            }
+            Instruction::TryBegin { .. } | Instruction::TryEnd if !allow_returns => true,
             Instruction::Bitwise { dst, a, b, .. } => reg_ok(*dst) && reg_ok(*a) && reg_ok(*b),
             Instruction::CmpI { dst, a, b, .. } | Instruction::CmpF { dst, a, b, .. } => {
                 reg_ok(*dst) && reg_ok(*a) && reg_ok(*b)
@@ -4442,13 +4601,31 @@ fn verify_loop_regions(
             let valid = match instr {
                 Instruction::Ret { .. } => returns && scalar_return(instr),
                 _ if !is_osr_op_allowed(instr) => false,
-                Instruction::LoadK { const_id, .. } => {
-                    loop_consts[rel] = match module.constants.get(*const_id as usize) {
-                        Some(Constant::Int(v)) => Some(*v),
-                        Some(Constant::Float(v)) => Some(v.to_bits() as i64),
-                        _ => None,
-                    };
-                    loop_consts[rel].is_some()
+                Instruction::LoadK { const_id, .. } => match module.constants.get(*const_id as usize) {
+                    Some(Constant::Int(v)) => {
+                        loop_consts[rel] = Some(*v);
+                        true
+                    }
+                    Some(Constant::Float(v)) => {
+                        loop_consts[rel] = Some(v.to_bits() as i64);
+                        true
+                    }
+                    Some(Constant::String(sid)) if !allow_returns => {
+                        if let Some(s) = module.get_string(*sid) {
+                            loop_consts[rel] = crate::value::Value::from_small_string(s)
+                                .map(|small| small.to_bits() as i64);
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    _ => false,
+                },
+                Instruction::TryBegin { handler_offset } if !allow_returns => {
+                    let next_pc = decoded[full_idx].1;
+                    u32::try_from(i64::from(next_pc) + i64::from(*handler_offset))
+                        .ok()
+                        .is_some_and(|hp| pc_to_full_idx.contains_key(&hp))
                 }
                 Instruction::Call { func_id: callee_raw, args, .. } => {
                     let callee_id = FunctionId(*callee_raw);
@@ -4616,6 +4793,12 @@ fn verify_loop_regions(
             let (pc, next_pc, ref instr) = decoded[full_idx];
             if matches!(instr, Instruction::MemExtended { sub_op, operands }
                 if super::backend::decode_list_fill(*sub_op, operands).is_some())
+                || matches!(instr, Instruction::TextExtended { sub_op, operands }
+                    if super::backend::decode_runtime_text_op(*sub_op, operands).is_some())
+                || matches!(instr, Instruction::LoadK { .. } if loop_consts[rel].is_none())
+                || matches!(instr, Instruction::DropTyped { type_ref: TypeRef::Concrete(id), .. }
+                    if *id == TypeId::TEXT)
+                || matches!(instr, Instruction::TryBegin { .. } | Instruction::TryEnd)
             {
                 loop_has_runtime_ops = true;
             }
@@ -4862,6 +5045,79 @@ fn verify_loop_regions(
                             }
                         }
                     }
+                    Instruction::TextExtended { sub_op, operands } => {
+                        if let Some(op) = super::backend::decode_runtime_text_op(*sub_op, operands)
+                        {
+                            match op {
+                                super::backend::RuntimeTextOp::Trim { text, mode, .. } => {
+                                    if usize::from(text.0) == reg
+                                        && !osr_merge_entry_kind(
+                                            &mut entry_kinds[r],
+                                            OsrEntryKind::TaggedValue,
+                                        )
+                                    {
+                                        continue 'interval;
+                                    }
+                                    if usize::from(mode.0) == reg
+                                        && !osr_merge_entry_kind(
+                                            &mut entry_kinds[r],
+                                            OsrEntryKind::Int,
+                                        )
+                                    {
+                                        continue 'interval;
+                                    }
+                                }
+                                super::backend::RuntimeTextOp::HasPrefix { text, prefix, .. } => {
+                                    if (usize::from(text.0) == reg || usize::from(prefix.0) == reg)
+                                        && !osr_merge_entry_kind(
+                                            &mut entry_kinds[r],
+                                            OsrEntryKind::TaggedValue,
+                                        )
+                                    {
+                                        continue 'interval;
+                                    }
+                                }
+                                super::backend::RuntimeTextOp::HasSuffix { text, suffix, .. } => {
+                                    if (usize::from(text.0) == reg || usize::from(suffix.0) == reg)
+                                        && !osr_merge_entry_kind(
+                                            &mut entry_kinds[r],
+                                            OsrEntryKind::TaggedValue,
+                                        )
+                                    {
+                                        continue 'interval;
+                                    }
+                                }
+                                super::backend::RuntimeTextOp::Eq { lhs, rhs, .. } => {
+                                    if (usize::from(lhs.0) == reg || usize::from(rhs.0) == reg)
+                                        && !osr_merge_entry_kind(
+                                            &mut entry_kinds[r],
+                                            OsrEntryKind::TaggedValue,
+                                        )
+                                    {
+                                        continue 'interval;
+                                    }
+                                }
+                                super::backend::RuntimeTextOp::ByteLen { text, .. } => {
+                                    if usize::from(text.0) == reg
+                                        && !osr_merge_entry_kind(
+                                            &mut entry_kinds[r],
+                                            OsrEntryKind::TaggedValue,
+                                        )
+                                    {
+                                        continue 'interval;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Instruction::DropTyped {
+                        src,
+                        type_ref: TypeRef::Concrete(id),
+                    } if *id == TypeId::TEXT => {
+                        if usize::from(src.0) == reg {
+                            req = Some(OsrEntryKind::TaggedValue);
+                        }
+                    }
                     Instruction::Mov { dst, src }
                     | Instruction::CloneTyped { dst, src, .. } => {
                         if usize::from(src.0) == reg {
@@ -4993,8 +5249,28 @@ fn verify_loop_regions(
                         cur[usize::from(dst.0)] = match module.constants.get(*const_id as usize) {
                             Some(Constant::Int(_)) => Some(OsrEntryKind::Int),
                             Some(Constant::Float(_)) => Some(OsrEntryKind::Float),
+                            Some(Constant::String(_)) => Some(OsrEntryKind::TaggedValue),
                             _ => None,
                         };
+                    }
+                    Instruction::TextExtended { sub_op, operands } => {
+                        if let Some(op) = super::backend::decode_runtime_text_op(*sub_op, operands)
+                        {
+                            let (dst, kind) = match op {
+                                super::backend::RuntimeTextOp::Trim { dst, .. } => {
+                                    (dst, OsrEntryKind::TaggedValue)
+                                }
+                                super::backend::RuntimeTextOp::HasPrefix { dst, .. }
+                                | super::backend::RuntimeTextOp::HasSuffix { dst, .. }
+                                | super::backend::RuntimeTextOp::Eq { dst, .. } => {
+                                    (dst, OsrEntryKind::Bool)
+                                }
+                                super::backend::RuntimeTextOp::ByteLen { dst, .. } => {
+                                    (dst, OsrEntryKind::Int)
+                                }
+                            };
+                            cur[usize::from(dst.0)] = Some(kind);
+                        }
                     }
                     Instruction::LoadTrue { dst }
                     | Instruction::LoadFalse { dst }
@@ -5035,6 +5311,7 @@ fn verify_loop_regions(
                         cur[usize::from(dst.0)] = match elem {
                             Some(ArrayElemKind::Float) => Some(OsrEntryKind::Float),
                             Some(ArrayElemKind::Int) => Some(OsrEntryKind::Int),
+                            Some(ArrayElemKind::TaggedValue) => Some(OsrEntryKind::TaggedValue),
                             None => None,
                         };
                     }
@@ -5067,11 +5344,14 @@ fn verify_loop_regions(
                                     && entry_kinds[vr].is_none()
                                     && !written_mask[vr]
                                 {
-                                    entry_kinds[vr] = Some(match ae {
-                                        ArrayElemKind::Float => OsrEntryKind::Float,
-                                        ArrayElemKind::Int => OsrEntryKind::Int,
-                                    });
-                                    progress = true;
+                                    entry_kinds[vr] = match ae {
+                                        ArrayElemKind::Float => Some(OsrEntryKind::Float),
+                                        ArrayElemKind::Int => Some(OsrEntryKind::Int),
+                                        ArrayElemKind::TaggedValue => None,
+                                    };
+                                    if entry_kinds[vr].is_some() {
+                                        progress = true;
+                                    }
                                 }
                             }
                         }
@@ -5105,11 +5385,14 @@ fn verify_loop_regions(
                                         && entry_kinds[vr].is_none()
                                         && !written_mask[vr]
                                     {
-                                        entry_kinds[vr] = Some(match ae {
-                                            ArrayElemKind::Float => OsrEntryKind::Float,
-                                            ArrayElemKind::Int => OsrEntryKind::Int,
-                                        });
-                                        progress = true;
+                                        entry_kinds[vr] = match ae {
+                                            ArrayElemKind::Float => Some(OsrEntryKind::Float),
+                                            ArrayElemKind::Int => Some(OsrEntryKind::Int),
+                                            ArrayElemKind::TaggedValue => None,
+                                        };
+                                        if entry_kinds[vr].is_some() {
+                                            progress = true;
+                                        }
                                     }
                                 }
                             }
@@ -5268,6 +5551,59 @@ fn verify_loop_regions(
                                     None
                                 }
                             }
+                            Instruction::TextExtended { sub_op, operands } => {
+                                super::backend::decode_runtime_text_op(*sub_op, operands).and_then(
+                                    |op| match op {
+                                        super::backend::RuntimeTextOp::Trim {
+                                            text, mode, ..
+                                        } => {
+                                            if usize::from(text.0) == u_reg {
+                                                Some(ArrayElemKind::TaggedValue)
+                                            } else if usize::from(mode.0) == u_reg {
+                                                Some(ArrayElemKind::Int)
+                                            } else {
+                                                None
+                                            }
+                                        }
+                                        super::backend::RuntimeTextOp::HasPrefix {
+                                            text,
+                                            prefix,
+                                            ..
+                                        } if usize::from(text.0) == u_reg
+                                            || usize::from(prefix.0) == u_reg =>
+                                        {
+                                            Some(ArrayElemKind::TaggedValue)
+                                        }
+                                        super::backend::RuntimeTextOp::HasSuffix {
+                                            text,
+                                            suffix,
+                                            ..
+                                        } if usize::from(text.0) == u_reg
+                                            || usize::from(suffix.0) == u_reg =>
+                                        {
+                                            Some(ArrayElemKind::TaggedValue)
+                                        }
+                                        super::backend::RuntimeTextOp::Eq { lhs, rhs, .. }
+                                            if usize::from(lhs.0) == u_reg
+                                                || usize::from(rhs.0) == u_reg =>
+                                        {
+                                            Some(ArrayElemKind::TaggedValue)
+                                        }
+                                        super::backend::RuntimeTextOp::ByteLen { text, .. }
+                                            if usize::from(text.0) == u_reg =>
+                                        {
+                                            Some(ArrayElemKind::TaggedValue)
+                                        }
+                                        _ => None,
+                                    },
+                                )
+                            }
+                            Instruction::DropTyped {
+                                src,
+                                type_ref: TypeRef::Concrete(id),
+                            } if *id == TypeId::TEXT && usize::from(src.0) == u_reg => {
+                                Some(ArrayElemKind::TaggedValue)
+                            }
                             Instruction::Mov { dst: md, src: ms }
                                 if usize::from(ms.0) == u_reg =>
                             {
@@ -5362,6 +5698,10 @@ fn verify_loop_regions(
                 OsrEntryKind::Unit => {
                     entry_state[r] = ScalarSlotKind::Unit;
                     live_in_scalars.push((r as u16, ScalarSlotKind::Unit));
+                }
+                OsrEntryKind::TaggedValue => {
+                    entry_state[r] = ScalarSlotKind::TaggedValue;
+                    live_in_scalars.push((r as u16, ScalarSlotKind::TaggedValue));
                 }
                 OsrEntryKind::Array { elem, writable } => {
                     let Some(elem) = elem else {
@@ -5540,19 +5880,88 @@ fn verify_loop_regions(
             let not_view = |r: Reg| !pinned_views.contains(&r.0);
             let step_ok = match &item.instr {
                 Instruction::Nop => true,
-                Instruction::DropTyped { src, .. } => {
-                    // Native scalar retirement emits no write. Nothing may
-                    // observe the old word before a fresh definition, even
-                    // across a backedge or an exit to the enclosing function.
-                    // Unknown allows a dead, unseeded scalar slot. A checked
-                    // view, its Mov alias or an ambiguous join cannot retire
-                    // under a scalar descriptor.
+                Instruction::DropTyped { src, type_ref } => {
                     let r = usize::from(src.0);
-                    not_view(*src)
-                        && (out[r] == ScalarSlotKind::Unknown || out[r].is_live_value())
-                        && fn_live
-                            .get(start_idx + idx + 1)
-                            .is_some_and(|live| !live.contains(r))
+                    if matches!(type_ref, TypeRef::Concrete(id) if *id == TypeId::TEXT) {
+                        // Native Text drop (T6978): validates/releases heap Text and writes
+                        // `Value::unit()` (`TaggedValue`) back into `src`.
+                        not_view(*src) && out[r] == ScalarSlotKind::TaggedValue
+                    } else {
+                        // Native scalar retirement emits no write. Nothing may
+                        // observe the old word before a fresh definition, even
+                        // across a backedge or an exit to the enclosing function.
+                        // Unknown allows a dead, unseeded scalar slot. A checked
+                        // view, its Mov alias or an ambiguous join cannot retire
+                        // under a scalar descriptor.
+                        not_view(*src)
+                            && (out[r] == ScalarSlotKind::Unknown || out[r].is_live_value())
+                            && fn_live
+                                .get(start_idx + idx + 1)
+                                .is_some_and(|live| !live.contains(r))
+                    }
+                }
+                Instruction::TryBegin { .. } | Instruction::TryEnd => true,
+                Instruction::TextExtended { sub_op, operands } => {
+                    if let Some(op) = super::backend::decode_runtime_text_op(*sub_op, operands) {
+                        match op {
+                            super::backend::RuntimeTextOp::Trim { dst, text, mode } => {
+                                if not_view(dst)
+                                    && req_read(&out, text, ScalarSlotKind::TaggedValue)
+                                    && req_read(&out, mode, ScalarSlotKind::Int)
+                                {
+                                    out[usize::from(dst.0)] = ScalarSlotKind::TaggedValue;
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            super::backend::RuntimeTextOp::HasPrefix { dst, text, prefix } => {
+                                if not_view(dst)
+                                    && req_read(&out, text, ScalarSlotKind::TaggedValue)
+                                    && req_read(&out, prefix, ScalarSlotKind::TaggedValue)
+                                {
+                                    out[usize::from(dst.0)] = ScalarSlotKind::Bool;
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            super::backend::RuntimeTextOp::HasSuffix { dst, text, suffix } => {
+                                if not_view(dst)
+                                    && req_read(&out, text, ScalarSlotKind::TaggedValue)
+                                    && req_read(&out, suffix, ScalarSlotKind::TaggedValue)
+                                {
+                                    out[usize::from(dst.0)] = ScalarSlotKind::Bool;
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            super::backend::RuntimeTextOp::Eq { dst, lhs, rhs } => {
+                                if not_view(dst)
+                                    && req_read(&out, lhs, ScalarSlotKind::TaggedValue)
+                                    && req_read(&out, rhs, ScalarSlotKind::TaggedValue)
+                                {
+                                    out[usize::from(dst.0)] = ScalarSlotKind::Bool;
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            super::backend::RuntimeTextOp::ByteLen { dst, text } => {
+                                if not_view(dst)
+                                    && req_read(&out, text, ScalarSlotKind::TaggedValue)
+                                {
+                                    out[usize::from(dst.0)] = ScalarSlotKind::Int;
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                        }
+                    } else {
+                        false
+                    }
                 }
                 Instruction::Mov { dst, src } => {
                     let sk = out[usize::from(src.0)];
@@ -5599,6 +6008,10 @@ fn verify_loop_regions(
                             }
                             Some(Constant::Float(_)) => {
                                 out[usize::from(dst.0)] = ScalarSlotKind::Float;
+                                true
+                            }
+                            Some(Constant::String(_)) => {
+                                out[usize::from(dst.0)] = ScalarSlotKind::TaggedValue;
                                 true
                             }
                             _ => false,
@@ -5782,6 +6195,7 @@ fn verify_loop_regions(
                         out[usize::from(dst.0)] = match elem {
                             ArrayElemKind::Float => ScalarSlotKind::Float,
                             ArrayElemKind::Int => ScalarSlotKind::Int,
+                            ArrayElemKind::TaggedValue => ScalarSlotKind::TaggedValue,
                         };
                         true
                     } else {
@@ -5796,11 +6210,11 @@ fn verify_loop_regions(
                             ..
                         } = out[usize::from(arr.0)]
                     {
-                        let exp = match elem {
-                            ArrayElemKind::Float => ScalarSlotKind::Float,
-                            ArrayElemKind::Int => ScalarSlotKind::Int,
-                        };
-                        req_read(&out, *value, exp)
+                        match elem {
+                            ArrayElemKind::Float => req_read(&out, *value, ScalarSlotKind::Float),
+                            ArrayElemKind::Int => req_read(&out, *value, ScalarSlotKind::Int),
+                            ArrayElemKind::TaggedValue => false,
+                        }
                     } else {
                         false
                     }
@@ -5823,11 +6237,11 @@ fn verify_loop_regions(
                             Some(ViewKind::List { .. } | ViewKind::DynamicArray { .. })
                         )
                     {
-                        let exp = match elem {
-                            ArrayElemKind::Float => ScalarSlotKind::Float,
-                            ArrayElemKind::Int => ScalarSlotKind::Int,
-                        };
-                        req_read(&out, val_r, exp)
+                        match elem {
+                            ArrayElemKind::Float => req_read(&out, val_r, ScalarSlotKind::Float),
+                            ArrayElemKind::Int => req_read(&out, val_r, ScalarSlotKind::Int),
+                            ArrayElemKind::TaggedValue => false,
+                        }
                     } else {
                         false
                     }

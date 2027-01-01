@@ -498,6 +498,11 @@ impl Locals {
         Self::cleanup(state, None);
     }
 
+    #[inline]
+    pub(in crate::interpreter) fn has_active_cleanup_for(&self, depth: usize) -> bool {
+        depth != 0 && (self.borrow_depth == depth || self.returned.departing(depth))
+    }
+
     fn cleanup(state: &mut InterpreterState, exit: Maybe<&terminal::Exit>) {
         let depth = state.call_stack.depth();
         let locals = &state.transient.local_lists;

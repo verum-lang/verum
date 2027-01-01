@@ -1539,7 +1539,7 @@ pub(in super::super) fn handle_drop_typed(state: &mut InterpreterState) -> Inter
 /// storage receipt, slot retirement, exception preservation, and local-borrow
 /// cleanup invariants of `apply_typed_drop`.
 #[inline]
-fn drop_typed_text(
+pub(crate) fn drop_typed_text(
     state: &mut InterpreterState,
     src: Reg,
 ) -> InterpreterResult<DispatchResult> {
@@ -1656,7 +1656,7 @@ pub(super) fn retire_typed_slot(state: &mut InterpreterState, src: Reg) {
 }
 
 #[inline]
-pub(super) fn retire_register(registers: &mut crate::interpreter::RegisterFile, base: u32, src: Reg) {
+pub(crate) fn retire_register(registers: &mut crate::interpreter::RegisterFile, base: u32, src: Reg) {
     registers.set(base, src, Value::unit());
     registers.bump_generation(registers.physical_slot(base + u32::from(src.0)));
 }

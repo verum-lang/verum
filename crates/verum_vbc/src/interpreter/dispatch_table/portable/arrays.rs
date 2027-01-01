@@ -113,6 +113,7 @@ impl View {
         match self.element {
             ArrayElemKind::Int => word.is_inline_int(),
             ArrayElemKind::Float => word.is_float(),
+            ArrayElemKind::TaggedValue => false,
         }
     }
 

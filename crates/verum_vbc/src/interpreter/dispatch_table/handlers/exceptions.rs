@@ -278,7 +278,7 @@ pub(in super::super) fn handle_try_begin(
     Ok(DispatchResult::Continue)
 }
 
-pub(super) fn push_handler(state: &mut InterpreterState, handler_pc: usize) {
+pub(crate) fn push_handler(state: &mut InterpreterState, handler_pc: usize) {
     // Get current context
     let stack_depth = state.call_stack.depth();
     let reg_base = state.reg_base() as usize;
@@ -314,7 +314,7 @@ pub(super) fn push_handler(state: &mut InterpreterState, handler_pc: usize) {
 ///
 /// Format: `TryEnd`
 /// Pops the current exception handler (normal exit from try block).
-pub(in super::super) fn handle_try_end(
+pub(crate) fn handle_try_end(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
     if !state.exception_handlers.peek().is_some_and(|handler| {

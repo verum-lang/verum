@@ -4364,6 +4364,11 @@ impl InterpreterState {
             .then_some(cache)
     }
 
+    #[inline]
+    pub(crate) fn has_active_local_borrows(&self) -> bool {
+        self.transient.has_active_local_borrows(self.call_stack.depth())
+    }
+
     /// Enforce the current policy where the executor actually borrows the
     /// cache. Individual dispatchers may have cached an earlier decision.
     #[inline]

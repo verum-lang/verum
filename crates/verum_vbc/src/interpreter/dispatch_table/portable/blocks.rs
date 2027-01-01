@@ -454,6 +454,7 @@ impl Piece<'_> {
                         | ViewKind::RecordFieldArray { elem, .. } => match elem {
                             ArrayElemKind::Int => ty == TypeId::INT,
                             ArrayElemKind::Float => ty == TypeId::FLOAT,
+                            ArrayElemKind::TaggedValue => false,
                         },
                         _ => false,
                     }

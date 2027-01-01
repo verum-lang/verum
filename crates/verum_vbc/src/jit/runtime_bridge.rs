@@ -28,7 +28,10 @@ use std::time::Instant;
 use super::{InterpreterError, InterpreterState, JitArrayView};
 use super::verify::{ScalarSlotKind, VerifiedArrayViewParam};
 use crate::instruction::{Opcode, Reg};
-use crate::interpreter::dispatch_table::handlers::{jit_views, list_storage};
+use crate::interpreter::dispatch_table::handlers::{
+    cbgr, exceptions, jit_views, list_storage, text_storage,
+};
+use crate::module::ConstId;
 use crate::value::Value;
 
 /// Runtime operation succeeded and all live views refreshed cleanly; continue
@@ -52,6 +55,13 @@ const ELEM_KIND_INT: u8 = 0;
 const ELEM_KIND_FLOAT: u8 = 1;
 const ELEM_KIND_BOOL: u8 = 2;
 const ELEM_KIND_UNIT: u8 = 3;
+
+/// Runtime text sub-operation tags packed into `jit_rt_text_op`'s `packed_meta` (T6978).
+pub(crate) const TEXT_OP_TRIM: u8 = 0;
+pub(crate) const TEXT_OP_HAS_PREFIX: u8 = 1;
+pub(crate) const TEXT_OP_HAS_SUFFIX: u8 = 2;
+pub(crate) const TEXT_OP_EQ: u8 = 3;
+pub(crate) const TEXT_OP_BYTE_LEN: u8 = 4;
 
 /// Per-cache telemetry for native JIT runtime bridge executions (T6963).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -84,10 +94,43 @@ impl RuntimeBridgeStats {
     }
 }
 
+/// Window-scoped validated read-only `Text` byte-slice cache entry (T6978).
+///
+/// Only populated from canonical `TextStorage::checked` + `read_extent` inside
+/// the current native window. Slot 0 caches the most recent non-literal heap
+/// `Text` (invalidated before every `DropTyped` or `ListFill`); Slot 1 caches
+/// an immutable `MODULE_LITERAL` heap `Text` whose `validate_release` succeeded.
+/// Never outlives a single native window.
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub(crate) struct CachedTextSlice {
+    pub bits: u64,
+    pub data: *const u8,
+    pub len: usize,
+    pub is_module_literal: bool,
+}
+
+impl Default for CachedTextSlice {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            bits: 0,
+            data: std::ptr::null(),
+            len: 0,
+            is_module_literal: false,
+        }
+    }
+}
+
 /// Live VM bridge state passed as the 7th parameter to `JitEntryFn`.
 /// Allocated on the Rust caller's stack for the duration of one native window.
+///
+/// `out_value` is pinned at byte offset `0` so native backends load callout
+/// results in a single zero-offset memory instruction (`LDR rd, [ctx, #0]` /
+/// `mov rd, [ctx + 0]`) after confirming `BRIDGE_OK`.
 #[repr(C)]
 pub(crate) struct JitRuntimeContext {
+    pub out_value: i64,
     pub state: *mut InterpreterState,
     pub reg_base: u32,
     pub views: *mut JitArrayView,
@@ -102,6 +145,7 @@ pub(crate) struct JitRuntimeContext {
     pub pending_error_pc: u32,
     pub pending_error_opcode: u8,
     pub stats: RuntimeBridgeStats,
+    pub text_cache: [CachedTextSlice; 2],
 }
 
 impl JitRuntimeContext {
@@ -117,6 +161,7 @@ impl JitRuntimeContext {
     ) -> Self {
         debug_assert_eq!(views.len(), view_params.len());
         Self {
+            out_value: 0,
             state: std::ptr::from_mut(state),
             reg_base,
             views: if views.is_empty() {
@@ -139,6 +184,7 @@ impl JitRuntimeContext {
             pending_error_pc: 0,
             pending_error_opcode: 0,
             stats: RuntimeBridgeStats::default(),
+            text_cache: [CachedTextSlice::default(); 2],
         }
     }
 }
@@ -274,6 +320,9 @@ pub(crate) unsafe extern "C" fn jit_rt_list_fill(
     };
     let list_val = state.registers.get(ctx.reg_base, Reg(list_param_reg));
 
+    // Invalidate window-scoped text cache before any heap allocation/mutation.
+    ctx.text_cache = [CachedTextSlice::default(); 2];
+
     // 3. Execute the single canonical Rust VBC intrinsic (zero C shim, zero second engine).
     //    Active reverse/Hessian autodiff taping was already rejected pre-effect above.
     match list_storage::fill_scalar_values(state, list_val, elem_val, Some(count_raw)) {
@@ -318,5 +367,417 @@ pub(crate) unsafe extern "C" fn jit_rt_list_fill(
                 BRIDGE_DEOPT_NEXT_PC
             }
         }
+    }
+}
+
+const _: () = assert!(std::mem::offset_of!(JitRuntimeContext, out_value) == 0);
+
+/// Shared pre-effect guard for all runtime bridge trampolines: verifies
+/// cancellation, timeout, metered budget, and active autodiff taping BEFORE
+/// any guest mutation, allocation, or handler push.
+#[inline]
+fn pre_effect_guard(ctx: &mut JitRuntimeContext, state: &InterpreterState) -> bool {
+    if state
+        .config
+        .cancel_flag
+        .as_ref()
+        .is_some_and(|flag| flag.load(Ordering::Relaxed))
+    {
+        ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+        return false;
+    }
+    if ctx
+        .timeout_deadline
+        .is_some_and(|deadline| Instant::now() >= deadline)
+    {
+        ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+        return false;
+    }
+    if ctx.metered {
+        let retired_so_far = if ctx.retired_ptr.is_null() {
+            0
+        } else {
+            // SAFETY: `retired_ptr` points to the caller's live `retired: u64`.
+            unsafe { *ctx.retired_ptr }
+        };
+        if ctx
+            .before_global_count
+            .saturating_add(retired_so_far)
+            .saturating_add(1)
+            > ctx.max_instructions
+        {
+            ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+            return false;
+        }
+    }
+    if state.scalar_recording.is_some()
+        || state.hessian_input.is_some()
+        || !state.grad_reg_nodes.is_empty()
+    {
+        ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+        return false;
+    }
+    true
+}
+
+#[inline]
+pub(crate) fn pack_pc_meta(tag: u16, vbc_pc: u32) -> u64 {
+    u64::from(tag) | (u64::from(vbc_pc) << 32)
+}
+
+#[inline]
+fn bridge_err(
+    ctx: &mut JitRuntimeContext,
+    vbc_pc: u32,
+    opcode: Opcode,
+    error: InterpreterError,
+) -> u32 {
+    ctx.stats.runtime_calls = ctx.stats.runtime_calls.saturating_add(1);
+    ctx.stats.errors = ctx.stats.errors.saturating_add(1);
+    ctx.pending_error = Some(error);
+    ctx.pending_error_pc = vbc_pc;
+    ctx.pending_error_opcode = opcode as u8;
+    BRIDGE_ERROR
+}
+
+/// Pure-Rust runtime bridge trampoline for `LoadK` of heap `Constant::String`
+/// literals (`> 6` UTF-8 bytes) via canonical `dispatch_table::load_constant` (T6978).
+///
+/// Writes the resulting raw 64-bit NaN-boxed `Value` bits to `ctx.out_value`.
+pub(crate) unsafe extern "C" fn jit_rt_load_const(
+    ctx_ptr: *mut JitRuntimeContext,
+    packed_meta: u64,
+    const_id_raw: i64,
+    _unused: i64,
+) -> u32 {
+    if ctx_ptr.is_null() {
+        return BRIDGE_DEOPT_AT_PC;
+    }
+    // SAFETY: `ctx_ptr` points to the live stack-allocated `JitRuntimeContext`.
+    let ctx = unsafe { &mut *ctx_ptr };
+    if ctx.state.is_null() {
+        ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+        return BRIDGE_DEOPT_AT_PC;
+    }
+    // SAFETY: `ctx.state` is exclusively borrowed for this native window.
+    let state = unsafe { &mut *ctx.state };
+    if !pre_effect_guard(ctx, state) {
+        return BRIDGE_DEOPT_AT_PC;
+    }
+    let vbc_pc = (packed_meta >> 32) as u32;
+    state.call_stack.set_pc(vbc_pc);
+    match crate::interpreter::dispatch_table::load_constant(state, ConstId(const_id_raw as u32)) {
+        Ok(val) => {
+            ctx.out_value = val.to_bits() as i64;
+            ctx.stats.runtime_calls = ctx.stats.runtime_calls.saturating_add(1);
+            ctx.stats.native_continuations = ctx.stats.native_continuations.saturating_add(1);
+            BRIDGE_OK
+        }
+        Err(err) => bridge_err(ctx, vbc_pc, Opcode::LoadK, err),
+    }
+}
+
+/// Pure-Rust runtime bridge trampoline for checked `TextExtended` operations
+/// (`Trim`, `HasPrefix`, `HasSuffix`, `Eq`, `ByteLen`) (T6978).
+///
+/// Delegates directly to canonical `text_storage::*` helpers and writes the
+/// resulting 64-bit word (raw `TaggedValue` bits for `Trim`, `0`/`1` `Bool`
+/// for predicates, `i64` length for `ByteLen`) into `ctx.out_value`.
+pub(crate) unsafe extern "C" fn jit_rt_text_op(
+    ctx_ptr: *mut JitRuntimeContext,
+    packed_meta: u64,
+    arg_a: i64,
+    arg_b: i64,
+) -> u32 {
+    if ctx_ptr.is_null() {
+        return BRIDGE_DEOPT_AT_PC;
+    }
+    // SAFETY: `ctx_ptr` points to the live stack-allocated `JitRuntimeContext`.
+    let ctx = unsafe { &mut *ctx_ptr };
+    if ctx.state.is_null() {
+        ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+        return BRIDGE_DEOPT_AT_PC;
+    }
+    // SAFETY: `ctx.state` is exclusively borrowed for this native window.
+    let state = unsafe { &mut *ctx.state };
+    if !pre_effect_guard(ctx, state) {
+        return BRIDGE_DEOPT_AT_PC;
+    }
+    let op_tag = (packed_meta & 0xFF) as u8;
+    let vbc_pc = (packed_meta >> 32) as u32;
+    let a = Value::from_bits(arg_a as u64);
+    if a.is_cbgr_regref() {
+        ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+        return BRIDGE_DEOPT_AT_PC;
+    }
+    if matches!(op_tag, TEXT_OP_HAS_PREFIX | TEXT_OP_HAS_SUFFIX | TEXT_OP_EQ) {
+        let b = Value::from_bits(arg_b as u64);
+        if b.is_cbgr_regref() {
+            ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+            return BRIDGE_DEOPT_AT_PC;
+        }
+    }
+    state.call_stack.set_pc(vbc_pc);
+    let res: Result<i64, InterpreterError> = match op_tag {
+        TEXT_OP_TRIM => {
+            let mode_val = if (0..=2).contains(&arg_b) {
+                Value::from_i64(arg_b)
+            } else {
+                Value::from_i64(3)
+            };
+            text_storage::trim_checked(state, a, mode_val).map(|v| {
+                // Prime Slot 0 with the newly allocated non-literal heap Text so
+                // subsequent `HasPrefix`/`HasSuffix`/`Eq` calls skip heap lookup.
+                if v.is_regular_ptr()
+                    && !v.is_nil()
+                    && let Ok(storage) = text_storage::TextStorage::checked(state, v)
+                    && storage.read_extent(state).is_ok()
+                {
+                    ctx.text_cache[0] = CachedTextSlice {
+                        bits: v.to_bits(),
+                        data: storage.data,
+                        len: storage.len,
+                        is_module_literal: false,
+                    };
+                }
+                v.to_bits() as i64
+            })
+        }
+        TEXT_OP_HAS_PREFIX => {
+            let b = Value::from_bits(arg_b as u64);
+            let mut sa = [0u8; 6];
+            let mut sb = [0u8; 6];
+            if let (Some(ha), Some(pb)) = (
+                resolve_cached_text_bytes(&mut ctx.text_cache, state, a, &mut sa),
+                resolve_cached_text_bytes(&mut ctx.text_cache, state, b, &mut sb),
+            ) {
+                Ok(i64::from(ha.starts_with(pb)))
+            } else {
+                text_storage::has_prefix(state, a, b).map(i64::from)
+            }
+        }
+        TEXT_OP_HAS_SUFFIX => {
+            let b = Value::from_bits(arg_b as u64);
+            let mut sa = [0u8; 6];
+            let mut sb = [0u8; 6];
+            if let (Some(ha), Some(sb_bytes)) = (
+                resolve_cached_text_bytes(&mut ctx.text_cache, state, a, &mut sa),
+                resolve_cached_text_bytes(&mut ctx.text_cache, state, b, &mut sb),
+            ) {
+                Ok(i64::from(ha.ends_with(sb_bytes)))
+            } else {
+                text_storage::has_suffix(state, a, b).map(i64::from)
+            }
+        }
+        TEXT_OP_EQ => {
+            let b = Value::from_bits(arg_b as u64);
+            let mut sa = [0u8; 6];
+            let mut sb = [0u8; 6];
+            if let (Some(ha), Some(hb)) = (
+                resolve_cached_text_bytes(&mut ctx.text_cache, state, a, &mut sa),
+                resolve_cached_text_bytes(&mut ctx.text_cache, state, b, &mut sb),
+            ) {
+                Ok(i64::from(ha == hb))
+            } else {
+                text_storage::eq_checked(state, a, b).map(i64::from)
+            }
+        }
+        TEXT_OP_BYTE_LEN => {
+            let mut sa = [0u8; 6];
+            if let Some(ha) = resolve_cached_text_bytes(&mut ctx.text_cache, state, a, &mut sa) {
+                Ok(ha.len() as i64)
+            } else {
+                text_storage::extents(state, a).map(|(len, _)| len as i64)
+            }
+        }
+        _ => {
+            ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+            return BRIDGE_DEOPT_AT_PC;
+        }
+    };
+    match res {
+        Ok(out) => {
+            ctx.out_value = out;
+            ctx.stats.runtime_calls = ctx.stats.runtime_calls.saturating_add(1);
+            ctx.stats.native_continuations = ctx.stats.native_continuations.saturating_add(1);
+            BRIDGE_OK
+        }
+        Err(err) => bridge_err(ctx, vbc_pc, Opcode::TextExtended, err),
+    }
+}
+
+/// Pure-Rust runtime bridge trampoline for `DropTyped { src, type_ref: Concrete(TypeId::TEXT) }`
+/// on heap-pointer / non-trivial `Text` values (inline fast-path handles `SmallString`/`Unit`) (T6978).
+///
+/// Synchronizes `src` into `state.registers`, delegates to canonical
+/// `cbgr::drop_typed_text`, and writes `Value::unit().to_bits()` to `ctx.out_value`.
+pub(crate) unsafe extern "C" fn jit_rt_drop_typed_text(
+    ctx_ptr: *mut JitRuntimeContext,
+    packed_meta: u64,
+    val_bits: i64,
+    _unused: i64,
+) -> u32 {
+    if ctx_ptr.is_null() {
+        return BRIDGE_DEOPT_AT_PC;
+    }
+    // SAFETY: `ctx_ptr` points to the live stack-allocated `JitRuntimeContext`.
+    let ctx = unsafe { &mut *ctx_ptr };
+    if ctx.state.is_null() {
+        ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+        return BRIDGE_DEOPT_AT_PC;
+    }
+    // SAFETY: `ctx.state` is exclusively borrowed for this native window.
+    let state = unsafe { &mut *ctx.state };
+    if !pre_effect_guard(ctx, state) {
+        return BRIDGE_DEOPT_AT_PC;
+    }
+    let src = Reg((packed_meta & 0xFFFF) as u16);
+    let vbc_pc = (packed_meta >> 32) as u32;
+    let bits = val_bits as u64;
+    // Fast-path for a verified immutable `MODULE_LITERAL` cached in Slot 1
+    // during this native window: `validate_release` already succeeded and
+    // `destroy_validated` is a guaranteed no-op; retire the slot directly.
+    if bits != 0 && ctx.text_cache[1].bits == bits && ctx.text_cache[1].is_module_literal {
+        cbgr::retire_register(&mut state.registers, ctx.reg_base, src);
+        ctx.out_value = Value::unit().to_bits() as i64;
+        ctx.stats.runtime_calls = ctx.stats.runtime_calls.saturating_add(1);
+        ctx.stats.native_continuations = ctx.stats.native_continuations.saturating_add(1);
+        return BRIDGE_OK;
+    }
+    // Clear Slot 0 (mutable/droppable heap Text) before releasing storage.
+    ctx.text_cache[0] = CachedTextSlice::default();
+    state.call_stack.set_pc(vbc_pc);
+    let prev = state.registers.get(ctx.reg_base, src);
+    state
+        .registers
+        .set(ctx.reg_base, src, Value::from_bits(bits));
+    match cbgr::drop_typed_text(state, src) {
+        Ok(_) => {
+            ctx.out_value = Value::unit().to_bits() as i64;
+            ctx.stats.runtime_calls = ctx.stats.runtime_calls.saturating_add(1);
+            ctx.stats.native_continuations = ctx.stats.native_continuations.saturating_add(1);
+            BRIDGE_OK
+        }
+        Err(err) => {
+            state.registers.set(ctx.reg_base, src, prev);
+            bridge_err(ctx, vbc_pc, Opcode::Extended, err)
+        }
+    }
+}
+
+/// Resolve a `SmallString` or validated direct heap `Text` against the
+/// window-scoped 2-slot cache (`Slot 0` = transient heap Text, `Slot 1` =
+/// immutable `MODULE_LITERAL`). Returns `None` for references, byte slices,
+/// or invalid values so callers fall through to canonical `text_storage::*`.
+#[inline]
+fn resolve_cached_text_bytes<'a>(
+    cache: &mut [CachedTextSlice; 2],
+    state: &'a InterpreterState,
+    val: Value,
+    small_buf: &'a mut [u8; 6],
+) -> Option<&'a [u8]> {
+    if val.is_small_string() {
+        let ss = val.as_small_string();
+        let len = ss.len();
+        small_buf[..len].copy_from_slice(ss.as_bytes());
+        return Some(&small_buf[..len]);
+    }
+    let bits = val.to_bits();
+    for slot in cache.iter() {
+        if slot.bits == bits {
+            if slot.len == 0 {
+                return Some(&[]);
+            }
+            // SAFETY: `slot` was validated via `TextStorage::checked` + `read_extent`
+            // during this native window; Slot 0 is cleared before any drop/mutation
+            // and Slot 1 only stores immutable `MODULE_LITERAL` storage.
+            return Some(unsafe { std::slice::from_raw_parts(slot.data, slot.len) });
+        }
+    }
+    if val.is_regular_ptr() && !val.is_nil() {
+        if let Ok(storage) = text_storage::TextStorage::checked(state, val)
+            && storage.read_extent(state).is_ok()
+        {
+            let is_lit = storage
+                .object
+                .header()
+                .flags
+                .contains(crate::interpreter::ObjectFlags::MODULE_LITERAL)
+                && storage.validate_release(state).is_ok();
+            cache[usize::from(is_lit)] = CachedTextSlice {
+                bits,
+                data: storage.data,
+                len: storage.len,
+                is_module_literal: is_lit,
+            };
+            if storage.len == 0 {
+                return Some(&[]);
+            }
+            // SAFETY: `TextStorage::checked` + `read_extent` proved live `[data..data+len)`.
+            return Some(unsafe { std::slice::from_raw_parts(storage.data, storage.len) });
+        }
+    }
+    None
+}
+
+/// Pure-Rust runtime bridge trampoline for `TryBegin { handler_offset }` (T6978).
+pub(crate) unsafe extern "C" fn jit_rt_try_begin(
+    ctx_ptr: *mut JitRuntimeContext,
+    packed_meta: u64,
+    handler_pc: i64,
+    _unused: i64,
+) -> u32 {
+    if ctx_ptr.is_null() {
+        return BRIDGE_DEOPT_AT_PC;
+    }
+    // SAFETY: `ctx_ptr` points to the live stack-allocated `JitRuntimeContext`.
+    let ctx = unsafe { &mut *ctx_ptr };
+    if ctx.state.is_null() {
+        ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+        return BRIDGE_DEOPT_AT_PC;
+    }
+    // SAFETY: `ctx.state` is exclusively borrowed for this native window.
+    let state = unsafe { &mut *ctx.state };
+    if !pre_effect_guard(ctx, state) {
+        return BRIDGE_DEOPT_AT_PC;
+    }
+    let vbc_pc = (packed_meta >> 32) as u32;
+    state.call_stack.set_pc(vbc_pc);
+    exceptions::push_handler(state, handler_pc as usize);
+    ctx.stats.runtime_calls = ctx.stats.runtime_calls.saturating_add(1);
+    ctx.stats.native_continuations = ctx.stats.native_continuations.saturating_add(1);
+    BRIDGE_OK
+}
+
+/// Pure-Rust runtime bridge trampoline for `TryEnd` (T6978).
+pub(crate) unsafe extern "C" fn jit_rt_try_end(
+    ctx_ptr: *mut JitRuntimeContext,
+    packed_meta: u64,
+    _a: i64,
+    _b: i64,
+) -> u32 {
+    if ctx_ptr.is_null() {
+        return BRIDGE_DEOPT_AT_PC;
+    }
+    // SAFETY: `ctx_ptr` points to the live stack-allocated `JitRuntimeContext`.
+    let ctx = unsafe { &mut *ctx_ptr };
+    if ctx.state.is_null() {
+        ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+        return BRIDGE_DEOPT_AT_PC;
+    }
+    // SAFETY: `ctx.state` is exclusively borrowed for this native window.
+    let state = unsafe { &mut *ctx.state };
+    if !pre_effect_guard(ctx, state) {
+        return BRIDGE_DEOPT_AT_PC;
+    }
+    let vbc_pc = (packed_meta >> 32) as u32;
+    state.call_stack.set_pc(vbc_pc);
+    match exceptions::handle_try_end(state) {
+        Ok(_) => {
+            ctx.stats.runtime_calls = ctx.stats.runtime_calls.saturating_add(1);
+            ctx.stats.native_continuations = ctx.stats.native_continuations.saturating_add(1);
+            BRIDGE_OK
+        }
+        Err(err) => bridge_err(ctx, vbc_pc, Opcode::TryEnd, err),
     }
 }

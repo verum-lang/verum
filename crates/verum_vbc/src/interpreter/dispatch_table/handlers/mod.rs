@@ -158,7 +158,7 @@ pub(super) mod debug;
 pub(crate) mod memory_collections;
 
 // CBGR references (0x70-0x78)
-pub(super) mod cbgr;
+pub(crate) mod cbgr;
 
 // Pattern matching + variants (0x80-0x95 subset)
 pub(super) mod pattern_matching;
@@ -173,7 +173,7 @@ pub(super) mod string_ops;
 pub(super) mod generators;
 
 // Exception handling (0xD0-0xD3)
-pub(super) mod exceptions;
+pub(crate) mod exceptions;
 
 // Method dispatch (CallM 0x5D resolution)
 pub(super) mod method_dispatch;
@@ -200,7 +200,7 @@ pub(super) mod envelope;
 pub(super) mod extended;
 mod retain_copy;
 mod copy_typed;
-mod text_storage;
+pub(crate) mod text_storage;
 mod byte_span;
 pub(super) mod ffi_extended;
 // Family gateways (T0852) — honest homes for the ex-FfiExtended squatters.

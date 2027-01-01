@@ -14,9 +14,10 @@ use super::verify::{
 };
 use crate::instruction::{
     BinaryFloatOp, BinaryIntOp, BitwiseOp, CompareOp, Instruction, MathSubOpcode, MemSubOpcode,
-    Reg, UnaryFloatOp, UnaryIntOp,
+    Reg, TextSubOpcode, UnaryFloatOp, UnaryIntOp,
 };
 use crate::typed_facts::ValueRep;
+use crate::types::{TypeId, TypeRef};
 use verum_common::List;
 
 /// Native baseline JIT exit status codes shared by all target backends.
@@ -42,6 +43,93 @@ pub(crate) fn decode_list_fill(sub_op: u8, operands: &[u8]) -> Option<(Reg, Reg,
         return None;
     }
     Some((list_reg, val_reg, count_reg))
+}
+
+/// Decoded `TextExtended` operation admitted by the native runtime bridge (T6978).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RuntimeTextOp {
+    Trim { dst: Reg, text: Reg, mode: Reg },
+    HasPrefix { dst: Reg, text: Reg, prefix: Reg },
+    HasSuffix { dst: Reg, text: Reg, suffix: Reg },
+    Eq { dst: Reg, lhs: Reg, rhs: Reg },
+    ByteLen { dst: Reg, text: Reg },
+}
+
+impl RuntimeTextOp {
+    #[inline]
+    pub(crate) const fn dst(self) -> Reg {
+        match self {
+            Self::Trim { dst, .. }
+            | Self::HasPrefix { dst, .. }
+            | Self::HasSuffix { dst, .. }
+            | Self::Eq { dst, .. }
+            | Self::ByteLen { dst, .. } => dst,
+        }
+    }
+}
+
+/// Decode checked `TextExtended` operations admitted by the T6978 runtime bridge,
+/// failing closed on trailing bytes or unsupported sub-opcodes.
+pub(crate) fn decode_runtime_text_op(sub_op: u8, operands: &[u8]) -> Option<RuntimeTextOp> {
+    let op = TextSubOpcode::from_byte(sub_op)?;
+    match op {
+        TextSubOpcode::Trim => {
+            let [dst, text, mode] =
+                crate::encoding::decode_text_ternary(operands, "Text trim").ok()?;
+            Some(RuntimeTextOp::Trim { dst, text, mode })
+        }
+        TextSubOpcode::HasPrefix => {
+            let [dst, text, prefix] =
+                crate::encoding::decode_text_ternary(operands, "Text has_prefix").ok()?;
+            Some(RuntimeTextOp::HasPrefix { dst, text, prefix })
+        }
+        TextSubOpcode::HasSuffix => {
+            let [dst, text, suffix] =
+                crate::encoding::decode_text_ternary(operands, "Text has_suffix").ok()?;
+            Some(RuntimeTextOp::HasSuffix { dst, text, suffix })
+        }
+        TextSubOpcode::Eq => {
+            let [dst, lhs, rhs] = crate::encoding::decode_text_ternary(operands, "Text eq").ok()?;
+            Some(RuntimeTextOp::Eq { dst, lhs, rhs })
+        }
+        TextSubOpcode::ByteLen => {
+            let [dst, text] =
+                crate::encoding::decode_text_binary(operands, "Text byte_len").ok()?;
+            Some(RuntimeTextOp::ByteLen { dst, text })
+        }
+        _ => None,
+    }
+}
+
+/// True iff `item` lowers via a `JitRuntimeBridge` callout (flushing dirty
+/// cached registers before the op and retiring metered steps inline).
+#[inline]
+pub(crate) fn is_runtime_bridge_item(item: &VerifiedInstruction) -> bool {
+    if item.deopt_to_tier0 {
+        return false;
+    }
+    match &item.instr {
+        Instruction::MemExtended { sub_op, operands } => {
+            decode_list_fill(*sub_op, operands).is_some()
+        }
+        Instruction::TextExtended { sub_op, operands } => {
+            decode_runtime_text_op(*sub_op, operands).is_some()
+        }
+        Instruction::LoadK { .. } => item.const_bits.is_none(),
+        Instruction::DropTyped {
+            src,
+            type_ref: TypeRef::Concrete(id),
+        } => {
+            *id == TypeId::TEXT
+                && item
+                    .in_slot_kinds
+                    .get(usize::from(src.0))
+                    .copied()
+                    == Some(ScalarSlotKind::TaggedValue)
+        }
+        Instruction::TryBegin { .. } | Instruction::TryEnd => true,
+        _ => false,
+    }
 }
 
 /// Supported native baseline JIT CPU architectures.
@@ -454,9 +542,50 @@ pub(crate) fn instr_uses_defs(
     }
     match &item.instr {
         Instruction::Nop
-        | Instruction::DropTyped { .. }
         | Instruction::Jmp { .. }
+        | Instruction::TryBegin { .. }
+        | Instruction::TryEnd
         | Instruction::RetV => {}
+        Instruction::DropTyped { src, type_ref } => {
+            if matches!(type_ref, TypeRef::Concrete(id) if *id == TypeId::TEXT) {
+                on_use(src.0);
+                on_def(src.0);
+            }
+        }
+        Instruction::TextExtended { sub_op, operands } => {
+            if let Some(op) = decode_runtime_text_op(*sub_op, operands) {
+                match op {
+                    RuntimeTextOp::Trim { dst, text, mode } => {
+                        on_use(text.0);
+                        on_use(mode.0);
+                        on_def(dst.0);
+                    }
+                    RuntimeTextOp::HasPrefix { dst, text, prefix } => {
+                        on_use(text.0);
+                        on_use(prefix.0);
+                        on_def(dst.0);
+                    }
+                    RuntimeTextOp::HasSuffix { dst, text, suffix } => {
+                        on_use(text.0);
+                        on_use(suffix.0);
+                        on_def(dst.0);
+                    }
+                    RuntimeTextOp::Eq { dst, lhs, rhs } => {
+                        on_use(lhs.0);
+                        on_use(rhs.0);
+                        on_def(dst.0);
+                    }
+                    RuntimeTextOp::ByteLen { dst, text } => {
+                        on_use(text.0);
+                        on_def(dst.0);
+                    }
+                }
+            } else {
+                for r in 0..reg_count {
+                    on_use(r);
+                }
+            }
+        }
         Instruction::Mov { dst, src }
         | Instruction::CloneTyped { dst, src, .. }
         | Instruction::Not { dst, src }
@@ -785,6 +914,7 @@ pub(crate) fn compute_loop_reg_plan(
                 ScalarSlotKind::Float => int_ok[r] = false,
                 ScalarSlotKind::Int | ScalarSlotKind::Bool => float_ok[r] = false,
                 ScalarSlotKind::Unit
+                | ScalarSlotKind::TaggedValue
                 | ScalarSlotKind::ArrayView { .. }
                 | ScalarSlotKind::RecordView { .. } => {
                     int_ok[r] = false;
@@ -881,9 +1011,47 @@ pub(crate) fn compute_loop_reg_plan(
 
         match &item.instr {
             Instruction::Nop
-            | Instruction::DropTyped { .. }
             | Instruction::Jmp { .. }
+            | Instruction::TryBegin { .. }
+            | Instruction::TryEnd
             | Instruction::RetV => {}
+            Instruction::DropTyped { src, type_ref } => {
+                if matches!(type_ref, TypeRef::Concrete(id) if *id == TypeId::TEXT) {
+                    disq!(src.0);
+                }
+            }
+            Instruction::TextExtended { sub_op, operands } => {
+                if let Some(op) = decode_runtime_text_op(*sub_op, operands) {
+                    match op {
+                        RuntimeTextOp::Trim { dst, text, mode } => {
+                            disq!(text.0);
+                            use_int!(mode.0);
+                            disq!(dst.0);
+                        }
+                        RuntimeTextOp::HasPrefix { dst, text, prefix } => {
+                            disq!(text.0);
+                            disq!(prefix.0);
+                            def_int!(dst.0, true);
+                        }
+                        RuntimeTextOp::HasSuffix { dst, text, suffix } => {
+                            disq!(text.0);
+                            disq!(suffix.0);
+                            def_int!(dst.0, true);
+                        }
+                        RuntimeTextOp::Eq { dst, lhs, rhs } => {
+                            disq!(lhs.0);
+                            disq!(rhs.0);
+                            def_int!(dst.0, true);
+                        }
+                        RuntimeTextOp::ByteLen { dst, text } => {
+                            disq!(text.0);
+                            def_int!(dst.0, true);
+                        }
+                    }
+                } else {
+                    disqualify_all(&mut int_ok, &mut float_ok);
+                }
+            }
             Instruction::Mov { dst, src } | Instruction::CloneTyped { dst, src, .. } => {
                 if dst != src {
                     match kind_of(src.0) {
@@ -1032,6 +1200,7 @@ pub(crate) fn compute_loop_reg_plan(
                     match elem {
                         ArrayElemKind::Float => def_float!(dst.0),
                         ArrayElemKind::Int => def_int!(dst.0, true),
+                        ArrayElemKind::TaggedValue => disq!(dst.0),
                     }
                 } else {
                     disq!(dst.0);
@@ -1051,6 +1220,7 @@ pub(crate) fn compute_loop_reg_plan(
                     match elem {
                         ArrayElemKind::Float => use_float!(value.0),
                         ArrayElemKind::Int => use_int!(value.0),
+                        ArrayElemKind::TaggedValue => disq!(value.0),
                     }
                 } else {
                     disq!(value.0);
@@ -1251,7 +1421,7 @@ pub(crate) fn compute_loop_reg_plan(
 /// the guard actually fires (zero hot-path store cost, exact Tier-0 parity).
 #[inline]
 fn instr_is_cache_barrier(item: &VerifiedInstruction, cvt_fi_clears_cache: bool) -> bool {
-    if item.deopt_to_tier0 {
+    if item.deopt_to_tier0 || is_runtime_bridge_item(item) {
         return true;
     }
     match &item.instr {
@@ -1266,7 +1436,6 @@ fn instr_is_cache_barrier(item: &VerifiedInstruction, cvt_fi_clears_cache: bool)
             decode_pure_unary_math_f64(*sub_op, operands),
             Some((MathSubOpcode::AbsF64 | MathSubOpcode::SqrtF64, _, _))
         ),
-        Instruction::MemExtended { .. } => true,
         _ => false,
     }
 }
@@ -1307,6 +1476,13 @@ pub(crate) fn instr_unconditional_def(item: &VerifiedInstruction) -> Option<u16>
         Instruction::MathExtended { sub_op, operands } => {
             decode_pure_unary_math_f64(*sub_op, operands).map(|(_, dst, _)| dst.0)
         }
+        Instruction::TextExtended { sub_op, operands } => {
+            decode_runtime_text_op(*sub_op, operands).map(|op| op.dst().0)
+        }
+        Instruction::DropTyped {
+            src,
+            type_ref: TypeRef::Concrete(id),
+        } if *id == TypeId::TEXT => Some(src.0),
         _ => None,
     }
 }
