@@ -2278,7 +2278,7 @@ impl HoareLogic {
         match &expr.kind {
             ExprKind::Literal(lit) => {
                 match &lit.kind {
-                    verum_ast::LiteralKind::Int(n) => Ok(SmtExpr::int(n.value as i64)),
+                    verum_ast::LiteralKind::Int(n) => Ok(SmtExpr::integer_literal(n)),
                     verum_ast::LiteralKind::Float(f) => Ok(SmtExpr::real(f.value)),
                     verum_ast::LiteralKind::Bool(b) => Ok(SmtExpr::bool(*b)),
                     verum_ast::LiteralKind::Text(s) => {
@@ -3110,7 +3110,7 @@ impl HoareLogic {
     /// Convert a literal expression to SMT
     fn literal_to_smt(&self, lit: &verum_ast::Literal) -> Result<SmtExpr, WPError> {
         match &lit.kind {
-            verum_ast::LiteralKind::Int(n) => Ok(SmtExpr::int(n.value as i64)),
+            verum_ast::LiteralKind::Int(n) => Ok(SmtExpr::integer_literal(n)),
             verum_ast::LiteralKind::Bool(b) => Ok(SmtExpr::bool(*b)),
             verum_ast::LiteralKind::Char(c) => Ok(SmtExpr::int(*c as i64)),
             verum_ast::LiteralKind::Float(f) => Ok(SmtExpr::real(f.value)),

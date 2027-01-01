@@ -398,6 +398,35 @@ impl SmtExpr {
         SmtExpr::IntConst(value)
     }
 
+    /// Embed the signed AST value, or the full bit pattern of an explicit
+    /// U128, in mathematical Int. An untagged positive token above
+    /// i128::MAX must be distinguished before conversion to this AST.
+    pub(crate) fn integer_literal(lit: &verum_ast::IntLit) -> Self {
+        let unsigned = matches!(&lit.suffix, Some(verum_ast::literal::IntSuffix::U128));
+        if (!unsigned || lit.value >= 0)
+            && let Ok(small) = i64::try_from(lit.value)
+        {
+            return Self::int(small);
+        }
+
+        // Four base-2^32 digits fit the existing i64 leaves. Sign-extend
+        // only the leading word. All arithmetic takes place in the solver,
+        // including for i128::MIN and U128::MAX.
+        let bytes = lit.value.to_be_bytes();
+        let (words, _) = bytes.as_chunks::<4>();
+        let high = if unsigned {
+            i64::from(u32::from_be_bytes(words[0]))
+        } else {
+            i64::from(i32::from_be_bytes(words[0]))
+        };
+        words[1..].iter().fold(Self::int(high), |acc, &word| {
+            Self::add(
+                Self::mul(acc, Self::int(1_i64 << 32)),
+                Self::int(i64::from(u32::from_be_bytes(word))),
+            )
+        })
+    }
+
     /// Create a boolean constant
     pub fn bool(value: bool) -> Self {
         SmtExpr::BoolConst(value)
@@ -574,7 +603,7 @@ impl SmtExpr {
             SmtExpr::Var(v) => v.smtlib_name(),
             SmtExpr::IntConst(n) => {
                 if *n < 0 {
-                    Text::from(format!("(- {})", -n))
+                    Text::from(format!("(- {})", n.unsigned_abs()))
                 } else {
                     Text::from(format!("{}", n))
                 }
@@ -5187,7 +5216,7 @@ impl VCGenerator {
     fn translate_literal(&self, lit: &verum_ast::literal::Literal) -> SmtExpr {
         use verum_ast::literal::{LiteralKind, StringLit};
         match &lit.kind {
-            LiteralKind::Int(int_lit) => SmtExpr::IntConst(int_lit.value as i64),
+            LiteralKind::Int(int_lit) => SmtExpr::integer_literal(int_lit),
             LiteralKind::Float(float_lit) => SmtExpr::RealConst(float_lit.value),
             LiteralKind::Bool(b) => SmtExpr::BoolConst(*b),
             LiteralKind::Text(s) => {
