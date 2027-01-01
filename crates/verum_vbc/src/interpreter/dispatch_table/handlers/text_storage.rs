@@ -623,6 +623,17 @@ pub(super) fn split_checked(
     text_val: Value,
     sep_val: Value,
 ) -> InterpreterResult<Value> {
+    split_checked_with_view(state, text_val, sep_val).map(|(list, _)| list)
+}
+
+/// Checked `Text.split` that also returns the freshly published `(data_ptr, len)`
+/// slice of the new `List<Text>` backing so `JitRuntimeBridge` can populate its
+/// window-scoped `CachedListSlice` without a redundant heap lookup.
+pub(crate) fn split_checked_with_view(
+    state: &mut InterpreterState,
+    text_val: Value,
+    sep_val: Value,
+) -> InterpreterResult<(Value, (*const u64, usize))> {
     let source = CheckedTextBytes::resolve(state, text_val)?;
     let sep = CheckedTextBytes::resolve(state, sep_val)?;
     let haystack = source.as_slice();
@@ -633,7 +644,7 @@ pub(super) fn split_checked(
     if needle.is_empty() || needle.len() > haystack.len() {
         let mut out = SplitOutput::new(state, 1)?;
         out.push(&source, 0, haystack.len())?;
-        return out.publish();
+        return out.publish_with_view();
     }
     if let [byte] = needle {
         return split_matches(state, &source, 1, memchr::memchr_iter(*byte, haystack));
@@ -650,7 +661,7 @@ fn split_matches(
     source: &CheckedTextBytes,
     width: usize,
     mut matches: impl Iterator<Item = usize> + Clone,
-) -> InterpreterResult<Value> {
+) -> InterpreterResult<(Value, (*const u64, usize))> {
     let mut prefix = [0; 8];
     let mut used = 0;
     for pos in matches.by_ref().take(prefix.len()) {
@@ -671,7 +682,7 @@ fn split_matches(
         }
     }
     out.push(source, start, source.as_slice().len())?;
-    out.publish()
+    out.publish_with_view()
 }
 
 /// Own the unpublished prefix, including its backing and list descriptor.
@@ -719,13 +730,20 @@ impl<'a> SplitOutput<'a> {
         Ok(())
     }
 
-    fn publish(mut self) -> InterpreterResult<Value> {
+    #[cfg(test)]
+    fn publish(self) -> InterpreterResult<Value> {
+        self.publish_with_view().map(|(v, _)| v)
+    }
+
+    fn publish_with_view(mut self) -> InterpreterResult<(Value, (*const u64, usize))> {
         let backing = self.backing.as_mut().expect("unpublished split");
         let list = self.list.as_mut().expect("allocated split descriptor");
         if self.initialized != backing.size() as usize / size_of::<Value>() {
             return Err(invalid("Text split did not fill its checked extent"));
         }
-        let count = Value::from_i64(self.initialized as i64);
+        let len = self.initialized;
+        let data_ptr = backing.data_ptr().cast::<u64>();
+        let count = Value::from_i64(len as i64);
         // SAFETY: all slots are initialized and this fresh descriptor
         // has exactly three fields. No guest code runs before transfer.
         unsafe {
@@ -739,7 +757,7 @@ impl<'a> SplitOutput<'a> {
         let value = Value::from_ptr(list.as_ptr());
         self.backing = None;
         self.list = None;
-        Ok(value)
+        Ok((value, (data_ptr, len)))
     }
 }
 

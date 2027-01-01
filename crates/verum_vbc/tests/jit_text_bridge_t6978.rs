@@ -1001,3 +1001,520 @@ fn concat_direct_or_display_fallback_preserves_owners_and_charges() {
         }
     }
 }
+
+/// Read UTF-8 bytes from a guest `Text` `Value` (`SmallString` or heap `TEXT_INLINE`).
+fn guest_text_to_string(interp: &verum_vbc::interpreter::Interpreter, v: Value) -> String {
+    interp.read_text(v).expect("valid guest Text").to_string()
+}
+
+/// Allocate an owned heap or small-string `Text` value inside `interp`.
+fn alloc_guest_text(interp: &mut verum_vbc::interpreter::Interpreter, s: &str) -> Value {
+    if let Some(small) = Value::from_small_string(s) {
+        small
+    } else {
+        let obj = interp
+            .state
+            .heap
+            .alloc_text(s.as_bytes())
+            .expect("alloc guest text");
+        Value::from_ptr(obj.as_ptr())
+    }
+}
+
+/// Build a whole-function `fn route(filename: Text) -> Text` matching
+/// `scripts/ci/mixed_workloads/routes.vr`'s exact instruction mix:
+/// `TryBegin`, `LoadK(String)` (both inline `SmallString` and heap `MODULE_LITERAL`),
+/// `TextExtended::{Split, Eq, HasSuffix}`, `Len`/`GetE` on local `TaggedValue`
+/// `List<Text>`, `Concat`, `DropTyped(Text)`, `DropTyped(List<Text>)`, `TryEnd`,
+/// `Ret(Text)`, and unreachable unwind handler with `RethrowException` (T6999/T6978).
+fn build_whole_route_module(trigger_oob_at_idx: Option<i64>) -> (VbcModule, FunctionId) {
+    let mut m = VbcModule::new("t6999_whole_route".to_string());
+    let list_text_ty = TypeRef::Instantiated {
+        base: TypeId::LIST,
+        args: vec![TypeRef::Concrete(TypeId::TEXT)],
+    };
+    let text_ty = TypeRef::Concrete(TypeId::TEXT);
+
+    let c_slash = add_str_const(&mut m, "/");
+    let c_other = add_str_const(&mut m, "other");
+    let c_crates = add_str_const(&mut m, "crates");
+    let c_rs = add_str_const(&mut m, ".rs");
+    let c_tests = add_str_const(&mut m, "tests");
+    let c_benches = add_str_const(&mut m, "benches"); // 7B -> heap MODULE_LITERAL
+    let c_tests_pfx = add_str_const(&mut m, "tests/");
+    let c_benches_pfx = add_str_const(&mut m, "benches/"); // 8B -> heap MODULE_LITERAL
+    let c_rust_pfx = add_str_const(&mut m, "rust/");
+    let c_vcs = add_str_const(&mut m, "vcs");
+    let c_specs = add_str_const(&mut m, "specs");
+    let c_vr = add_str_const(&mut m, ".vr");
+    let c_conf_pfx = add_str_const(&mut m, "conformance/"); // 12B -> heap MODULE_LITERAL
+    let c_core = add_str_const(&mut m, "core");
+    let c_core_tests = add_str_const(&mut m, "core-tests"); // 10B -> heap MODULE_LITERAL
+    let c_lib_pfx = add_str_const(&mut m, "library/"); // 8B -> heap MODULE_LITERAL
+    let c_docs = add_str_const(&mut m, "docs");
+    let c_md = add_str_const(&mut m, ".md");
+    let c_docs_pfx = add_str_const(&mut m, "docs/");
+
+    // Registers:
+    // r0 = filename: Text (param)
+    // r1 = parts: List<Text>
+    // r2 = sep / temp Text literal / result
+    // r3 = len / int temp
+    // r4 = idx / int temp
+    // r5 = bool temp
+    // r6 = parts[0] / parts[1] / parts[2]
+    // r7 = prefix literal
+    // r8 = return value
+    let mut body: Vec<I> = Vec::new();
+    let drop_parts = I::DropTyped {
+        src: Reg(1),
+        type_ref: list_text_ty.clone(),
+    };
+    let drop_text = |r: Reg| I::DropTyped {
+        src: r,
+        type_ref: text_ty.clone(),
+    };
+
+    // Helper: emit cleanup + return of `r8` (`DropTyped(parts)`, `TryEnd`, `Ret(r8)`).
+    let emit_ret = |out: &mut Vec<I>| {
+        out.push(drop_parts.clone());
+        out.push(I::TryEnd);
+        out.push(I::Ret { value: Reg(8) });
+    };
+
+    // 0..3: parts = filename.split("/"); TryBegin -> unwind
+    body.push(I::LoadK { dst: Reg(2), const_id: c_slash });
+    body.push(text_ternary(TextSubOpcode::Split, Reg(1), Reg(0), Reg(2)));
+    body.push(drop_text(Reg(2)));
+    let try_begin_idx = body.len();
+    body.push(I::TryBegin { handler_offset: 0 }); // patched later
+
+    if let Some(bad_idx) = trigger_oob_at_idx {
+        // Negative control: index out of bounds inside TryBegin scope.
+        body.push(I::LoadI { dst: Reg(4), value: bad_idx });
+        body.push(I::GetE { dst: Reg(6), arr: Reg(1), idx: Reg(4) });
+        body.push(I::LoadK { dst: Reg(8), const_id: c_other });
+        emit_ret(&mut body);
+    } else {
+        // if parts.len() < 3 { return "other"; }
+        body.push(I::Len { dst: Reg(3), arr: Reg(1), type_hint: 1 });
+        body.push(I::LoadSmallI { dst: Reg(4), value: 3 });
+        body.push(I::CmpI { op: CompareOp::Lt, dst: Reg(5), a: Reg(3), b: Reg(4) });
+        let skip_short = body.len();
+        body.push(I::JmpNot { cond: Reg(5), offset: 0 });
+        body.push(I::LoadK { dst: Reg(8), const_id: c_other });
+        emit_ret(&mut body);
+        let after_short = body.len();
+        body[skip_short] = I::JmpNot { cond: Reg(5), offset: (after_short - skip_short) as i32 };
+
+        // parts[0] -> r6
+        body.push(I::LoadSmallI { dst: Reg(4), value: 0 });
+        body.push(I::GetE { dst: Reg(6), arr: Reg(1), idx: Reg(4) });
+
+        // Branch 1: parts[0] == "crates" && filename.ends_with(".rs")
+        body.push(I::LoadK { dst: Reg(2), const_id: c_crates });
+        body.push(text_ternary(TextSubOpcode::Eq, Reg(5), Reg(6), Reg(2)));
+        body.push(drop_text(Reg(2)));
+        let skip_crates_1 = body.len();
+        body.push(I::JmpNot { cond: Reg(5), offset: 0 });
+        body.push(I::LoadK { dst: Reg(2), const_id: c_rs });
+        body.push(text_ternary(TextSubOpcode::HasSuffix, Reg(5), Reg(0), Reg(2)));
+        body.push(drop_text(Reg(2)));
+        let skip_crates_2 = body.len();
+        body.push(I::JmpNot { cond: Reg(5), offset: 0 });
+
+        // parts[2] -> r2; if parts[2] == "tests" -> "tests/" + parts[1]
+        body.push(I::LoadSmallI { dst: Reg(4), value: 2 });
+        body.push(I::GetE { dst: Reg(2), arr: Reg(1), idx: Reg(4) });
+        body.push(I::LoadK { dst: Reg(7), const_id: c_tests });
+        body.push(text_ternary(TextSubOpcode::Eq, Reg(5), Reg(2), Reg(7)));
+        body.push(drop_text(Reg(7)));
+        let skip_tests = body.len();
+        body.push(I::JmpNot { cond: Reg(5), offset: 0 });
+        body.push(I::LoadSmallI { dst: Reg(4), value: 1 });
+        body.push(I::GetE { dst: Reg(6), arr: Reg(1), idx: Reg(4) });
+        body.push(I::LoadK { dst: Reg(7), const_id: c_tests_pfx });
+        body.push(I::Concat { dst: Reg(8), a: Reg(7), b: Reg(6) });
+        body.push(drop_text(Reg(7)));
+        emit_ret(&mut body);
+        let after_tests = body.len();
+        body[skip_tests] = I::JmpNot { cond: Reg(5), offset: (after_tests - skip_tests) as i32 };
+
+        // if parts[2] == "benches" -> "benches/" + parts[1]
+        body.push(I::LoadK { dst: Reg(7), const_id: c_benches });
+        body.push(text_ternary(TextSubOpcode::Eq, Reg(5), Reg(2), Reg(7)));
+        body.push(drop_text(Reg(7)));
+        let skip_benches = body.len();
+        body.push(I::JmpNot { cond: Reg(5), offset: 0 });
+        body.push(I::LoadSmallI { dst: Reg(4), value: 1 });
+        body.push(I::GetE { dst: Reg(6), arr: Reg(1), idx: Reg(4) });
+        body.push(I::LoadK { dst: Reg(7), const_id: c_benches_pfx });
+        body.push(I::Concat { dst: Reg(8), a: Reg(7), b: Reg(6) });
+        body.push(drop_text(Reg(7)));
+        emit_ret(&mut body);
+        let after_benches = body.len();
+        body[skip_benches] = I::JmpNot { cond: Reg(5), offset: (after_benches - skip_benches) as i32 };
+
+        // else -> "rust/" + parts[1]
+        body.push(I::LoadSmallI { dst: Reg(4), value: 1 });
+        body.push(I::GetE { dst: Reg(6), arr: Reg(1), idx: Reg(4) });
+        body.push(I::LoadK { dst: Reg(7), const_id: c_rust_pfx });
+        body.push(I::Concat { dst: Reg(8), a: Reg(7), b: Reg(6) });
+        body.push(drop_text(Reg(7)));
+        emit_ret(&mut body);
+
+        let after_crates = body.len();
+        body[skip_crates_1] = I::JmpNot { cond: Reg(5), offset: (after_crates - skip_crates_1) as i32 };
+        body[skip_crates_2] = I::JmpNot { cond: Reg(5), offset: (after_crates - skip_crates_2) as i32 };
+
+        // Branch 2: parts[0] == "vcs" && parts[1] == "specs" && filename.ends_with(".vr")
+        body.push(I::LoadK { dst: Reg(2), const_id: c_vcs });
+        body.push(text_ternary(TextSubOpcode::Eq, Reg(5), Reg(6), Reg(2)));
+        body.push(drop_text(Reg(2)));
+        let skip_vcs_1 = body.len();
+        body.push(I::JmpNot { cond: Reg(5), offset: 0 });
+        body.push(I::LoadSmallI { dst: Reg(4), value: 1 });
+        body.push(I::GetE { dst: Reg(2), arr: Reg(1), idx: Reg(4) });
+        body.push(I::LoadK { dst: Reg(7), const_id: c_specs });
+        body.push(text_ternary(TextSubOpcode::Eq, Reg(5), Reg(2), Reg(7)));
+        body.push(drop_text(Reg(7)));
+        let skip_vcs_2 = body.len();
+        body.push(I::JmpNot { cond: Reg(5), offset: 0 });
+        body.push(I::LoadK { dst: Reg(7), const_id: c_vr });
+        body.push(text_ternary(TextSubOpcode::HasSuffix, Reg(5), Reg(0), Reg(7)));
+        body.push(drop_text(Reg(7)));
+        let skip_vcs_3 = body.len();
+        body.push(I::JmpNot { cond: Reg(5), offset: 0 });
+        body.push(I::LoadSmallI { dst: Reg(4), value: 2 });
+        body.push(I::GetE { dst: Reg(2), arr: Reg(1), idx: Reg(4) });
+        body.push(I::LoadK { dst: Reg(7), const_id: c_conf_pfx });
+        body.push(I::Concat { dst: Reg(8), a: Reg(7), b: Reg(2) });
+        body.push(drop_text(Reg(7)));
+        emit_ret(&mut body);
+        let after_vcs = body.len();
+        body[skip_vcs_1] = I::JmpNot { cond: Reg(5), offset: (after_vcs - skip_vcs_1) as i32 };
+        body[skip_vcs_2] = I::JmpNot { cond: Reg(5), offset: (after_vcs - skip_vcs_2) as i32 };
+        body[skip_vcs_3] = I::JmpNot { cond: Reg(5), offset: (after_vcs - skip_vcs_3) as i32 };
+
+        // Branch 3: (parts[0] == "core" || parts[0] == "core-tests") && filename.ends_with(".vr")
+        body.push(I::LoadK { dst: Reg(2), const_id: c_core });
+        body.push(text_ternary(TextSubOpcode::Eq, Reg(5), Reg(6), Reg(2)));
+        body.push(drop_text(Reg(2)));
+        let core_hit = body.len();
+        body.push(I::JmpIf { cond: Reg(5), offset: 0 });
+        body.push(I::LoadK { dst: Reg(2), const_id: c_core_tests });
+        body.push(text_ternary(TextSubOpcode::Eq, Reg(5), Reg(6), Reg(2)));
+        body.push(drop_text(Reg(2)));
+        let skip_core_1 = body.len();
+        body.push(I::JmpNot { cond: Reg(5), offset: 0 });
+        let core_suffix_check = body.len();
+        body[core_hit] = I::JmpIf { cond: Reg(5), offset: (core_suffix_check - core_hit) as i32 };
+        body.push(I::LoadK { dst: Reg(7), const_id: c_vr });
+        body.push(text_ternary(TextSubOpcode::HasSuffix, Reg(5), Reg(0), Reg(7)));
+        body.push(drop_text(Reg(7)));
+        let skip_core_2 = body.len();
+        body.push(I::JmpNot { cond: Reg(5), offset: 0 });
+        body.push(I::LoadSmallI { dst: Reg(4), value: 1 });
+        body.push(I::GetE { dst: Reg(2), arr: Reg(1), idx: Reg(4) });
+        body.push(I::LoadK { dst: Reg(7), const_id: c_lib_pfx });
+        body.push(I::Concat { dst: Reg(8), a: Reg(7), b: Reg(2) });
+        body.push(drop_text(Reg(7)));
+        emit_ret(&mut body);
+        let after_core = body.len();
+        body[skip_core_1] = I::JmpNot { cond: Reg(5), offset: (after_core - skip_core_1) as i32 };
+        body[skip_core_2] = I::JmpNot { cond: Reg(5), offset: (after_core - skip_core_2) as i32 };
+
+        // Branch 4: parts[0] == "docs" && filename.ends_with(".md")
+        body.push(I::LoadK { dst: Reg(2), const_id: c_docs });
+        body.push(text_ternary(TextSubOpcode::Eq, Reg(5), Reg(6), Reg(2)));
+        body.push(drop_text(Reg(2)));
+        let skip_docs_1 = body.len();
+        body.push(I::JmpNot { cond: Reg(5), offset: 0 });
+        body.push(I::LoadK { dst: Reg(7), const_id: c_md });
+        body.push(text_ternary(TextSubOpcode::HasSuffix, Reg(5), Reg(0), Reg(7)));
+        body.push(drop_text(Reg(7)));
+        let skip_docs_2 = body.len();
+        body.push(I::JmpNot { cond: Reg(5), offset: 0 });
+        body.push(I::LoadSmallI { dst: Reg(4), value: 1 });
+        body.push(I::GetE { dst: Reg(2), arr: Reg(1), idx: Reg(4) });
+        body.push(I::LoadK { dst: Reg(7), const_id: c_docs_pfx });
+        body.push(I::Concat { dst: Reg(8), a: Reg(7), b: Reg(2) });
+        body.push(drop_text(Reg(7)));
+        emit_ret(&mut body);
+        let after_docs = body.len();
+        body[skip_docs_1] = I::JmpNot { cond: Reg(5), offset: (after_docs - skip_docs_1) as i32 };
+        body[skip_docs_2] = I::JmpNot { cond: Reg(5), offset: (after_docs - skip_docs_2) as i32 };
+
+        // Fallback: "other"
+        body.push(I::LoadK { dst: Reg(8), const_id: c_other });
+        emit_ret(&mut body);
+    }
+
+    // Unwind handler (unreachable along normal CFG): drops `parts` and rethrows.
+    let unwind_idx = body.len();
+    body[try_begin_idx] = I::TryBegin {
+        handler_offset: (unwind_idx - try_begin_idx) as i32,
+    };
+    body.push(drop_parts);
+    body.push(I::RethrowException);
+
+    let start = m.bytecode.len() as u32;
+    let len = encode_instructions_with_fixup(&body, &mut m.bytecode) as u32;
+    let mut desc = FunctionDescriptor::new(m.intern_string("route"));
+    desc.id = FunctionId(0);
+    desc.params.push(ParamDescriptor {
+        name: m.intern_string("filename"),
+        type_ref: text_ty.clone(),
+        type_name: m.intern_string(""),
+        is_mut: false,
+        default: None,
+    });
+    desc.return_type = text_ty;
+    desc.register_count = 9;
+    desc.bytecode_offset = start;
+    desc.bytecode_length = len;
+    m.add_function(desc);
+    m.header.function_table_count = 1;
+    m.typed_facts = TypedExecutionFacts::derive_for_module(&m);
+    (m, FunctionId(0))
+}
+
+#[test]
+fn whole_function_route_shape_executes_natively_cross_arch_with_zero_leaks() {
+    use verum_vbc::jit::verify::{CalleeResolution, verify_scalar_region_with_callees};
+
+    let (mut m, func_id) = build_whole_route_module(None);
+    let region = verify_scalar_region_with_callees(&m, func_id, &m.typed_facts, false, &mut |_| {
+        CalleeResolution::Unavailable
+    })
+    .expect("whole-function route must be verified for native JIT");
+    assert!(region.returns_tagged_value, "route must return TaggedValue");
+    assert!(region.has_runtime_ops, "route must mark has_runtime_ops");
+
+    // Cross-architecture emission check (AArch64 + x86_64 SysV + x86_64 Win64,
+    // both unmetered and metered).
+    let arm = emit_aarch64(&region).expect("emit AArch64 route");
+    assert!(!arm.code.is_empty());
+    for metered in [false, true] {
+        let sysv = emit_region_for_abi(&region, metered, X86CallingConv::SysV);
+        assert!(!sysv.code.is_empty());
+        let win64 = emit_region_for_abi(&region, metered, X86CallingConv::Win64);
+        assert!(!win64.code.is_empty());
+    }
+
+    if !host_supports_native_jit() {
+        return;
+    }
+
+    let cases: &[(&str, &str)] = &[
+        ("crates/verum_vbc/tests/jit_tests.rs", "tests/verum_vbc"),
+        ("crates/verum_vbc/benches/loop_bench.rs", "benches/verum_vbc"),
+        ("crates/verum_vbc/src/jit/mod.rs", "rust/verum_vbc"),
+        ("vcs/specs/L0-core/types/basic.vr", "conformance/L0-core"),
+        ("core/text/text.vr", "library/text"),
+        ("core-tests/collections/map_test.vr", "library/collections"),
+        ("docs/architecture/vbc_design.md", "docs/architecture"),
+        ("short/path", "other"),
+        ("README.md", "other"),
+        ("crates/verum_vbc/src/notes.txt", "other"),
+    ];
+
+    let bytes = serialize_interpreter_cache(&mut m).expect("serialize VEX1");
+    let mut t0 = instantiate(&bytes, false, 0);
+    let mut jit = instantiate(&bytes, true, 0);
+
+    // Pre-allocate guest filenames once so repeated calls do not add input noise.
+    let t0_inputs: Vec<Value> = cases
+        .iter()
+        .map(|(s, _)| alloc_guest_text(&mut t0, s))
+        .collect();
+    let jit_inputs: Vec<Value> = cases
+        .iter()
+        .map(|(s, _)| alloc_guest_text(&mut jit, s))
+        .collect();
+
+    // Warm up module literals once on each VM, then verify exact output and
+    // identical heap allocation counts across 64 full passes without reset!
+    for (idx, &(_, want)) in cases.iter().enumerate() {
+        let v0 = t0
+            .execute_function_with_args(func_id, &[t0_inputs[idx]])
+            .expect("tier0 route");
+        let v1 = jit
+            .execute_function_with_args(func_id, &[jit_inputs[idx]])
+            .expect("jit route");
+        assert_eq!(guest_text_to_string(&t0, v0), want);
+        assert_eq!(guest_text_to_string(&jit, v1), want);
+    }
+
+    let cache = jit.state.baseline_jit().expect("jit cache");
+    assert!(cache.arena_code_bytes() > 0, "expected native route code");
+    let exits = cache.live_frame_exits();
+    assert_eq!(
+        exits.returned,
+        cases.len() as u64,
+        "every route call must return natively without deopt"
+    );
+    assert_eq!(exits.deoptimized, 0, "expected zero deopts on valid routes");
+    let stats = cache.runtime_bridge_stats();
+    assert!(stats.native_continuations > 0);
+    assert_eq!((stats.reentries, stats.errors), (0, 0));
+
+    // Repeated SmallString-return path ("other" / "short/path"): exact (0, 0)
+    // heap object and byte delta over 64 calls proves zero `parts` / element leaks!
+    let base_objs = jit.state.heap.object_count();
+    let base_bytes = jit.state.heap.allocated();
+    for _ in 0..64 {
+        for idx in [7usize, 8, 9] {
+            let v1 = jit
+                .execute_function_with_args(func_id, &[jit_inputs[idx]])
+                .expect("repeated small-string route");
+            assert_eq!(guest_text_to_string(&jit, v1), "other");
+        }
+    }
+    assert_eq!(
+        (jit.state.heap.object_count(), jit.state.heap.allocated()),
+        (base_objs, base_bytes),
+        "repeated native route calls must leak zero List<Text> or element Text objects"
+    );
+
+    // Repeated heap-return path across all 10 cases: live object/byte delta on
+    // JIT must match Tier-0 EXACTLY (1 newly returned owned Text per heap case,
+    // zero leaked splits or temporaries).
+    let t0_before = (t0.state.heap.object_count(), t0.state.heap.allocated());
+    let jit_before = (jit.state.heap.object_count(), jit.state.heap.allocated());
+    for _ in 0..8 {
+        for (idx, &(_, want)) in cases.iter().enumerate() {
+            let v0 = t0
+                .execute_function_with_args(func_id, &[t0_inputs[idx]])
+                .expect("t0 repeat");
+            let v1 = jit
+                .execute_function_with_args(func_id, &[jit_inputs[idx]])
+                .expect("jit repeat");
+            assert_eq!(guest_text_to_string(&t0, v0), want);
+            assert_eq!(guest_text_to_string(&jit, v1), want);
+        }
+    }
+    let t0_delta = (
+        t0.state.heap.object_count() - t0_before.0,
+        t0.state.heap.allocated() - t0_before.1,
+    );
+    let jit_delta = (
+        jit.state.heap.object_count() - jit_before.0,
+        jit.state.heap.allocated() - jit_before.1,
+    );
+    assert_eq!(
+        jit_delta, t0_delta,
+        "JIT heap retention delta must equal Tier-0 exactly across repeated route calls"
+    );
+
+    // Metered execution parity across tight instruction budgets.
+    for limit in [6u64, 15, 30, 80] {
+        for &(input, _) in &[cases[0], cases[3], cases[6], cases[7]] {
+            let mut t0_m = instantiate(&bytes, false, limit);
+            let a0 = alloc_guest_text(&mut t0_m, input);
+            let r0 = t0_m.execute_function_with_args(func_id, &[a0]);
+
+            let mut jit_m = instantiate(&bytes, true, limit);
+            let a1 = alloc_guest_text(&mut jit_m, input);
+            let r1 = jit_m.execute_function_with_args(func_id, &[a1]);
+
+            assert_eq!(
+                r0.is_ok(),
+                r1.is_ok(),
+                "metered limit={limit} input={input} mismatch: t0={r0:?} jit={r1:?}"
+            );
+            assert_eq!(
+                jit_m.state.global_instruction_count, t0_m.state.global_instruction_count,
+                "metered instruction count mismatch for limit={limit} input={input}"
+            );
+        }
+    }
+}
+
+#[test]
+fn whole_function_route_negative_controls_oob_unwind_cancel_and_cbgr_param() {
+    use verum_vbc::interpreter::InterpreterError;
+
+    if !host_supports_native_jit() {
+        return;
+    }
+
+    // 1. OOB `GetE` inside native `route` must raise exact `IndexOutOfBounds`
+    //    with exact Tier-0 parity (same error, same exception-handler stack
+    //    depth, same heap footprint, and live `parts` materialized in `r1`).
+    let (mut m_oob, oob_id) = build_whole_route_module(Some(5));
+    let bytes_oob = serialize_interpreter_cache(&mut m_oob).expect("serialize oob VEX1");
+
+    let mut t0 = instantiate(&bytes_oob, false, 0);
+    let in0 = alloc_guest_text(&mut t0, "crates/verum_vbc");
+    let e0 = t0
+        .execute_function_with_args(oob_id, &[in0])
+        .expect_err("tier0 OOB");
+    assert!(
+        matches!(e0, InterpreterError::IndexOutOfBounds { index: 5, length: 2 }),
+        "unexpected tier0 error: {e0:?}"
+    );
+    let t0_after = (t0.state.heap.object_count(), t0.state.heap.allocated());
+
+    let mut jit = instantiate(&bytes_oob, true, 0);
+    let in1 = alloc_guest_text(&mut jit, "crates/verum_vbc");
+    let e1 = jit
+        .execute_function_with_args(oob_id, &[in1])
+        .expect_err("jit OOB");
+    assert!(
+        matches!(e1, InterpreterError::IndexOutOfBounds { index: 5, length: 2 }),
+        "unexpected jit error: {e1:?}"
+    );
+    assert_eq!(
+        (jit.state.heap.object_count(), jit.state.heap.allocated()),
+        t0_after,
+        "native JIT OOB heap state must match Tier-0 exactly"
+    );
+    assert_eq!(
+        jit.state.exception_handlers.len(),
+        t0.state.exception_handlers.len(),
+        "native JIT OOB exception handler depth must match Tier-0 exactly"
+    );
+    assert!(
+        jit.state.baseline_jit().expect("cache").runtime_bridge_stats().errors >= 1,
+        "bridge must record the runtime error"
+    );
+
+    // 2. Pre-cancelled execution flag must bail pre-effect to Tier-0 and match
+    //    Tier-0's cancellation error at the interpreter poll boundary.
+    let (mut m_ok, ok_id) = build_whole_route_module(None);
+    let bytes_ok = serialize_interpreter_cache(&mut m_ok).expect("serialize ok VEX1");
+    let mut t0_cancel = instantiate(&bytes_ok, false, 0);
+    t0_cancel.state.config.cancel_flag = Some(Arc::new(AtomicBool::new(true)));
+    t0_cancel.state.global_instruction_count = 4095;
+    let inc0 = alloc_guest_text(&mut t0_cancel, "crates/verum_vbc/src/lib.rs");
+    let ec0 = t0_cancel
+        .execute_function_with_args(ok_id, &[inc0])
+        .expect_err("tier0 cancelled execution must fail");
+
+    let mut jit_cancel = instantiate(&bytes_ok, true, 0);
+    jit_cancel.state.config.cancel_flag = Some(Arc::new(AtomicBool::new(true)));
+    jit_cancel.state.global_instruction_count = 4095;
+    let inc1 = alloc_guest_text(&mut jit_cancel, "crates/verum_vbc/src/lib.rs");
+    let ec1 = jit_cancel
+        .execute_function_with_args(ok_id, &[inc1])
+        .expect_err("jit cancelled execution must fail");
+    assert_eq!(
+        std::mem::discriminant(&ec0),
+        std::mem::discriminant(&ec1),
+        "cancel error mismatch: t0={ec0:?} jit={ec1:?}"
+    );
+
+    // 3. CBGR register reference passed as `filename` param must NOT enter native
+    //    TaggedValue fast path (load_parameters rejects CBGR regrefs safely).
+    let mut jit_cbgr = instantiate(&bytes_ok, true, 0);
+    let bad_param = Value::cbgr_regref(0, 0, false);
+    let res = jit_cbgr.execute_function_with_args(ok_id, &[bad_param]);
+    assert!(res.is_err(), "CBGR regref passed as Text param must fail safely");
+    assert_eq!(
+        jit_cbgr.state.baseline_jit().expect("cache").live_frame_exits().returned,
+        0,
+        "CBGR regref param must skip native JIT entry"
+    );
+}
+

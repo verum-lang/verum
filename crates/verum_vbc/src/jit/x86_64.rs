@@ -25,7 +25,8 @@ use super::backend::{
     decode_list_fill, runtime_text_args, find_fused_branch_target, has_math_helper_calls,
     has_x86_cvt_fi_calls, is_float_fast_leaf_eligible, is_fused_cmp_dst_dead,
     is_runtime_bridge_item, jit_f64_to_i64_ceil, jit_f64_to_i64_floor, jit_f64_to_i64_round,
-    jit_f64_to_i64_trunc, jit_math_exp_f64, jit_math_ln_f64, signed_div_magic, try_match_diamond,
+    jit_f64_to_i64_trunc, jit_math_exp_f64, jit_math_ln_f64, runtime_list_text_drop_base,
+    signed_div_magic, try_match_diamond,
     view_fixed_len, ArmFloatBinOp, ArmFloatDepth1, ArmFloatExpr, ArmFloatLeaf, ArmFloatUnOp,
     ArmIntBinOp, ArmIntDepth1, ArmIntExpr, ArmIntLeaf, ArmIntUnOp, DiamondCmp, DiamondValue,
     EmittedCode, LoopGprAlloc, PcMapEntry, RegionLiveness, X86CallingConv,
@@ -33,11 +34,12 @@ use super::backend::{
     STATUS_RUNTIME_ERROR,
 };
 use super::runtime_bridge::{
-    jit_rt_drop_typed_text, jit_rt_list_fill, jit_rt_load_const, jit_rt_text_op,
-    jit_rt_try_begin, jit_rt_try_end, pack_list_fill_meta, pack_pc_meta, BRIDGE_DEOPT_AT_PC,
-    BRIDGE_ERROR, CTX_OFF_HAS_SLOW_GUARDS, CTX_OFF_SLOT0_BITS, CTX_OFF_SLOT0_DATA,
-    CTX_OFF_SLOT0_LEN, CTX_OFF_SLOT1_BITS, CTX_OFF_SLOT1_CONST_ID, CTX_OFF_SLOT1_DATA,
-    CTX_OFF_SLOT1_LEN, TEXT_OP_BYTE_LEN, TEXT_OP_EQ, TEXT_OP_HAS_PREFIX,
+    jit_rt_drop_typed_list_text, jit_rt_drop_typed_text, jit_rt_list_fill, jit_rt_list_op,
+    jit_rt_load_const, jit_rt_text_op, jit_rt_try_begin, jit_rt_try_end, pack_list_fill_meta,
+    pack_pc_meta, BRIDGE_DEOPT_AT_PC, BRIDGE_ERROR, CTX_OFF_HAS_SLOW_GUARDS, CTX_OFF_LIST_BITS,
+    CTX_OFF_LIST_DATA, CTX_OFF_LIST_LEN, CTX_OFF_SLOT0_BITS, CTX_OFF_SLOT0_DATA, CTX_OFF_SLOT0_LEN,
+    CTX_OFF_SLOT1_BITS, CTX_OFF_SLOT1_CONST_ID, CTX_OFF_SLOT1_DATA, CTX_OFF_SLOT1_LEN,
+    LIST_OP_GET, LIST_OP_LEN, TEXT_OP_BYTE_LEN, TEXT_OP_EQ, TEXT_OP_HAS_PREFIX,
 };
 use super::verify::{
     decode_pure_unary_math_f64, ArrayElemKind, ScalarSlotKind, VerifiedScalarRegion,
@@ -2548,6 +2550,7 @@ fn is_fast_leaf_eligible(region: &VerifiedScalarRegion) -> bool {
         || region.has_runtime_ops
         || !region.view_params.is_empty()
         || region.returns_unit
+        || region.returns_tagged_value
         || region.param_count > 4
         || usize::from(region.register_count) > 14
         || !matches!(region.return_rep, ValueRep::UnboxedI64 | ValueRep::UnboxedBool)
@@ -4388,6 +4391,73 @@ pub fn emit_region_for_abi(
                     if metered {
                         retire(&mut asm, 1);
                     }
+                } else if let Some(list_base) = runtime_list_text_drop_base(type_ref)
+                    && item
+                        .in_slot_kinds
+                        .get(usize::from(src.0))
+                        .copied()
+                        == Some(ScalarSlotKind::TaggedValue)
+                {
+                    debug_assert!(cache.snapshot_dirty_for_deopt(&liveness, idx).is_empty());
+                    let rv = cache.read_int(&mut asm, RBX, src.0, R10);
+                    if rv != R10 {
+                        asm.emit_mov_rr(R10, rv);
+                    }
+                    asm.emit_mov_i64(RAX, NAN_UNIT_HEADER as i64);
+                    asm.emit_cmp_rr(R10, RAX);
+                    let fast_unit = asm.emit_jcc_rel32_placeholder(CC_E);
+
+                    if metered {
+                        asm.emit_load_i64(RAX, RBP, retired_slot);
+                        asm.emit_store_i64(RAX, 0, R14);
+                    }
+                    let meta = pack_pc_meta(src.0, item.pc);
+                    match abi {
+                        X86CallingConv::SysV => {
+                            asm.emit_load_i64(RDI, RBP, 16);
+                            asm.emit_mov_i64(RSI, meta as i64);
+                            asm.emit_mov_rr(RDX, R10);
+                            asm.emit_mov_i64(RCX, i64::from(list_base.0));
+                        }
+                        X86CallingConv::Win64 => {
+                            asm.emit_load_i64(RCX, RBP, 64);
+                            asm.emit_mov_i64(RDX, meta as i64);
+                            asm.emit_mov_rr(R8, R10);
+                            asm.emit_mov_i64(R9, i64::from(list_base.0));
+                        }
+                    }
+                    emit_helper_call(
+                        &mut asm,
+                        abi,
+                        jit_rt_drop_typed_list_text as *const () as usize,
+                    );
+                    asm.emit_test_rr(RAX, RAX);
+                    let ok_patch = asm.emit_jcc_rel32_placeholder(CC_E);
+                    asm.emit_cmp_imm(RAX, BRIDGE_ERROR as i32);
+                    let err_patch = asm.emit_jcc_rel32_placeholder(CC_E);
+                    deopt_stubs.push(DeoptStub {
+                        patch_off: err_patch,
+                        status: STATUS_RUNTIME_ERROR,
+                        vbc_pc: item.pc,
+                        flush: X86DeoptFlushState::default(),
+                    });
+                    let deopt_patch = asm.emit_jmp_rel32_placeholder();
+                    deopt_stubs.push(DeoptStub {
+                        patch_off: deopt_patch,
+                        status: STATUS_DEOPT_TO_TIER0,
+                        vbc_pc: item.pc,
+                        flush: X86DeoptFlushState::default(),
+                    });
+
+                    let done_pos = asm.pos();
+                    asm.patch_rel32(fast_unit, done_pos);
+                    asm.patch_rel32(ok_patch, done_pos);
+                    cache.clear();
+                    asm.emit_mov_i64(RAX, NAN_UNIT_HEADER as i64);
+                    asm.emit_store_i64(RBX, i32::from(src.0) * 8, RAX);
+                    if metered {
+                        retire(&mut asm, 1);
+                    }
                 }
             }
             Instruction::TryBegin { handler_offset } => {
@@ -5710,6 +5780,91 @@ pub fn emit_region_for_abi(
                 }
             }
             Instruction::Len { dst, arr, .. } => {
+                if item.in_slot_kinds[usize::from(arr.0)] == ScalarSlotKind::TaggedValue {
+                    debug_assert!(cache.snapshot_dirty_for_deopt(&liveness, idx).is_empty());
+                    let ra = cache.read_int(&mut asm, RBX, arr.0, R10);
+                    if ra != R10 {
+                        asm.emit_mov_rr(R10, ra);
+                    }
+                    let ctx_disp = match abi {
+                        X86CallingConv::SysV => 16,
+                        X86CallingConv::Win64 => 64,
+                    };
+                    let fast_done = if !metered {
+                        asm.emit_load_i64(RCX, RBP, ctx_disp);
+                        asm.emit_load_u8(RAX, RCX, CTX_OFF_HAS_SLOW_GUARDS as i32);
+                        asm.emit_test_rr(RAX, RAX);
+                        let slow_guard = asm.emit_jcc_rel32_placeholder(CC_NE);
+                        asm.emit_load_i64(RAX, RCX, CTX_OFF_LIST_BITS as i32);
+                        asm.emit_test_rr(RAX, RAX);
+                        let slow_empty = asm.emit_jcc_rel32_placeholder(CC_E);
+                        asm.emit_cmp_rr(R10, RAX);
+                        let slow_miss = asm.emit_jcc_rel32_placeholder(CC_NE);
+                        asm.emit_load_i64(R10, RCX, CTX_OFF_LIST_LEN as i32);
+                        let done_p = asm.emit_jmp_rel32_placeholder();
+                        let slow_pos = asm.pos();
+                        asm.patch_rel32(slow_guard, slow_pos);
+                        asm.patch_rel32(slow_empty, slow_pos);
+                        asm.patch_rel32(slow_miss, slow_pos);
+                        Some(done_p)
+                    } else {
+                        None
+                    };
+                    if metered {
+                        asm.emit_load_i64(RAX, RBP, retired_slot);
+                        asm.emit_store_i64(RAX, 0, R14);
+                    }
+                    let meta = pack_pc_meta(u16::from(LIST_OP_LEN), item.pc);
+                    match abi {
+                        X86CallingConv::SysV => {
+                            asm.emit_load_i64(RDI, RBP, 16);
+                            asm.emit_mov_i64(RSI, meta as i64);
+                            asm.emit_mov_rr(RDX, R10);
+                            asm.emit_mov_i64(RCX, 0);
+                        }
+                        X86CallingConv::Win64 => {
+                            asm.emit_load_i64(RCX, RBP, 64);
+                            asm.emit_mov_i64(RDX, meta as i64);
+                            asm.emit_mov_rr(R8, R10);
+                            asm.emit_mov_i64(R9, 0);
+                        }
+                    }
+                    emit_helper_call(&mut asm, abi, jit_rt_list_op as *const () as usize);
+                    asm.emit_test_rr(RAX, RAX);
+                    let ok_patch = asm.emit_jcc_rel32_placeholder(CC_E);
+                    asm.emit_cmp_imm(RAX, BRIDGE_ERROR as i32);
+                    let err_patch = asm.emit_jcc_rel32_placeholder(CC_E);
+                    deopt_stubs.push(DeoptStub {
+                        patch_off: err_patch,
+                        status: STATUS_RUNTIME_ERROR,
+                        vbc_pc: item.pc,
+                        flush: X86DeoptFlushState::default(),
+                    });
+                    let deopt_patch = asm.emit_jmp_rel32_placeholder();
+                    deopt_stubs.push(DeoptStub {
+                        patch_off: deopt_patch,
+                        status: STATUS_DEOPT_TO_TIER0,
+                        vbc_pc: item.pc,
+                        flush: X86DeoptFlushState::default(),
+                    });
+                    let ok_pos = asm.pos();
+                    asm.patch_rel32(ok_patch, ok_pos);
+                    asm.emit_load_i64(R11, RBP, ctx_disp);
+                    asm.emit_load_i64(R10, R11, 0);
+                    if let Some(done_p) = fast_done {
+                        let merge_pos = asm.pos();
+                        asm.patch_rel32(done_p, merge_pos);
+                    }
+                    cache.clear();
+                    let rd = cache.alloc_gpr_dst(&mut asm, RBX, &liveness, idx, dst.0, 255, 255);
+                    if rd != R10 {
+                        asm.emit_mov_rr(rd, R10);
+                    }
+                    cache.finish_int_store(&mut asm, RBX, dst.0, rd, need_mem);
+                    if metered {
+                        retire(&mut asm, 1);
+                    }
+                } else {
                 let ScalarSlotKind::ArrayView { view_idx, .. } =
                     item.in_slot_kinds[usize::from(arr.0)]
                 else {
@@ -5735,12 +5890,107 @@ pub fn emit_region_for_abi(
                     }
                     cache.finish_int_store(&mut asm, RBX, dst.0, rd, need_mem);
                 }
+                }
             }
             Instruction::GetE {
                 dst,
                 arr,
                 idx: idx_reg,
             } => {
+                if item.in_slot_kinds[usize::from(arr.0)] == ScalarSlotKind::TaggedValue {
+                    debug_assert!(cache.snapshot_dirty_for_deopt(&liveness, idx).is_empty());
+                    let ra = cache.read_int(&mut asm, RBX, arr.0, R10);
+                    if ra != R10 {
+                        asm.emit_mov_rr(R10, ra);
+                    }
+                    let ri = cache.read_int(&mut asm, RBX, idx_reg.0, R11);
+                    if ri != R11 {
+                        asm.emit_mov_rr(R11, ri);
+                    }
+                    let ctx_disp = match abi {
+                        X86CallingConv::SysV => 16,
+                        X86CallingConv::Win64 => 64,
+                    };
+                    let fast_done = if !metered {
+                        asm.emit_load_i64(RCX, RBP, ctx_disp);
+                        asm.emit_load_u8(RAX, RCX, CTX_OFF_HAS_SLOW_GUARDS as i32);
+                        asm.emit_test_rr(RAX, RAX);
+                        let slow_guard = asm.emit_jcc_rel32_placeholder(CC_NE);
+                        asm.emit_load_i64(RAX, RCX, CTX_OFF_LIST_BITS as i32);
+                        asm.emit_test_rr(RAX, RAX);
+                        let slow_empty = asm.emit_jcc_rel32_placeholder(CC_E);
+                        asm.emit_cmp_rr(R10, RAX);
+                        let slow_miss = asm.emit_jcc_rel32_placeholder(CC_NE);
+                        asm.emit_load_i64(RAX, RCX, CTX_OFF_LIST_LEN as i32);
+                        asm.emit_cmp_rr(R11, RAX);
+                        let slow_oob = asm.emit_jcc_rel32_placeholder(CC_AE);
+                        asm.emit_load_i64(RAX, RCX, CTX_OFF_LIST_DATA as i32);
+                        asm.emit_load_sib8(R10, RAX, R11);
+                        let done_p = asm.emit_jmp_rel32_placeholder();
+                        let slow_pos = asm.pos();
+                        asm.patch_rel32(slow_guard, slow_pos);
+                        asm.patch_rel32(slow_empty, slow_pos);
+                        asm.patch_rel32(slow_miss, slow_pos);
+                        asm.patch_rel32(slow_oob, slow_pos);
+                        Some(done_p)
+                    } else {
+                        None
+                    };
+                    if metered {
+                        asm.emit_load_i64(RAX, RBP, retired_slot);
+                        asm.emit_store_i64(RAX, 0, R14);
+                    }
+                    let meta = pack_pc_meta(u16::from(LIST_OP_GET), item.pc);
+                    match abi {
+                        X86CallingConv::SysV => {
+                            asm.emit_load_i64(RDI, RBP, 16);
+                            asm.emit_mov_i64(RSI, meta as i64);
+                            asm.emit_mov_rr(RDX, R10);
+                            asm.emit_mov_rr(RCX, R11);
+                        }
+                        X86CallingConv::Win64 => {
+                            asm.emit_load_i64(RCX, RBP, 64);
+                            asm.emit_mov_i64(RDX, meta as i64);
+                            asm.emit_mov_rr(R8, R10);
+                            asm.emit_mov_rr(R9, R11);
+                        }
+                    }
+                    emit_helper_call(&mut asm, abi, jit_rt_list_op as *const () as usize);
+                    asm.emit_test_rr(RAX, RAX);
+                    let ok_patch = asm.emit_jcc_rel32_placeholder(CC_E);
+                    asm.emit_cmp_imm(RAX, BRIDGE_ERROR as i32);
+                    let err_patch = asm.emit_jcc_rel32_placeholder(CC_E);
+                    deopt_stubs.push(DeoptStub {
+                        patch_off: err_patch,
+                        status: STATUS_RUNTIME_ERROR,
+                        vbc_pc: item.pc,
+                        flush: X86DeoptFlushState::default(),
+                    });
+                    let deopt_patch = asm.emit_jmp_rel32_placeholder();
+                    deopt_stubs.push(DeoptStub {
+                        patch_off: deopt_patch,
+                        status: STATUS_DEOPT_TO_TIER0,
+                        vbc_pc: item.pc,
+                        flush: X86DeoptFlushState::default(),
+                    });
+                    let ok_pos = asm.pos();
+                    asm.patch_rel32(ok_patch, ok_pos);
+                    asm.emit_load_i64(R11, RBP, ctx_disp);
+                    asm.emit_load_i64(R10, R11, 0);
+                    if let Some(done_p) = fast_done {
+                        let merge_pos = asm.pos();
+                        asm.patch_rel32(done_p, merge_pos);
+                    }
+                    cache.clear();
+                    let rd = cache.alloc_gpr_dst(&mut asm, RBX, &liveness, idx, dst.0, 255, 255);
+                    if rd != R10 {
+                        asm.emit_mov_rr(rd, R10);
+                    }
+                    cache.finish_int_store(&mut asm, RBX, dst.0, rd, need_mem);
+                    if metered {
+                        retire(&mut asm, 1);
+                    }
+                } else {
                 let ScalarSlotKind::ArrayView { view_idx, elem, .. } =
                     item.in_slot_kinds[usize::from(arr.0)]
                 else {
@@ -5841,6 +6091,7 @@ pub fn emit_region_for_abi(
                             cache.insert_gete_cse(view_idx, idx_op, elem, res_vn, rd);
                         }
                     }
+                }
                 }
             }
             Instruction::SetE {
@@ -6448,7 +6699,10 @@ pub fn emit_region_for_abi(
                     .get(usize::from(value.0))
                     .copied()
                     .unwrap_or(ScalarSlotKind::Unknown);
-                let rv = if matches!(kind, ScalarSlotKind::Int | ScalarSlotKind::Bool) {
+                let rv = if matches!(
+                    kind,
+                    ScalarSlotKind::Int | ScalarSlotKind::Bool | ScalarSlotKind::TaggedValue
+                ) {
                     cache.read_int(&mut asm, RBX, value.0, R10)
                 } else if kind == ScalarSlotKind::Float {
                     if let Some(xw) = cache.find_fp(value.0) {

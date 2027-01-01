@@ -27,7 +27,8 @@ use super::backend::{
     compute_cold_deopt_store_elision_plan, compute_loop_reg_plan, compute_region_liveness,
     decode_list_fill, runtime_text_args, encode_aarch64_fmov_imm8, find_fused_branch_target,
     has_math_helper_calls, is_float_fast_leaf_eligible, is_fused_cmp_dst_dead,
-    is_runtime_bridge_item, jit_math_exp_f64, jit_math_ln_f64, signed_div_magic,
+    is_runtime_bridge_item, jit_math_exp_f64, jit_math_ln_f64, runtime_list_text_drop_base,
+    signed_div_magic,
     try_match_diamond, view_fixed_len, ArmFloatBinOp, ArmFloatDepth1, ArmFloatExpr, ArmFloatLeaf,
     ArmFloatUnOp, ArmIntBinOp, ArmIntDepth1, ArmIntExpr, ArmIntLeaf, ArmIntUnOp, DiamondCmp,
     DiamondValue, LoopGprAlloc, RegionLiveness,
@@ -37,11 +38,12 @@ pub use super::backend::{
     STATUS_FUEL_EXHAUSTED, STATUS_NORMAL_RETURN, STATUS_RUNTIME_ERROR,
 };
 use super::runtime_bridge::{
-    jit_rt_drop_typed_text, jit_rt_list_fill, jit_rt_load_const, jit_rt_text_op,
-    jit_rt_try_begin, jit_rt_try_end, pack_list_fill_meta, pack_pc_meta, BRIDGE_DEOPT_AT_PC,
-    BRIDGE_ERROR, CTX_OFF_HAS_SLOW_GUARDS, CTX_OFF_SLOT0_BITS, CTX_OFF_SLOT0_DATA,
-    CTX_OFF_SLOT0_LEN, CTX_OFF_SLOT1_BITS, CTX_OFF_SLOT1_CONST_ID, CTX_OFF_SLOT1_DATA,
-    CTX_OFF_SLOT1_LEN, TEXT_OP_BYTE_LEN, TEXT_OP_EQ, TEXT_OP_HAS_PREFIX,
+    jit_rt_drop_typed_list_text, jit_rt_drop_typed_text, jit_rt_list_fill, jit_rt_list_op,
+    jit_rt_load_const, jit_rt_text_op, jit_rt_try_begin, jit_rt_try_end, pack_list_fill_meta,
+    pack_pc_meta, BRIDGE_DEOPT_AT_PC, BRIDGE_ERROR, CTX_OFF_HAS_SLOW_GUARDS, CTX_OFF_LIST_BITS,
+    CTX_OFF_LIST_DATA, CTX_OFF_LIST_LEN, CTX_OFF_SLOT0_BITS, CTX_OFF_SLOT0_DATA, CTX_OFF_SLOT0_LEN,
+    CTX_OFF_SLOT1_BITS, CTX_OFF_SLOT1_CONST_ID, CTX_OFF_SLOT1_DATA, CTX_OFF_SLOT1_LEN,
+    LIST_OP_GET, LIST_OP_LEN, TEXT_OP_BYTE_LEN, TEXT_OP_EQ, TEXT_OP_HAS_PREFIX,
 };
 use super::verify::{
     decode_pure_unary_math_f64, ArrayElemKind, ScalarSlotKind, VerifiedScalarRegion,
@@ -2452,6 +2454,7 @@ fn is_fast_leaf_eligible(region: &VerifiedScalarRegion) -> bool {
         || region.has_runtime_ops
         || !region.view_params.is_empty()
         || region.returns_unit
+        || region.returns_tagged_value
         || region.param_count > 4
         || usize::from(region.register_count) > LEAF_REG_MAP.len()
         || !matches!(region.return_rep, ValueRep::UnboxedI64 | ValueRep::UnboxedBool)
@@ -3688,6 +3691,73 @@ pub(super) fn emit_region(
                     if let Some(hit) = fast_lit_br {
                         asm.patch_branch(hit, done_pos, &PatchKind::BCond(COND_EQ))?;
                     }
+                    asm.patch_branch(ok_br, done_pos, &PatchKind::BCond(COND_EQ))?;
+                    cache.clear();
+                    asm.emit_mov_i64(X9, NAN_UNIT_HEADER as i64);
+                    asm.emit_str_x(X9, regs_reg, src.0);
+                    if metered {
+                        retire(&mut asm, 1);
+                    }
+                } else if let Some(list_base) = runtime_list_text_drop_base(type_ref)
+                    && item
+                        .in_slot_kinds
+                        .get(usize::from(src.0))
+                        .copied()
+                        == Some(ScalarSlotKind::TaggedValue)
+                {
+                    debug_assert!(cache.snapshot_dirty_for_deopt(&liveness, idx).is_empty());
+                    let rv = cache.read_int(&mut asm, regs_reg, src.0, X10);
+                    if rv != X10 {
+                        asm.emit_mov_reg(X10, rv);
+                    }
+                    // Inline `Unit` fast-path (already retired/moved slot).
+                    asm.emit_mov_i64(X9, NAN_UNIT_HEADER as i64);
+                    asm.emit_cmp_x(X10, X9);
+                    let fast_unit_br = asm.pos();
+                    asm.emit(0);
+
+                    let meta = pack_pc_meta(src.0, item.pc);
+                    asm.emit_ldr_x(X0, SP, (ctx_off / 8) as u16);
+                    asm.emit_mov_i64(X1, meta as i64);
+                    asm.emit_mov_reg(X2, X10);
+                    asm.emit_mov_i64(X3, i64::from(list_base.0));
+                    if metered {
+                        asm.emit_str_x(X6, X5, 0);
+                        asm.emit_stp_pre(X5, X6, SP, -16);
+                    }
+                    asm.emit_mov_i64(
+                        X12,
+                        jit_rt_drop_typed_list_text as *const () as usize as i64,
+                    );
+                    asm.emit_blr(X12);
+                    if metered {
+                        asm.emit_ldp_post(X5, X6, SP, 16);
+                    }
+                    asm.emit_cmp_imm(X0, 0);
+                    let ok_br = asm.pos();
+                    asm.emit(0);
+                    asm.emit_cmp_imm(X0, BRIDGE_ERROR);
+                    let err_br = asm.pos();
+                    asm.emit(0);
+                    deopt_stubs.push(DeoptStub {
+                        branch_word_index: err_br,
+                        branch_kind: PatchKind::BCond(COND_EQ),
+                        status: STATUS_RUNTIME_ERROR,
+                        vbc_pc: item.pc,
+                        flush: DeoptFlushState::default(),
+                    });
+                    let deopt_br = asm.pos();
+                    asm.emit(0);
+                    deopt_stubs.push(DeoptStub {
+                        branch_word_index: deopt_br,
+                        branch_kind: PatchKind::B,
+                        status: STATUS_DEOPT_TO_TIER0,
+                        vbc_pc: item.pc,
+                        flush: DeoptFlushState::default(),
+                    });
+
+                    let done_pos = asm.pos();
+                    asm.patch_branch(fast_unit_br, done_pos, &PatchKind::BCond(COND_EQ))?;
                     asm.patch_branch(ok_br, done_pos, &PatchKind::BCond(COND_EQ))?;
                     cache.clear();
                     asm.emit_mov_i64(X9, NAN_UNIT_HEADER as i64);
@@ -5002,6 +5072,90 @@ pub(super) fn emit_region(
                 fused_branch = fused.map(|(bi, inv)| (bi, if inv { cond ^ 1 } else { cond }));
             }
             Instruction::Len { dst, arr, .. } => {
+                if item.in_slot_kinds[usize::from(arr.0)] == ScalarSlotKind::TaggedValue {
+                    debug_assert!(cache.snapshot_dirty_for_deopt(&liveness, idx).is_empty());
+                    let ra = cache.read_int(&mut asm, regs_reg, arr.0, X10);
+                    if ra != X10 {
+                        asm.emit_mov_reg(X10, ra);
+                    }
+                    let fast_done = if !metered {
+                        asm.emit_ldr_x(X12, SP, (ctx_off / 8) as u16);
+                        asm.emit_ldrb(X9, X12, CTX_OFF_HAS_SLOW_GUARDS as u16);
+                        asm.emit_cmp_zero(X9);
+                        let slow_guard = asm.pos();
+                        asm.emit(0);
+                        asm.emit_ldr_x(X9, X12, (CTX_OFF_LIST_BITS / 8) as u16);
+                        asm.emit_cmp_zero(X9);
+                        let slow_empty = asm.pos();
+                        asm.emit(0);
+                        asm.emit_cmp_x(X10, X9);
+                        let slow_miss = asm.pos();
+                        asm.emit(0);
+                        asm.emit_ldr_x(X10, X12, (CTX_OFF_LIST_LEN / 8) as u16);
+                        let done_br = asm.pos();
+                        asm.emit(0);
+                        let slow_pos = asm.pos();
+                        asm.patch_branch(slow_guard, slow_pos, &PatchKind::BCond(COND_NE))?;
+                        asm.patch_branch(slow_empty, slow_pos, &PatchKind::BCond(COND_EQ))?;
+                        asm.patch_branch(slow_miss, slow_pos, &PatchKind::BCond(COND_NE))?;
+                        Some(done_br)
+                    } else {
+                        None
+                    };
+                    let meta = pack_pc_meta(u16::from(LIST_OP_LEN), item.pc);
+                    asm.emit_ldr_x(X0, SP, (ctx_off / 8) as u16);
+                    asm.emit_mov_i64(X1, meta as i64);
+                    asm.emit_mov_reg(X2, X10);
+                    asm.emit_movz_x(X3, 0, 0);
+                    if metered {
+                        asm.emit_str_x(X6, X5, 0);
+                        asm.emit_stp_pre(X5, X6, SP, -16);
+                    }
+                    asm.emit_mov_i64(X12, jit_rt_list_op as *const () as usize as i64);
+                    asm.emit_blr(X12);
+                    if metered {
+                        asm.emit_ldp_post(X5, X6, SP, 16);
+                    }
+                    asm.emit_cmp_imm(X0, 0);
+                    let ok_br = asm.pos();
+                    asm.emit(0);
+                    asm.emit_cmp_imm(X0, BRIDGE_ERROR);
+                    let err_br = asm.pos();
+                    asm.emit(0);
+                    deopt_stubs.push(DeoptStub {
+                        branch_word_index: err_br,
+                        branch_kind: PatchKind::BCond(COND_EQ),
+                        status: STATUS_RUNTIME_ERROR,
+                        vbc_pc: item.pc,
+                        flush: DeoptFlushState::default(),
+                    });
+                    let deopt_br = asm.pos();
+                    asm.emit(0);
+                    deopt_stubs.push(DeoptStub {
+                        branch_word_index: deopt_br,
+                        branch_kind: PatchKind::B,
+                        status: STATUS_DEOPT_TO_TIER0,
+                        vbc_pc: item.pc,
+                        flush: DeoptFlushState::default(),
+                    });
+                    let ok_pos = asm.pos();
+                    asm.patch_branch(ok_br, ok_pos, &PatchKind::BCond(COND_EQ))?;
+                    asm.emit_ldr_x(X12, SP, (ctx_off / 8) as u16);
+                    asm.emit_ldr_x(X10, X12, 0);
+                    if let Some(done_br) = fast_done {
+                        let merge_pos = asm.pos();
+                        asm.patch_branch(done_br, merge_pos, &PatchKind::B)?;
+                    }
+                    cache.clear();
+                    let rd = cache.alloc_dst(&mut asm, regs_reg, &liveness, idx, dst.0, 31, 31);
+                    if rd != X10 {
+                        asm.emit_mov_reg(rd, X10);
+                    }
+                    cache.finish_int_store(&mut asm, regs_reg, dst.0, rd, need_mem);
+                    if metered {
+                        retire(&mut asm, 1);
+                    }
+                } else {
                 let ScalarSlotKind::ArrayView { view_idx, .. } =
                     item.in_slot_kinds[usize::from(arr.0)]
                 else {
@@ -5029,8 +5183,103 @@ pub(super) fn emit_region(
                     }
                     cache.finish_int_store(&mut asm, regs_reg, dst.0, rd, need_mem);
                 }
+                }
             }
             Instruction::GetE { dst, arr, idx: idx_reg } => {
+                if item.in_slot_kinds[usize::from(arr.0)] == ScalarSlotKind::TaggedValue {
+                    debug_assert!(cache.snapshot_dirty_for_deopt(&liveness, idx).is_empty());
+                    let ra = cache.read_int(&mut asm, regs_reg, arr.0, X10);
+                    if ra != X10 {
+                        asm.emit_mov_reg(X10, ra);
+                    }
+                    let ri = cache.read_int(&mut asm, regs_reg, idx_reg.0, X11);
+                    if ri != X11 {
+                        asm.emit_mov_reg(X11, ri);
+                    }
+                    let fast_done = if !metered {
+                        asm.emit_ldr_x(X12, SP, (ctx_off / 8) as u16);
+                        asm.emit_ldrb(X9, X12, CTX_OFF_HAS_SLOW_GUARDS as u16);
+                        asm.emit_cmp_zero(X9);
+                        let slow_guard = asm.pos();
+                        asm.emit(0);
+                        asm.emit_ldr_x(X9, X12, (CTX_OFF_LIST_BITS / 8) as u16);
+                        asm.emit_cmp_zero(X9);
+                        let slow_empty = asm.pos();
+                        asm.emit(0);
+                        asm.emit_cmp_x(X10, X9);
+                        let slow_miss = asm.pos();
+                        asm.emit(0);
+                        asm.emit_ldr_x(X9, X12, (CTX_OFF_LIST_LEN / 8) as u16);
+                        asm.emit_cmp_x(X11, X9);
+                        let slow_oob = asm.pos();
+                        asm.emit(0);
+                        asm.emit_ldr_x(X9, X12, (CTX_OFF_LIST_DATA / 8) as u16);
+                        asm.emit_ldr_x_reg_scaled3(X10, X9, X11);
+                        let done_br = asm.pos();
+                        asm.emit(0);
+                        let slow_pos = asm.pos();
+                        asm.patch_branch(slow_guard, slow_pos, &PatchKind::BCond(COND_NE))?;
+                        asm.patch_branch(slow_empty, slow_pos, &PatchKind::BCond(COND_EQ))?;
+                        asm.patch_branch(slow_miss, slow_pos, &PatchKind::BCond(COND_NE))?;
+                        asm.patch_branch(slow_oob, slow_pos, &PatchKind::BCond(COND_HS))?;
+                        Some(done_br)
+                    } else {
+                        None
+                    };
+                    let meta = pack_pc_meta(u16::from(LIST_OP_GET), item.pc);
+                    asm.emit_ldr_x(X0, SP, (ctx_off / 8) as u16);
+                    asm.emit_mov_i64(X1, meta as i64);
+                    asm.emit_mov_reg(X2, X10);
+                    asm.emit_mov_reg(X3, X11);
+                    if metered {
+                        asm.emit_str_x(X6, X5, 0);
+                        asm.emit_stp_pre(X5, X6, SP, -16);
+                    }
+                    asm.emit_mov_i64(X12, jit_rt_list_op as *const () as usize as i64);
+                    asm.emit_blr(X12);
+                    if metered {
+                        asm.emit_ldp_post(X5, X6, SP, 16);
+                    }
+                    asm.emit_cmp_imm(X0, 0);
+                    let ok_br = asm.pos();
+                    asm.emit(0);
+                    asm.emit_cmp_imm(X0, BRIDGE_ERROR);
+                    let err_br = asm.pos();
+                    asm.emit(0);
+                    deopt_stubs.push(DeoptStub {
+                        branch_word_index: err_br,
+                        branch_kind: PatchKind::BCond(COND_EQ),
+                        status: STATUS_RUNTIME_ERROR,
+                        vbc_pc: item.pc,
+                        flush: DeoptFlushState::default(),
+                    });
+                    let deopt_br = asm.pos();
+                    asm.emit(0);
+                    deopt_stubs.push(DeoptStub {
+                        branch_word_index: deopt_br,
+                        branch_kind: PatchKind::B,
+                        status: STATUS_DEOPT_TO_TIER0,
+                        vbc_pc: item.pc,
+                        flush: DeoptFlushState::default(),
+                    });
+                    let ok_pos = asm.pos();
+                    asm.patch_branch(ok_br, ok_pos, &PatchKind::BCond(COND_EQ))?;
+                    asm.emit_ldr_x(X12, SP, (ctx_off / 8) as u16);
+                    asm.emit_ldr_x(X10, X12, 0);
+                    if let Some(done_br) = fast_done {
+                        let merge_pos = asm.pos();
+                        asm.patch_branch(done_br, merge_pos, &PatchKind::B)?;
+                    }
+                    cache.clear();
+                    let rd = cache.alloc_dst(&mut asm, regs_reg, &liveness, idx, dst.0, 31, 31);
+                    if rd != X10 {
+                        asm.emit_mov_reg(rd, X10);
+                    }
+                    cache.finish_int_store(&mut asm, regs_reg, dst.0, rd, need_mem);
+                    if metered {
+                        retire(&mut asm, 1);
+                    }
+                } else {
                 let ScalarSlotKind::ArrayView { view_idx, elem, .. } =
                     item.in_slot_kinds[usize::from(arr.0)]
                 else {
@@ -5147,6 +5396,7 @@ pub(super) fn emit_region(
                             cache.insert_gete_cse(view_idx, idx_op, elem, res_vn, rd);
                         }
                     }
+                }
                 }
             }
             Instruction::SetE { arr, idx: idx_reg, value: val } => {
@@ -5782,7 +6032,10 @@ pub(super) fn emit_region(
                     .get(usize::from(value.0))
                     .copied()
                     .unwrap_or(ScalarSlotKind::Unknown);
-                let rv = if matches!(kind, ScalarSlotKind::Int | ScalarSlotKind::Bool) {
+                let rv = if matches!(
+                    kind,
+                    ScalarSlotKind::Int | ScalarSlotKind::Bool | ScalarSlotKind::TaggedValue
+                ) {
                     cache.read_int(&mut asm, regs_reg, value.0, X10)
                 } else if kind == ScalarSlotKind::Float {
                     if let Some(dhw) = cache.find_fp_hw(value.0) {

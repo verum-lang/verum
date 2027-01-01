@@ -515,6 +515,7 @@ pub struct CompiledEntry {
     view_params: List<VerifiedArrayViewParam>,
     return_rep: ValueRep,
     returns_unit: bool,
+    returns_tagged_value: bool,
     /// True iff this function or any transitive native callee has a backedge.
     has_backedge: bool,
     /// Conservative upper bound on logical VBC instructions executed between
@@ -538,6 +539,7 @@ impl CompiledEntry {
         !self.has_deopt_ops
             && !self.has_runtime_ops
             && !self.returns_unit
+            && !self.returns_tagged_value
             && self.view_params.len() <= MAX_JIT_VIEWS
             && !self.view_params.iter().any(|vp| vp.writable)
     }
@@ -583,6 +585,11 @@ impl CompiledEntry {
     }
 
     #[inline]
+    pub fn returns_tagged_value(&self) -> bool {
+        self.returns_tagged_value
+    }
+
+    #[inline]
     pub fn has_backedge(&self) -> bool {
         self.has_backedge
     }
@@ -606,6 +613,8 @@ impl CompiledEntry {
     pub fn return_slot_kind(&self) -> ScalarSlotKind {
         if self.returns_unit {
             ScalarSlotKind::Unit
+        } else if self.returns_tagged_value {
+            ScalarSlotKind::TaggedValue
         } else {
             verify::rep_to_slot_kind(self.return_rep)
         }
@@ -1610,6 +1619,7 @@ impl JitCache {
             view_params: region.view_params,
             return_rep: region.return_rep,
             returns_unit: region.returns_unit,
+            returns_tagged_value: region.returns_tagged_value,
             has_backedge: bounds.backedge,
             nested_frames: bounds.frames,
             nested_registers: bounds.registers,
@@ -1657,20 +1667,29 @@ const _: () = assert!(size_of::<LiveJitStep>() <= 2 * size_of::<usize>());
 fn load_parameters(
     regs: &mut [i64],
     reps: &[ValueRep],
+    view_params: &[VerifiedArrayViewParam],
     read: impl Fn(usize) -> Value,
 ) -> bool {
     let Some(params) = regs.get_mut(..reps.len()) else {
         return false;
     };
-    // The verifier classifies every non-scalar parameter as a view. The
-    // caller has already validated the view table, including derived fields.
-    // A view's zero register is a placeholder, never a raw guest pointer.
+    // The verifier classifies every non-scalar parameter as either a borrowed
+    // view or a concrete `TaggedValue` (`Text`). A view's zero register is a
+    // placeholder, never a raw guest pointer.
     for (idx, (slot, &rep)) in params.iter_mut().zip(reps).enumerate() {
         if verify::is_scalar_rep(rep) {
             let Some(raw) = unbox_slot_kind(read(idx), verify::rep_to_slot_kind(rep)) else {
                 return false;
             };
             *slot = raw;
+        } else if rep == ValueRep::TaggedValue
+            && !view_params.iter().any(|vp| usize::from(vp.param_idx) == idx)
+        {
+            let val = read(idx);
+            if val.is_cbgr_regref() {
+                return false;
+            }
+            *slot = val.to_bits() as i64;
         }
     }
     true
@@ -1715,6 +1734,9 @@ fn restore_scalar(
 fn box_return_value(raw: i64, entry: &CompiledEntry) -> InterpreterResult<Value> {
     if entry.returns_unit() {
         return Ok(Value::unit());
+    }
+    if entry.returns_tagged_value() {
+        return Ok(Value::from_bits(raw as u64));
     }
     match entry.return_rep() {
         ValueRep::UnboxedI64 => Ok(Value::try_from_i64(raw)?),
@@ -1787,6 +1809,7 @@ pub(crate) fn try_execute_direct_call(
             return Ok(DirectOutcome::Fallback);
         };
         if entry.has_deopt_ops
+            || entry.has_runtime_ops
             || !fits_unmetered(
                 state.global_instruction_count,
                 entry.max_segment_steps,
@@ -1820,7 +1843,9 @@ pub(crate) fn try_execute_direct_call(
         let mut storage = EMPTY_WINDOW;
         let reg_count = entry.register_count();
         let regs = register_window(&mut storage, reg_count)?;
-        if !load_parameters(regs, param_reps, |idx| read_arg(&state.registers, idx)) {
+        if !load_parameters(regs, param_reps, view_params, |idx| {
+            read_arg(&state.registers, idx)
+        }) {
             return Ok(DirectOutcome::Fallback);
         }
 
@@ -2004,7 +2029,7 @@ fn execute_live_frame(
 
         let mut storage = EMPTY_WINDOW;
         let regs = register_window(&mut storage, entry.register_count)?;
-        if !load_parameters(regs, param_reps, |idx| {
+        if !load_parameters(regs, param_reps, view_params, |idx| {
             state.registers.get(reg_base, Reg(idx as u16))
         }) {
             return Ok(LiveJitStep::Skipped);

@@ -260,7 +260,7 @@ impl VerifiedInstruction {
     pub(super) fn deopt_resume_index(&self, idx: usize) -> Option<usize> {
         if self.deopt_to_tier0
             || self.native_callee.as_deref().is_some_and(|callee| callee.fast_entry_ptr.is_none())
-            || match self.instr {
+            || match &self.instr {
                 Instruction::GetE { .. }
                 | Instruction::SetE { .. }
                 | Instruction::MemExtended { .. }
@@ -270,9 +270,16 @@ impl VerifiedInstruction {
                 | Instruction::TryEnd
                 | Instruction::BinaryI { op: BinaryIntOp::Div | BinaryIntOp::Mod, .. } => true,
                 Instruction::LoadK { .. } => self.const_bits.is_none(),
-                Instruction::DropTyped { type_ref: TypeRef::Concrete(id), .. }
-                | Instruction::CloneTyped { type_ref: TypeRef::Concrete(id), .. } => {
-                    id == TypeId::TEXT
+                Instruction::Len { arr, .. } => {
+                    self.in_slot_kinds.get(usize::from(arr.0)).copied()
+                        == Some(ScalarSlotKind::TaggedValue)
+                }
+                Instruction::DropTyped { type_ref, .. } => {
+                    matches!(type_ref, TypeRef::Concrete(id) if *id == TypeId::TEXT)
+                        || super::backend::runtime_list_text_drop_base(type_ref).is_some()
+                }
+                Instruction::CloneTyped { type_ref: TypeRef::Concrete(id), .. } => {
+                    *id == TypeId::TEXT
                 }
                 Instruction::GetF { .. } => {
                     !matches!(self.resolved_field_kind, Some(ScalarSlotKind::ArrayView { .. }))
@@ -391,6 +398,7 @@ pub struct VerifiedScalarRegion {
     pub view_params: List<VerifiedArrayViewParam>,
     pub return_rep: ValueRep,
     pub returns_unit: bool,
+    pub returns_tagged_value: bool,
     pub has_backedge: bool,
     pub has_calls: bool,
     pub has_deopt_ops: bool,
@@ -411,6 +419,8 @@ impl VerifiedScalarRegion {
     pub fn return_slot_kind(&self) -> ScalarSlotKind {
         if self.returns_unit {
             ScalarSlotKind::Unit
+        } else if self.returns_tagged_value {
+            ScalarSlotKind::TaggedValue
         } else {
             rep_to_slot_kind(self.return_rep)
         }
@@ -1784,6 +1794,7 @@ pub(super) fn verify_resolved_region(
     }
 
     let mut view_params: List<VerifiedArrayViewParam> = List::new();
+    let mut text_params: List<u16> = List::new();
     for (idx, rep) in fact.param_reps.iter().enumerate() {
         if is_scalar_rep(*rep) {
             continue;
@@ -1793,6 +1804,18 @@ pub(super) fn verify_resolved_region(
                 classify_view_param(module, desc, idx, fact, view_params.len() as u8)
         {
             view_params.push(vp);
+            continue;
+        }
+        let is_concrete_text_param = *rep == ValueRep::TaggedValue
+            && desc.params[idx].type_ref == TypeRef::Concrete(TypeId::TEXT)
+            && desc
+                .semantic_params
+                .as_ref()
+                .and_then(|sp| sp.get(idx))
+                .and_then(|o| o.as_ref())
+                .is_none_or(|t| *t == TypeRef::Concrete(TypeId::TEXT));
+        if is_concrete_text_param && let Ok(p_idx) = u16::try_from(idx) {
+            text_params.push(p_idx);
             continue;
         }
         return Err(JitRejectReason::UnsupportedValueRep {
@@ -1807,7 +1830,14 @@ pub(super) fn verify_resolved_region(
             .semantic_return
             .as_ref()
             .is_none_or(|t| *t == TypeRef::Concrete(TypeId::UNIT));
-    if !is_scalar_rep(fact.return_rep) && !returns_unit {
+    let returns_tagged_value = fact.return_rep == ValueRep::TaggedValue
+        && desc.return_type == TypeRef::Concrete(TypeId::TEXT)
+        && desc
+            .semantic_return
+            .as_ref()
+            .is_none_or(|t| *t == TypeRef::Concrete(TypeId::TEXT));
+    let has_text_bridge_io = !text_params.is_empty() || returns_tagged_value;
+    if !is_scalar_rep(fact.return_rep) && !returns_unit && !returns_tagged_value {
         return Err(JitRejectReason::UnsupportedValueRep {
             function_id: func_id,
             detail: format!("return has {:?}", fact.return_rep).into(),
@@ -1834,7 +1864,7 @@ pub(super) fn verify_resolved_region(
 
     let allow_cold_deopt =
         allow_entry_cold_deopt && !fact.pure_no_alloc && returns_unit && desc.params.is_empty();
-    if !fact.pure_no_alloc && !allow_cold_deopt && !has_views {
+    if !fact.pure_no_alloc && !allow_cold_deopt && !has_views && !has_text_bridge_io {
         return Err(JitRejectReason::NotPureNoAlloc(func_id));
     }
 
@@ -1905,6 +1935,19 @@ pub(super) fn verify_resolved_region(
                     Some(Constant::Float(v)) if exact_float_literal(*v) => {
                         const_bits = Some(v.to_bits() as i64)
                     }
+                    Some(Constant::String(sid)) if has_text_bridge_io => {
+                        let Some(s) = module.get_string(*sid) else {
+                            return Err(JitRejectReason::UnsupportedInstruction {
+                                pc,
+                                detail: format!("LoadK missing String constant #{const_id}").into(),
+                            });
+                        };
+                        if let Some(small) = crate::value::Value::from_small_string(s) {
+                            const_bits = Some(small.to_bits() as i64);
+                        } else {
+                            has_runtime_ops = true;
+                        }
+                    }
                     _ if allow_cold_deopt => {
                         deopt_to_tier0 = true;
                         has_deopt_ops = true;
@@ -1919,32 +1962,107 @@ pub(super) fn verify_resolved_region(
             }
             Instruction::DropTyped { src, type_ref } => {
                 check_reg(pc, *src)?;
-                if !is_trivial_scalar_type_ref(type_ref) {
-                    if allow_cold_deopt {
-                        deopt_to_tier0 = true;
-                        has_deopt_ops = true;
-                    } else {
-                        return Err(JitRejectReason::UnsupportedInstruction {
-                            pc,
-                            detail: format!("non-scalar DropTyped {type_ref:?}").into(),
-                        });
-                    }
+                if is_trivial_scalar_type_ref(type_ref) {
+                    // Scalar retirement is a no-op in native code.
+                } else if has_text_bridge_io
+                    && (matches!(type_ref, TypeRef::Concrete(id) if *id == TypeId::TEXT)
+                        || super::backend::is_list_text_drop_type(module, type_ref).is_some())
+                {
+                    has_runtime_ops = true;
+                } else if allow_cold_deopt {
+                    deopt_to_tier0 = true;
+                    has_deopt_ops = true;
+                } else {
+                    return Err(JitRejectReason::UnsupportedInstruction {
+                        pc,
+                        detail: format!("non-scalar DropTyped {type_ref:?}").into(),
+                    });
                 }
             }
             Instruction::CloneTyped { dst, src, type_ref } => {
                 check_reg(pc, *dst)?;
                 check_reg(pc, *src)?;
-                if !is_trivial_scalar_type_ref(type_ref) {
-                    if allow_cold_deopt {
-                        deopt_to_tier0 = true;
-                        has_deopt_ops = true;
-                    } else {
-                        return Err(JitRejectReason::UnsupportedInstruction {
-                            pc,
-                            detail: format!("non-scalar CloneTyped {type_ref:?}").into(),
-                        });
-                    }
+                if is_trivial_scalar_type_ref(type_ref) {
+                    // Scalar clone lowers to Mov.
+                } else if has_text_bridge_io
+                    && matches!(type_ref, TypeRef::Concrete(TypeId::TEXT))
+                    && dst != src
+                {
+                    has_runtime_ops = true;
+                } else if allow_cold_deopt {
+                    deopt_to_tier0 = true;
+                    has_deopt_ops = true;
+                } else {
+                    return Err(JitRejectReason::UnsupportedInstruction {
+                        pc,
+                        detail: format!("non-scalar CloneTyped {type_ref:?}").into(),
+                    });
                 }
+            }
+            Instruction::Concat { dst, a, b } if has_text_bridge_io && dst != a && dst != b => {
+                check_reg(pc, *dst)?;
+                check_reg(pc, *a)?;
+                check_reg(pc, *b)?;
+                has_runtime_ops = true;
+            }
+            Instruction::TextExtended { sub_op, operands } if has_text_bridge_io => {
+                let ver = module.header.version_minor;
+                let admitted = super::backend::decode_runtime_text_op(*sub_op, operands)
+                    .and_then(|op| match op {
+                        super::backend::RuntimeTextOp::Trim { dst, text, mode }
+                            if ver >= crate::format::TEXT_SLICE_OPS_VERSION =>
+                        {
+                            Some((dst, text, Some(mode)))
+                        }
+                        super::backend::RuntimeTextOp::HasPrefix { dst, text, prefix }
+                            if ver >= crate::format::TEXT_SLICE_OPS_VERSION =>
+                        {
+                            Some((dst, text, Some(prefix)))
+                        }
+                        super::backend::RuntimeTextOp::HasSuffix { dst, text, suffix }
+                            if ver >= crate::format::TEXT_SLICE_OPS_VERSION =>
+                        {
+                            Some((dst, text, Some(suffix)))
+                        }
+                        super::backend::RuntimeTextOp::Eq { dst, lhs, rhs }
+                            if ver >= crate::format::TEXT_EQ_CMP_OPS_VERSION =>
+                        {
+                            Some((dst, lhs, Some(rhs)))
+                        }
+                        super::backend::RuntimeTextOp::Split { dst, text, sep }
+                            if ver >= crate::format::TEXT_SPLIT_HASH_OPS_VERSION =>
+                        {
+                            Some((dst, text, Some(sep)))
+                        }
+                        super::backend::RuntimeTextOp::IntToText { dst, src } => {
+                            Some((dst, src, None))
+                        }
+                        super::backend::RuntimeTextOp::ByteLen { dst, text } => {
+                            Some((dst, text, None))
+                        }
+                        _ => None,
+                    });
+                if let Some((dst, a, b_opt)) = admitted {
+                    check_reg(pc, dst)?;
+                    check_reg(pc, a)?;
+                    if let Some(b) = b_opt {
+                        check_reg(pc, b)?;
+                    }
+                    has_runtime_ops = true;
+                } else {
+                    return Err(JitRejectReason::UnsupportedInstruction {
+                        pc,
+                        detail: format!("TextExtended sub_op=0x{sub_op:02x}").into(),
+                    });
+                }
+            }
+            Instruction::TryBegin { .. } | Instruction::TryEnd if has_text_bridge_io => {
+                has_runtime_ops = true;
+            }
+            Instruction::RethrowException if has_text_bridge_io => {
+                // Only reachable via exception unwind (which executes in Tier-0).
+                deopt_to_tier0 = true;
+                has_deopt_ops = true;
             }
             Instruction::Not { dst, src }
             | Instruction::CvtIF { dst, src }
@@ -2081,11 +2199,11 @@ pub(super) fn verify_resolved_region(
                 check_reg(pc, *a)?;
                 check_reg(pc, *b)?;
             }
-            Instruction::Len { dst, arr, .. } if has_views => {
+            Instruction::Len { dst, arr, .. } if has_views || has_text_bridge_io => {
                 check_reg(pc, *dst)?;
                 check_reg(pc, *arr)?;
             }
-            Instruction::GetE { dst, arr, idx } if has_views => {
+            Instruction::GetE { dst, arr, idx } if has_views || has_text_bridge_io => {
                 check_reg(pc, *dst)?;
                 check_reg(pc, *arr)?;
                 check_reg(pc, *idx)?;
@@ -2274,6 +2392,18 @@ pub(super) fn verify_resolved_region(
         if item.deopt_to_tier0 {
             continue;
         }
+        if let Instruction::TryBegin { handler_offset } = item.instr {
+            let target = i64::from(item.next_pc) + i64::from(handler_offset);
+            if u32::try_from(target)
+                .ok()
+                .is_none_or(|tpc| !pc_to_index.contains_key(&tpc))
+            {
+                return Err(JitRejectReason::InvalidBranchTarget {
+                    pc: item.pc,
+                    target,
+                });
+            }
+        }
         if let Some(target) = branch_target(&item.instr, item.next_pc) {
             if target < 0 || target > u32::MAX as i64 {
                 return Err(JitRejectReason::InvalidBranchTarget {
@@ -2302,7 +2432,7 @@ pub(super) fn verify_resolved_region(
         *pending = None;
     }
 
-    if !fact.pure_no_alloc && !has_views {
+    if !fact.pure_no_alloc && !has_views && !has_text_bridge_io {
         if !allow_cold_deopt
             || !has_backedge
             || forward_targets.is_some()
@@ -2358,6 +2488,12 @@ pub(super) fn verify_resolved_region(
                     },
                     ViewKind::RecordFieldArray { .. } => unreachable!("derived views added in pass 3"),
                 };
+            }
+        }
+        for &p_idx in text_params.iter() {
+            let p = usize::from(p_idx);
+            if p < n_regs {
+                states[0][p] = ScalarSlotKind::TaggedValue;
             }
         }
         visited[0] = true;
@@ -2418,7 +2554,25 @@ pub(super) fn verify_resolved_region(
         let mut branch_succ: Option<usize> = None;
 
         match &item.instr {
-            Instruction::Nop | Instruction::DropTyped { .. } => {}
+            Instruction::Nop | Instruction::TryBegin { .. } | Instruction::TryEnd => {}
+            Instruction::DropTyped { src, type_ref } => {
+                if matches!(type_ref, TypeRef::Concrete(id) if *id == TypeId::TEXT)
+                    || super::backend::runtime_list_text_drop_base(type_ref).is_some()
+                {
+                    check_not_view_param(pc, *src)?;
+                    let sk = out[usize::from(src.0)];
+                    if !matches!(sk, ScalarSlotKind::TaggedValue | ScalarSlotKind::Unit) {
+                        return Err(JitRejectReason::UnsupportedInstruction {
+                            pc,
+                            detail: format!(
+                                "DropTyped on non-TaggedValue/Unit slot r{}: {:?}",
+                                src.0, sk
+                            )
+                            .into(),
+                        });
+                    }
+                }
+            }
             Instruction::Mov { dst, src } => {
                 check_not_view_param(pc, *dst)?;
                 let src_kind = out[usize::from(src.0)];
@@ -2430,41 +2584,117 @@ pub(super) fn verify_resolved_region(
                 }
                 out[usize::from(dst.0)] = src_kind;
             }
-            Instruction::CloneTyped { dst, src, .. } => {
+            Instruction::CloneTyped { dst, src, type_ref } => {
                 check_not_view_param(pc, *dst)?;
                 let src_kind = out[usize::from(src.0)];
-                if !src_kind.is_live_value() {
+                let is_text = matches!(type_ref, TypeRef::Concrete(TypeId::TEXT));
+                if !src_kind.is_live_value() || is_text != (src_kind == ScalarSlotKind::TaggedValue) {
                     return Err(JitRejectReason::UnsupportedInstruction {
                         pc,
-                        detail: format!("CloneTyped from non-scalar slot r{}: {:?}", src.0, src_kind).into(),
+                        detail: format!(
+                            "CloneTyped kind mismatch on r{}: {:?} ({type_ref:?})",
+                            src.0, src_kind
+                        )
+                        .into(),
                     });
                 }
                 out[usize::from(dst.0)] = src_kind;
             }
-            Instruction::Len { dst, arr, .. } => {
+            Instruction::Concat { dst, a, b } => {
                 check_not_view_param(pc, *dst)?;
-                if !matches!(out[usize::from(arr.0)], ScalarSlotKind::ArrayView { .. }) {
+                require_read(pc, &out, *a, ScalarSlotKind::TaggedValue)?;
+                require_read(pc, &out, *b, ScalarSlotKind::TaggedValue)?;
+                out[usize::from(dst.0)] = ScalarSlotKind::TaggedValue;
+            }
+            Instruction::TextExtended { sub_op, operands } => {
+                let Some(op) = super::backend::decode_runtime_text_op(*sub_op, operands) else {
                     return Err(JitRejectReason::UnsupportedInstruction {
                         pc,
-                        detail: format!("Len requires verified ArrayView in r{}", arr.0).into(),
+                        detail: format!("TextExtended sub_op=0x{sub_op:02x}").into(),
                     });
+                };
+                match op {
+                    super::backend::RuntimeTextOp::Trim { dst, text, mode } => {
+                        check_not_view_param(pc, dst)?;
+                        require_read(pc, &out, text, ScalarSlotKind::TaggedValue)?;
+                        require_read(pc, &out, mode, ScalarSlotKind::Int)?;
+                        out[usize::from(dst.0)] = ScalarSlotKind::TaggedValue;
+                    }
+                    super::backend::RuntimeTextOp::HasPrefix { dst, text, prefix } => {
+                        check_not_view_param(pc, dst)?;
+                        require_read(pc, &out, text, ScalarSlotKind::TaggedValue)?;
+                        require_read(pc, &out, prefix, ScalarSlotKind::TaggedValue)?;
+                        out[usize::from(dst.0)] = ScalarSlotKind::Bool;
+                    }
+                    super::backend::RuntimeTextOp::HasSuffix { dst, text, suffix } => {
+                        check_not_view_param(pc, dst)?;
+                        require_read(pc, &out, text, ScalarSlotKind::TaggedValue)?;
+                        require_read(pc, &out, suffix, ScalarSlotKind::TaggedValue)?;
+                        out[usize::from(dst.0)] = ScalarSlotKind::Bool;
+                    }
+                    super::backend::RuntimeTextOp::Eq { dst, lhs, rhs } => {
+                        check_not_view_param(pc, dst)?;
+                        require_read(pc, &out, lhs, ScalarSlotKind::TaggedValue)?;
+                        require_read(pc, &out, rhs, ScalarSlotKind::TaggedValue)?;
+                        out[usize::from(dst.0)] = ScalarSlotKind::Bool;
+                    }
+                    super::backend::RuntimeTextOp::Split { dst, text, sep } => {
+                        check_not_view_param(pc, dst)?;
+                        require_read(pc, &out, text, ScalarSlotKind::TaggedValue)?;
+                        require_read(pc, &out, sep, ScalarSlotKind::TaggedValue)?;
+                        out[usize::from(dst.0)] = ScalarSlotKind::TaggedValue;
+                    }
+                    super::backend::RuntimeTextOp::IntToText { dst, src } => {
+                        check_not_view_param(pc, dst)?;
+                        require_read(pc, &out, src, ScalarSlotKind::Int)?;
+                        out[usize::from(dst.0)] = ScalarSlotKind::TaggedValue;
+                    }
+                    super::backend::RuntimeTextOp::ByteLen { dst, text } => {
+                        check_not_view_param(pc, dst)?;
+                        require_read(pc, &out, text, ScalarSlotKind::TaggedValue)?;
+                        out[usize::from(dst.0)] = ScalarSlotKind::Int;
+                    }
+                }
+            }
+            Instruction::Len { dst, arr, .. } => {
+                check_not_view_param(pc, *dst)?;
+                match out[usize::from(arr.0)] {
+                    ScalarSlotKind::ArrayView { .. } => {}
+                    ScalarSlotKind::TaggedValue if has_text_bridge_io => {
+                        has_runtime_ops = true;
+                    }
+                    _ => {
+                        return Err(JitRejectReason::UnsupportedInstruction {
+                            pc,
+                            detail: format!("Len requires verified ArrayView in r{}", arr.0).into(),
+                        });
+                    }
                 }
                 out[usize::from(dst.0)] = ScalarSlotKind::Int;
             }
             Instruction::GetE { dst, arr, idx } => {
                 check_not_view_param(pc, *dst)?;
-                let ScalarSlotKind::ArrayView { elem, .. } = out[usize::from(arr.0)] else {
-                    return Err(JitRejectReason::UnsupportedInstruction {
-                        pc,
-                        detail: format!("GetE requires verified ArrayView in r{}", arr.0).into(),
-                    });
-                };
                 require_read(pc, &out, *idx, ScalarSlotKind::Int)?;
-                out[usize::from(dst.0)] = match elem {
-                    ArrayElemKind::Float => ScalarSlotKind::Float,
-                    ArrayElemKind::Int => ScalarSlotKind::Int,
-                    ArrayElemKind::TaggedValue => ScalarSlotKind::TaggedValue,
-                };
+                match out[usize::from(arr.0)] {
+                    ScalarSlotKind::ArrayView { elem, .. } => {
+                        out[usize::from(dst.0)] = match elem {
+                            ArrayElemKind::Float => ScalarSlotKind::Float,
+                            ArrayElemKind::Int => ScalarSlotKind::Int,
+                            ArrayElemKind::TaggedValue => ScalarSlotKind::TaggedValue,
+                        };
+                    }
+                    ScalarSlotKind::TaggedValue if has_text_bridge_io => {
+                        has_runtime_ops = true;
+                        out[usize::from(dst.0)] = ScalarSlotKind::TaggedValue;
+                    }
+                    _ => {
+                        return Err(JitRejectReason::UnsupportedInstruction {
+                            pc,
+                            detail: format!("GetE requires verified ArrayView in r{}", arr.0)
+                                .into(),
+                        });
+                    }
+                }
             }
             Instruction::SetE { arr, idx, value } => {
                 let ScalarSlotKind::ArrayView { elem, writable, .. } = out[usize::from(arr.0)] else {
@@ -2757,6 +2987,9 @@ pub(super) fn verify_resolved_region(
                 match module.constants.get(*const_id as usize) {
                     Some(Constant::Int(_)) => out[usize::from(dst.0)] = ScalarSlotKind::Int,
                     Some(Constant::Float(_)) => out[usize::from(dst.0)] = ScalarSlotKind::Float,
+                    Some(Constant::String(_)) if has_text_bridge_io => {
+                        out[usize::from(dst.0)] = ScalarSlotKind::TaggedValue
+                    }
                     _ => unreachable!("non-scalar LoadK marked deopt or rejected in pass 1"),
                 }
             }
@@ -3118,6 +3351,8 @@ pub(super) fn verify_resolved_region(
             Instruction::Ret { value } => {
                 let expected = if returns_unit {
                     ScalarSlotKind::Unit
+                } else if returns_tagged_value {
+                    ScalarSlotKind::TaggedValue
                 } else {
                     rep_to_slot_kind(fact.return_rep)
                 };
@@ -3173,15 +3408,32 @@ pub(super) fn verify_resolved_region(
     // Attach verified flow-sensitive slot kinds to every instruction and build
     // a merged summary for legacy PC-free helpers.
     let mut summary_kinds = List::from_elem(ScalarSlotKind::Unknown, n_regs);
+    let mut visited_ret = false;
     for (idx, item) in instructions.iter_mut().enumerate() {
         item.in_slot_kinds = states[idx].clone();
         item.resolved_field_kind = resolved_field_kinds[idx];
         item.call_view_map = resolved_call_view_maps[idx];
         if visited[idx] {
+            if matches!(item.instr, Instruction::Ret { .. } | Instruction::RetV) {
+                visited_ret = true;
+            }
             for r in 0..n_regs {
                 summary_kinds[r] = ScalarSlotKind::join(summary_kinds[r], states[idx][r]);
             }
+        } else if has_text_bridge_io {
+            // Unreachable blocks (e.g. exception-unwind handlers and dead
+            // epilogues after early returns) never execute along normal native
+            // control flow; route them to cold deopt barriers so backends never
+            // lower instructions against `Unknown` slot kinds.
+            item.deopt_to_tier0 = true;
+            has_deopt_ops = true;
         }
+    }
+    if has_text_bridge_io && !visited_ret {
+        return Err(JitRejectReason::UnsupportedInstruction {
+            pc: 0,
+            detail: "text-bridge function has no reachable native return".into(),
+        });
     }
 
     Ok(VerifiedScalarRegion {
@@ -3195,6 +3447,7 @@ pub(super) fn verify_resolved_region(
         view_params,
         return_rep: fact.return_rep,
         returns_unit,
+        returns_tagged_value,
         has_backedge,
         has_calls,
         has_deopt_ops,
@@ -3668,10 +3921,10 @@ fn osr_instr_def(instr: &Instruction) -> Option<Reg> {
 fn osr_instr_uses(instr: &Instruction, mut on_use: impl FnMut(Reg)) {
     match instr {
         Instruction::Ret { value } => on_use(*value),
-        Instruction::DropTyped {
-            src,
-            type_ref: TypeRef::Concrete(id),
-        } if *id == TypeId::TEXT => {
+        Instruction::DropTyped { src, type_ref }
+            if matches!(type_ref, TypeRef::Concrete(id) if *id == TypeId::TEXT)
+                || super::backend::runtime_list_text_drop_base(type_ref).is_some() =>
+        {
             on_use(*src);
         }
         Instruction::TextExtended { sub_op, operands } => {
@@ -3692,6 +3945,10 @@ fn osr_instr_uses(instr: &Instruction, mut on_use: impl FnMut(Reg)) {
                     super::backend::RuntimeTextOp::Eq { lhs, rhs, .. } => {
                         on_use(lhs);
                         on_use(rhs);
+                    }
+                    super::backend::RuntimeTextOp::Split { text, sep, .. } => {
+                        on_use(text);
+                        on_use(sep);
                     }
                     super::backend::RuntimeTextOp::IntToText { src, .. } => on_use(src),
                     super::backend::RuntimeTextOp::ByteLen { text, .. } => {
@@ -4366,6 +4623,7 @@ fn verify_loop_regions(
                         super::backend::RuntimeTextOp::ByteLen { dst, text } => {
                             reg_ok(dst) && reg_ok(text)
                         }
+                        super::backend::RuntimeTextOp::Split { .. } => false,
                     }
                 })
             }
@@ -5294,6 +5552,16 @@ fn verify_loop_regions(
                                         continue 'interval;
                                     }
                                 }
+                                super::backend::RuntimeTextOp::Split { text, sep, .. } => {
+                                    if (usize::from(text.0) == reg || usize::from(sep.0) == reg)
+                                        && !osr_merge_entry_kind(
+                                            &mut entry_kinds[r],
+                                            OsrEntryKind::TaggedValue,
+                                        )
+                                    {
+                                        continue 'interval;
+                                    }
+                                }
                                 super::backend::RuntimeTextOp::IntToText { src, .. } => {
                                     if usize::from(src.0) == reg {
                                         req = Some(OsrEntryKind::Int);
@@ -5461,7 +5729,8 @@ fn verify_loop_regions(
                         {
                             let (dst, kind) = match op {
                                 super::backend::RuntimeTextOp::Trim { dst, .. }
-                                | super::backend::RuntimeTextOp::IntToText { dst, .. } => {
+                                | super::backend::RuntimeTextOp::IntToText { dst, .. }
+                                | super::backend::RuntimeTextOp::Split { dst, .. } => {
                                     (dst, OsrEntryKind::TaggedValue)
                                 }
                                 super::backend::RuntimeTextOp::HasPrefix { dst, .. }
@@ -5796,6 +6065,12 @@ fn verify_loop_regions(
                                         super::backend::RuntimeTextOp::Eq { lhs, rhs, .. }
                                             if usize::from(lhs.0) == u_reg
                                                 || usize::from(rhs.0) == u_reg =>
+                                        {
+                                            Some(ArrayElemKind::TaggedValue)
+                                        }
+                                        super::backend::RuntimeTextOp::Split { text, sep, .. }
+                                            if usize::from(text.0) == u_reg
+                                                || usize::from(sep.0) == u_reg =>
                                         {
                                             Some(ArrayElemKind::TaggedValue)
                                         }
@@ -6196,6 +6471,7 @@ fn verify_loop_regions(
                                     false
                                 }
                             }
+                            super::backend::RuntimeTextOp::Split { .. } => false,
                         }
                     } else {
                         false
@@ -6996,6 +7272,7 @@ fn verify_loop_regions(
             view_params,
             return_rep: ValueRep::TaggedValue,
             returns_unit: true,
+            returns_tagged_value: false,
             has_backedge: true,
             has_calls: loop_has_calls,
             has_deopt_ops: true,

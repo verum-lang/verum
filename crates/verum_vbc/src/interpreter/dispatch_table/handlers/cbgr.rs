@@ -1708,6 +1708,86 @@ pub(crate) fn drop_typed_text(
     Ok(DispatchResult::Continue)
 }
 
+/// Callback-free destruction for `DropTyped { src, type_ref: List<Text> }`
+/// invoked from `JitRuntimeBridge` (T6999).
+///
+/// Uses the cached `Prepared` plan for `Instantiated { base: list_type_id, args: [TEXT] }`
+/// and executes ONLY callback-free paths:
+/// - `Unit` slot -> retires slot immediately.
+/// - `DropPlan::Glue { canonical_list_cleanup: Some(Text) }` -> delegates to
+///   single-pass atomic `list_storage::try_fast_drop_canonical_list_root`.
+/// - `DropPlan::SequenceStorage { fixed_length: None, element: Text }` ->
+///   delegates to callback-free `apply_typed_drop`.
+///
+/// Returns `Ok(None)` with ZERO mutations when a list requires Tier-0 `Drop`
+/// glue (custom destructor, non-private backing, metered/traced guard, or
+/// aliased non-literal elements) so the JIT cleanly deopts at `vbc_pc`.
+pub(crate) fn try_drop_typed_canonical_list_text(
+    state: &mut InterpreterState,
+    src: Reg,
+    list_type_id: TypeId,
+) -> InterpreterResult<Option<DispatchResult>> {
+    use super::flat_drop::{Plans, Prepared};
+    use crate::drop_plan::{CanonicalListCleanup, DropPlan};
+    use crate::types::TypeRef;
+
+    if state.config.typed_copy_limits.max_work == 0 {
+        return Err(InterpreterError::InvalidOperand {
+            message: "typed destruction exceeds its runtime work budget".into(),
+        });
+    }
+    let value = state.get_reg(src);
+    if value.is_unit() {
+        retire_typed_slot(state, src);
+        return Ok(Some(DispatchResult::Continue));
+    }
+    let prepared = if let Some(cached) = state.drop_plans.as_deref().and_then(|p| {
+        p.find_instantiated_concrete(&state.module, list_type_id, &[TypeId::TEXT])
+    }) {
+        cached
+    } else {
+        let ty = TypeRef::Instantiated {
+            base: list_type_id,
+            args: vec![TypeRef::Concrete(TypeId::TEXT)],
+        };
+        let plan = crate::drop_plan::build(&state.module, &ty).map_err(|message| {
+            InterpreterError::InvalidOperand {
+                message: format!(
+                    "{message} for {} in {}",
+                    state.module.display_type_ref(&ty),
+                    state.call_stack.frame_names(&state.module, 8),
+                ),
+            }
+        })?;
+        let flat = super::flat_drop::flat_work(&state.module, &ty, &plan);
+        let prepared = Prepared { ty, plan, flat };
+        if prepared.reusable() {
+            Plans::remember(&mut state.drop_plans, &state.module, prepared)
+        } else {
+            verum_common::Shared::new(prepared)
+        }
+    };
+    match &prepared.plan {
+        DropPlan::Glue {
+            canonical_list_cleanup: Some(CanonicalListCleanup::Text),
+            ..
+        } => super::list_storage::try_fast_drop_canonical_list_root(
+            state,
+            src,
+            value,
+            &prepared.plan,
+        ),
+        DropPlan::SequenceStorage {
+            fixed_length: None,
+            element,
+            ..
+        } if matches!(element.as_ref(), DropPlan::Text) => {
+            apply_typed_drop(state, src, &prepared).map(Some)
+        }
+        _ => Ok(None),
+    }
+}
+
 fn apply_typed_drop(
     state: &mut InterpreterState,
     src: Reg,

@@ -69,6 +69,11 @@ pub(crate) const TEXT_OP_EQ: u8 = 3;
 pub(crate) const TEXT_OP_BYTE_LEN: u8 = 4;
 pub(crate) const TEXT_OP_INT_TO_TEXT: u8 = 5;
 pub(crate) const TEXT_OP_CONCAT: u8 = 7;
+pub(crate) const TEXT_OP_SPLIT: u8 = 8;
+
+/// Runtime list sub-operation tags packed into `jit_rt_list_op`'s `packed_meta` (T6999).
+pub(crate) const LIST_OP_LEN: u8 = 0;
+pub(crate) const LIST_OP_GET: u8 = 1;
 
 /// Per-cache telemetry for native JIT runtime bridge executions (T6963).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -138,18 +143,45 @@ impl Default for CachedTextSlice {
     }
 }
 
+/// Window-scoped validated read-only `List` backing cache entry (T6999).
+///
+/// Populated only from freshly published `Text.split` (`SplitOutput::publish_with_view`)
+/// or verified `list_storage::resolve_live_list_view(state, val, false)` inside
+/// the current native window. Invalidated before any `ListFill` or `DropTyped(List<Text>)`.
+/// Invariant: `bits == 0` ALWAYS means empty/unpopulated because every live
+/// heap pointer `Value` carries a non-zero NaN-box pointer tag.
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub(crate) struct CachedListSlice {
+    pub bits: u64,
+    pub data: *const u64,
+    pub len: usize,
+}
+
+impl Default for CachedListSlice {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            bits: 0,
+            data: std::ptr::null(),
+            len: 0,
+        }
+    }
+}
+
 /// Live VM bridge state passed as the 7th parameter to `JitEntryFn`.
 /// Allocated on the Rust caller's stack for the duration of one native window.
 ///
 /// `out_value` is pinned at byte offset `0`, followed immediately by
-/// `text_cache: [CachedTextSlice; 2]` and `has_slow_guards: u8` at compile-time
-/// verified offsets so native AArch64 and x86_64 fast-paths inspect cached
-/// verified slices without an `extern "C"` callout when unmetered and free of
-/// cancel/timeout/autodiff guards.
+/// `text_cache: [CachedTextSlice; 2]`, `list_cache: CachedListSlice`, and
+/// `has_slow_guards: u8` at compile-time verified offsets so native AArch64 and
+/// x86_64 fast-paths inspect cached verified slices without an `extern "C"`
+/// callout when unmetered and free of cancel/timeout/autodiff guards.
 #[repr(C)]
 pub(crate) struct JitRuntimeContext {
     pub out_value: i64,
     pub text_cache: [CachedTextSlice; 2],
+    pub list_cache: CachedListSlice,
     pub has_slow_guards: u8,
     pub state: *mut InterpreterState,
     pub reg_base: u32,
@@ -180,14 +212,23 @@ pub(crate) const CTX_OFF_SLOT1_LEN: usize =
     CTX_OFF_SLOT1_BITS + std::mem::offset_of!(CachedTextSlice, len);
 pub(crate) const CTX_OFF_SLOT1_CONST_ID: usize =
     CTX_OFF_SLOT1_BITS + std::mem::offset_of!(CachedTextSlice, const_id);
+pub(crate) const CTX_OFF_LIST_BITS: usize = std::mem::offset_of!(JitRuntimeContext, list_cache);
+pub(crate) const CTX_OFF_LIST_DATA: usize =
+    CTX_OFF_LIST_BITS + std::mem::offset_of!(CachedListSlice, data);
+pub(crate) const CTX_OFF_LIST_LEN: usize =
+    CTX_OFF_LIST_BITS + std::mem::offset_of!(CachedListSlice, len);
 pub(crate) const CTX_OFF_HAS_SLOW_GUARDS: usize =
     std::mem::offset_of!(JitRuntimeContext, has_slow_guards);
 
 const _: () = assert!(std::mem::offset_of!(JitRuntimeContext, out_value) == 0);
 const _: () = assert!(std::mem::size_of::<CachedTextSlice>() == 32);
+const _: () = assert!(std::mem::size_of::<CachedListSlice>() == 24);
 const _: () = assert!(CTX_OFF_SLOT0_BITS % 8 == 0);
 const _: () = assert!(CTX_OFF_SLOT1_BITS % 8 == 0);
 const _: () = assert!(CTX_OFF_SLOT1_CONST_ID % 4 == 0);
+const _: () = assert!(CTX_OFF_LIST_BITS % 8 == 0);
+const _: () = assert!(CTX_OFF_LIST_DATA % 8 == 0);
+const _: () = assert!(CTX_OFF_LIST_LEN % 8 == 0);
 
 impl JitRuntimeContext {
     pub(crate) fn new(
@@ -212,6 +253,7 @@ impl JitRuntimeContext {
         Self {
             out_value: 0,
             text_cache: [CachedTextSlice::default(); 2],
+            list_cache: CachedListSlice::default(),
             has_slow_guards,
             state: std::ptr::from_mut(state),
             reg_base,
@@ -370,8 +412,9 @@ pub(crate) unsafe extern "C" fn jit_rt_list_fill(
     };
     let list_val = state.registers.get(ctx.reg_base, Reg(list_param_reg));
 
-    // Invalidate window-scoped text cache before any heap allocation/mutation.
+    // Invalidate window-scoped text and list caches before any heap mutation.
     ctx.text_cache = [CachedTextSlice::default(); 2];
+    ctx.list_cache = CachedListSlice::default();
 
     // 3. Execute the single canonical Rust VBC intrinsic (zero C shim, zero second engine).
     //    Active reverse/Hessian autodiff taping was already rejected pre-effect above.
@@ -617,7 +660,10 @@ pub(crate) unsafe extern "C" fn jit_rt_text_op(
             Err(err) => bridge_err(ctx, vbc_pc, Opcode::Concat, err),
         };
     }
-    if matches!(op_tag, TEXT_OP_HAS_PREFIX | TEXT_OP_HAS_SUFFIX | TEXT_OP_EQ) {
+    if matches!(
+        op_tag,
+        TEXT_OP_HAS_PREFIX | TEXT_OP_HAS_SUFFIX | TEXT_OP_EQ | TEXT_OP_SPLIT
+    ) {
         let b = Value::from_bits(arg_b as u64);
         if b.is_cbgr_regref() {
             ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
@@ -720,6 +766,18 @@ pub(crate) unsafe extern "C" fn jit_rt_text_op(
                 text_storage::extents(state, a).map(|(len, _)| len as i64)
             }
         }
+        TEXT_OP_SPLIT => {
+            let b = Value::from_bits(arg_b as u64);
+            ctx.text_cache[0] = CachedTextSlice::default();
+            text_storage::split_checked_with_view(state, a, b).map(|(list_val, (data, len))| {
+                ctx.list_cache = CachedListSlice {
+                    bits: list_val.to_bits(),
+                    data,
+                    len,
+                };
+                list_val.to_bits() as i64
+            })
+        }
         _ => {
             ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
             return BRIDGE_DEOPT_AT_PC;
@@ -787,6 +845,144 @@ pub(crate) unsafe extern "C" fn jit_rt_drop_typed_text(
             ctx.stats.runtime_calls = ctx.stats.runtime_calls.saturating_add(1);
             ctx.stats.native_continuations = ctx.stats.native_continuations.saturating_add(1);
             BRIDGE_OK
+        }
+        Err(err) => {
+            state.registers.set(ctx.reg_base, src, prev);
+            bridge_err(ctx, vbc_pc, Opcode::Extended, err)
+        }
+    }
+}
+
+/// Pure-Rust runtime bridge trampoline for `Len` and `GetE` on a local
+/// `TaggedValue` `List` (e.g. `parts = filename.split("/")`) (T6999).
+///
+/// Validates live list storage via `list_storage::resolve_live_list_view` (or
+/// hits the window-scoped `ctx.list_cache`), returns `len` or `data[idx]` in
+/// `ctx.out_value`, and raises exact `IndexOutOfBounds` on OOB `GetE`.
+pub(crate) unsafe extern "C" fn jit_rt_list_op(
+    ctx_ptr: *mut JitRuntimeContext,
+    packed_meta: u64,
+    list_bits: i64,
+    idx_raw: i64,
+) -> u32 {
+    if ctx_ptr.is_null() {
+        return BRIDGE_DEOPT_AT_PC;
+    }
+    // SAFETY: `ctx_ptr` points to the live stack-allocated `JitRuntimeContext`.
+    let ctx = unsafe { &mut *ctx_ptr };
+    if ctx.state.is_null() {
+        ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+        return BRIDGE_DEOPT_AT_PC;
+    }
+    // SAFETY: `ctx.state` is exclusively borrowed for this native window.
+    let state = unsafe { &mut *ctx.state };
+    if !pre_effect_guard(ctx, state) {
+        return BRIDGE_DEOPT_AT_PC;
+    }
+    let op_tag = (packed_meta & 0xFF) as u8;
+    let vbc_pc = (packed_meta >> 32) as u32;
+    let bits = list_bits as u64;
+    let list_val = Value::from_bits(bits);
+    if !list_val.is_regular_ptr() || list_val.is_nil() {
+        ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+        return BRIDGE_DEOPT_AT_PC;
+    }
+    let (data, len) = if bits != 0 && ctx.list_cache.bits == bits {
+        (ctx.list_cache.data, ctx.list_cache.len)
+    } else if let Some((data_ptr, len_u64)) =
+        list_storage::resolve_live_list_view(state, list_val, false)
+    {
+        let data = data_ptr as *const u64;
+        let len = len_u64 as usize;
+        ctx.list_cache = CachedListSlice { bits, data, len };
+        (data, len)
+    } else {
+        ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+        return BRIDGE_DEOPT_AT_PC;
+    };
+    state.call_stack.set_pc(vbc_pc);
+    match op_tag {
+        LIST_OP_LEN => {
+            ctx.out_value = len as i64;
+            ctx.stats.runtime_calls = ctx.stats.runtime_calls.saturating_add(1);
+            ctx.stats.native_continuations = ctx.stats.native_continuations.saturating_add(1);
+            BRIDGE_OK
+        }
+        LIST_OP_GET => {
+            if idx_raw < 0 || (idx_raw as u64) >= (len as u64) {
+                return bridge_err(
+                    ctx,
+                    vbc_pc,
+                    Opcode::GetE,
+                    InterpreterError::IndexOutOfBounds {
+                        index: idx_raw,
+                        length: len,
+                    },
+                );
+            }
+            // SAFETY: `resolve_live_list_view` / `SplitOutput::publish_with_view`
+            // proved `data` holds `len` live Value slots and `0 <= idx_raw < len`.
+            let word = unsafe { data.add(idx_raw as usize).read_unaligned() };
+            ctx.out_value = word as i64;
+            ctx.stats.runtime_calls = ctx.stats.runtime_calls.saturating_add(1);
+            ctx.stats.native_continuations = ctx.stats.native_continuations.saturating_add(1);
+            BRIDGE_OK
+        }
+        _ => {
+            ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+            BRIDGE_DEOPT_AT_PC
+        }
+    }
+}
+
+/// Pure-Rust runtime bridge trampoline for `DropTyped { src, type_ref: List<Text> }`
+/// on local `TaggedValue` `List<Text>` values (T6999).
+///
+/// Delegates to callback-free `cbgr::try_drop_typed_canonical_list_text`
+/// (single-pass atomic root drop for canonical `List<Text>`). Returns
+/// `BRIDGE_DEOPT_AT_PC` with zero mutations if Tier-0 `Drop` glue is required.
+pub(crate) unsafe extern "C" fn jit_rt_drop_typed_list_text(
+    ctx_ptr: *mut JitRuntimeContext,
+    packed_meta: u64,
+    val_bits: i64,
+    list_type_id_raw: i64,
+) -> u32 {
+    if ctx_ptr.is_null() {
+        return BRIDGE_DEOPT_AT_PC;
+    }
+    // SAFETY: `ctx_ptr` points to the live stack-allocated `JitRuntimeContext`.
+    let ctx = unsafe { &mut *ctx_ptr };
+    if ctx.state.is_null() {
+        ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+        return BRIDGE_DEOPT_AT_PC;
+    }
+    // SAFETY: `ctx.state` is exclusively borrowed for this native window.
+    let state = unsafe { &mut *ctx.state };
+    if !pre_effect_guard(ctx, state) {
+        return BRIDGE_DEOPT_AT_PC;
+    }
+    let src = Reg((packed_meta & 0xFFFF) as u16);
+    let vbc_pc = (packed_meta >> 32) as u32;
+    let bits = val_bits as u64;
+    let list_type_id = crate::types::TypeId(list_type_id_raw as u32);
+    state.call_stack.set_pc(vbc_pc);
+    let prev = state.registers.get(ctx.reg_base, src);
+    state
+        .registers
+        .set(ctx.reg_base, src, Value::from_bits(bits));
+    match cbgr::try_drop_typed_canonical_list_text(state, src, list_type_id) {
+        Ok(Some(_)) => {
+            ctx.list_cache = CachedListSlice::default();
+            ctx.text_cache[0] = CachedTextSlice::default();
+            ctx.out_value = Value::unit().to_bits() as i64;
+            ctx.stats.runtime_calls = ctx.stats.runtime_calls.saturating_add(1);
+            ctx.stats.native_continuations = ctx.stats.native_continuations.saturating_add(1);
+            BRIDGE_OK
+        }
+        Ok(None) => {
+            state.registers.set(ctx.reg_base, src, prev);
+            ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+            BRIDGE_DEOPT_AT_PC
         }
         Err(err) => {
             state.registers.set(ctx.reg_base, src, prev);

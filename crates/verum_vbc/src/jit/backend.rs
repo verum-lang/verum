@@ -45,7 +45,7 @@ pub(crate) fn decode_list_fill(sub_op: u8, operands: &[u8]) -> Option<(Reg, Reg,
     Some((list_reg, val_reg, count_reg))
 }
 
-/// Decoded `TextExtended` operation admitted by the native runtime bridge (T6978).
+/// Decoded `TextExtended` operation admitted by the native runtime bridge (T6978, T6999).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RuntimeTextOp {
     Trim { dst: Reg, text: Reg, mode: Reg },
@@ -54,6 +54,7 @@ pub(crate) enum RuntimeTextOp {
     Eq { dst: Reg, lhs: Reg, rhs: Reg },
     IntToText { dst: Reg, src: Reg },
     ByteLen { dst: Reg, text: Reg },
+    Split { dst: Reg, text: Reg, sep: Reg },
 }
 
 impl RuntimeTextOp {
@@ -65,12 +66,13 @@ impl RuntimeTextOp {
             | Self::HasSuffix { dst, .. }
             | Self::Eq { dst, .. }
             | Self::IntToText { dst, .. }
-            | Self::ByteLen { dst, .. } => dst,
+            | Self::ByteLen { dst, .. }
+            | Self::Split { dst, .. } => dst,
         }
     }
 }
 
-/// Decode checked `TextExtended` operations admitted by the T6978 runtime bridge,
+/// Decode checked `TextExtended` operations admitted by the T6978/T6999 runtime bridge,
 /// failing closed on trailing bytes or unsupported sub-opcodes.
 pub(crate) fn decode_runtime_text_op(sub_op: u8, operands: &[u8]) -> Option<RuntimeTextOp> {
     let op = TextSubOpcode::from_byte(sub_op)?;
@@ -104,6 +106,11 @@ pub(crate) fn decode_runtime_text_op(sub_op: u8, operands: &[u8]) -> Option<Runt
                 crate::encoding::decode_text_binary(operands, "Text byte_len").ok()?;
             Some(RuntimeTextOp::ByteLen { dst, text })
         }
+        TextSubOpcode::Split => {
+            let [dst, text, sep] =
+                crate::encoding::decode_text_ternary(operands, "Text split").ok()?;
+            Some(RuntimeTextOp::Split { dst, text, sep })
+        }
         _ => None,
     }
 }
@@ -111,8 +118,8 @@ pub(crate) fn decode_runtime_text_op(sub_op: u8, operands: &[u8]) -> Option<Runt
 /// The two native ports use the same word order and the same bridge tags.
 pub(crate) fn runtime_text_args(instr: &Instruction) -> Option<(u8, Reg, Reg, Option<Reg>)> {
     use super::runtime_bridge::{
-        TEXT_OP_BYTE_LEN, TEXT_OP_CLONE, TEXT_OP_CONCAT, TEXT_OP_EQ, TEXT_OP_HAS_PREFIX, TEXT_OP_HAS_SUFFIX,
-        TEXT_OP_INT_TO_TEXT, TEXT_OP_TRIM,
+        TEXT_OP_BYTE_LEN, TEXT_OP_CLONE, TEXT_OP_CONCAT, TEXT_OP_EQ, TEXT_OP_HAS_PREFIX,
+        TEXT_OP_HAS_SUFFIX, TEXT_OP_INT_TO_TEXT, TEXT_OP_SPLIT, TEXT_OP_TRIM,
     };
     let op = match instr {
         Instruction::CloneTyped { dst, src, type_ref: TypeRef::Concrete(TypeId::TEXT) } => {
@@ -129,7 +136,38 @@ pub(crate) fn runtime_text_args(instr: &Instruction) -> Option<(u8, Reg, Reg, Op
         RuntimeTextOp::Eq { dst, lhs, rhs } => (TEXT_OP_EQ, dst, lhs, Some(rhs)),
         RuntimeTextOp::IntToText { dst, src } => (TEXT_OP_INT_TO_TEXT, dst, src, None),
         RuntimeTextOp::ByteLen { dst, text } => (TEXT_OP_BYTE_LEN, dst, text, None),
+        RuntimeTextOp::Split { dst, text, sep } => (TEXT_OP_SPLIT, dst, text, Some(sep)),
     })
+}
+
+/// Returns `Some(base_type_id)` when `ty` is a canonical `List<Text>` drop
+/// operand admitted by `jit_rt_drop_typed_list_text` (T6999).
+#[inline]
+pub(crate) fn is_list_text_drop_type(
+    module: &crate::module::VbcModule,
+    ty: &TypeRef,
+) -> Option<TypeId> {
+    use verum_common::well_known_types::WellKnownType;
+
+    let TypeRef::Instantiated { base, args } = ty else {
+        return None;
+    };
+    if args.as_slice() != [TypeRef::Concrete(TypeId::TEXT)] {
+        return None;
+    }
+    let is_list = module.declared_runtime_carrier(*base) == Some(WellKnownType::List)
+        || (*base == TypeId::LIST && module.get_type(*base).is_none());
+    is_list.then_some(*base)
+}
+
+/// Structural check on a verified `DropTyped` type_ref (module already validated
+/// by `verify.rs` via `is_list_text_drop_type`).
+#[inline]
+pub(crate) fn runtime_list_text_drop_base(ty: &TypeRef) -> Option<TypeId> {
+    let TypeRef::Instantiated { base, args } = ty else {
+        return None;
+    };
+    (args.as_slice() == [TypeRef::Concrete(TypeId::TEXT)]).then_some(*base)
 }
 
 /// True iff `item` lowers via a `JitRuntimeBridge` callout (flushing dirty
@@ -149,16 +187,18 @@ pub(crate) fn is_runtime_bridge_item(item: &VerifiedInstruction) -> bool {
         Instruction::Concat { .. } => true,
         Instruction::LoadK { .. } => item.const_bits.is_none(),
         Instruction::CloneTyped { type_ref: TypeRef::Concrete(TypeId::TEXT), .. } => true,
-        Instruction::DropTyped {
-            src,
-            type_ref: TypeRef::Concrete(id),
-        } => {
-            *id == TypeId::TEXT
+        Instruction::DropTyped { src, type_ref } => {
+            (matches!(type_ref, TypeRef::Concrete(id) if *id == TypeId::TEXT)
+                || runtime_list_text_drop_base(type_ref).is_some())
                 && item
                     .in_slot_kinds
                     .get(usize::from(src.0))
                     .copied()
                     == Some(ScalarSlotKind::TaggedValue)
+        }
+        Instruction::Len { arr, .. } | Instruction::GetE { arr, .. } => {
+            item.in_slot_kinds.get(usize::from(arr.0)).copied()
+                == Some(ScalarSlotKind::TaggedValue)
         }
         Instruction::TryBegin { .. } | Instruction::TryEnd => true,
         _ => false,
@@ -580,7 +620,9 @@ pub(crate) fn instr_uses_defs(
         | Instruction::TryEnd
         | Instruction::RetV => {}
         Instruction::DropTyped { src, type_ref } => {
-            if matches!(type_ref, TypeRef::Concrete(id) if *id == TypeId::TEXT) {
+            if matches!(type_ref, TypeRef::Concrete(id) if *id == TypeId::TEXT)
+                || runtime_list_text_drop_base(type_ref).is_some()
+            {
                 on_use(src.0);
                 on_def(src.0);
             }
@@ -614,6 +656,11 @@ pub(crate) fn instr_uses_defs(
                     }
                     RuntimeTextOp::ByteLen { dst, text } => {
                         on_use(text.0);
+                        on_def(dst.0);
+                    }
+                    RuntimeTextOp::Split { dst, text, sep } => {
+                        on_use(text.0);
+                        on_use(sep.0);
                         on_def(dst.0);
                     }
                 }
@@ -1034,7 +1081,9 @@ pub(crate) fn compute_loop_reg_plan(
             | Instruction::TryEnd
             | Instruction::RetV => {}
             Instruction::DropTyped { src, type_ref } => {
-                if matches!(type_ref, TypeRef::Concrete(id) if *id == TypeId::TEXT) {
+                if matches!(type_ref, TypeRef::Concrete(id) if *id == TypeId::TEXT)
+                    || runtime_list_text_drop_base(type_ref).is_some()
+                {
                     disq!(src.0);
                 }
             }
@@ -1073,6 +1122,11 @@ pub(crate) fn compute_loop_reg_plan(
                         RuntimeTextOp::ByteLen { dst, text } => {
                             disq!(text.0);
                             def_int!(dst.0, true);
+                        }
+                        RuntimeTextOp::Split { dst, text, sep } => {
+                            disq!(text.0);
+                            disq!(sep.0);
+                            disq!(dst.0);
                         }
                     }
                 } else {
@@ -1507,10 +1561,12 @@ pub(crate) fn instr_unconditional_def(item: &VerifiedInstruction) -> Option<u16>
         Instruction::TextExtended { sub_op, operands } => {
             decode_runtime_text_op(*sub_op, operands).map(|op| op.dst().0)
         }
-        Instruction::DropTyped {
-            src,
-            type_ref: TypeRef::Concrete(id),
-        } if *id == TypeId::TEXT => Some(src.0),
+        Instruction::DropTyped { src, type_ref }
+            if matches!(type_ref, TypeRef::Concrete(id) if *id == TypeId::TEXT)
+                || runtime_list_text_drop_base(type_ref).is_some() =>
+        {
+            Some(src.0)
+        }
         _ => None,
     }
 }
