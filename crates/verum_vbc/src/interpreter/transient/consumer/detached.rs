@@ -44,7 +44,17 @@ impl DetachedSlots {
     }
 
     pub fn intersects(&self, other: &Self) -> bool {
-        self.words.iter().zip(&other.words).any(|(a, b)| a & b != 0)
+        self.intersects_prefix(&other.words)
+    }
+
+    /// Physical bits start at r0. Missing high words are zero. A mask
+    /// beyond this owner's representable range cannot prove disjointness.
+    #[inline]
+    pub fn intersects_prefix(&self, words: &[u64]) -> bool {
+        if let [word] = words {
+            return self.words[0] & *word != 0;
+        }
+        words.len() > WORDS || self.words.iter().zip(words).any(|(a, b)| a & b != 0)
     }
 
     pub fn contains(&self, reg: Reg) -> bool {

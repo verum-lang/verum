@@ -3,7 +3,7 @@ use super::storage_operands;
 #[test]
 fn sealed_reader_group_must_be_disjoint_from_every_live_entry() {
     use super::{
-        Allocation, Detach, DetachedSlots, FunctionId, Grant, Pending, Phase, Reg, Value,
+        Allocation, Detach, DetachedSlots, FunctionId, Grant, Pending, Phase, ReaderSlots, Reg, Value,
     };
 
     let caller = FunctionId(27);
@@ -40,21 +40,26 @@ fn sealed_reader_group_must_be_disjoint_from_every_live_entry() {
     };
     let mut ledger = Detach::default();
     let writes = [(Reg(1), 0), (Reg(8), 1), (Reg(70), 2)];
+    let linked = ReaderSlots::link(Reg(0), &writes);
     let accepts = |ledger: &Detach| {
-        ledger.permits_group_slots(caller, Reg(0), &writes, 71, |_| true)
+        ledger.permits_group_slots(caller, Reg(0), &linked, 71, |_| true)
     };
     assert!(!accepts(&ledger));
     ledger.reserve(entry(3)).unwrap();
     ledger.reserve(entry(10)).unwrap();
     assert!(accepts(&ledger));
-    assert!(!ledger.permits_group_slots(caller, Reg(0), &writes, 71, |g| g.output != Reg(10)));
-    assert!(!ledger.permits_group_slots(caller, Reg(0), &writes, 70, |_| true));
-    assert!(!ledger.permits_group_slots(caller, Reg(8), &writes, 71, |_| true));
+    assert!(!ledger.permits_group_slots(caller, Reg(0), &linked, 71, |g| g.output != Reg(10)));
+    assert!(!ledger.permits_group_slots(caller, Reg(0), &linked, 70, |_| true));
+    assert!(!ledger.permits_group_slots(caller, Reg(1), &linked, 71, |_| true));
+    let overlap = ReaderSlots::link(Reg(8), &writes);
+    assert!(!ledger.permits_group_slots(caller, Reg(8), &overlap, 71, |_| true));
     for slot in [3, 4, 10, 11] {
-        assert!(!ledger.permits_group_slots(caller, Reg(slot), &writes, 71, |_| true));
+        let read = ReaderSlots::link(Reg(slot), &writes);
+        assert!(!ledger.permits_group_slots(caller, Reg(slot), &read, 71, |_| true));
         let mut conflict = writes;
         conflict[1].0 = Reg(slot);
-        assert!(!ledger.permits_group_slots(caller, Reg(0), &conflict, 71, |_| true));
+        let write = ReaderSlots::link(Reg(0), &conflict);
+        assert!(!ledger.permits_group_slots(caller, Reg(0), &write, 71, |_| true));
     }
     for changed in [
         Grant { caller: FunctionId(28), ..entry(10) },
@@ -74,6 +79,41 @@ fn sealed_reader_group_must_be_disjoint_from_every_live_entry() {
     assert!(!accepts(&ledger));
     assert!(ledger.entries.iter().all(|g| g.pending == Pending::Direct));
     assert!(ledger.departing(1));
+}
+
+#[test]
+fn linked_reader_slots_preserve_physical_indices_and_reject_truncation() {
+    use super::{DetachedSlots, ReaderSlots, Reg};
+
+    let raw = [
+        (Reg(63), 1),
+        (Reg(64), 0),
+        (Reg(127), 2),
+        (Reg(64), 3),
+        (Reg(255), 1),
+        (Reg(1023), 0),
+    ];
+    let set = ReaderSlots::link(Reg(128), &raw);
+    let words = set.words_for(Reg(128), 1024).unwrap();
+    for slot in 0..1024u16 {
+        let expected = slot == 128 || raw.iter().any(|&(reg, _)| reg == Reg(slot));
+        let word = words[usize::from(slot / 64)];
+        assert_eq!(word & (1u64 << (slot % 64)) != 0, expected);
+    }
+    assert!(set.words_for(Reg(128), 1023).is_none());
+    assert!(set.words_for(Reg(129), 1024).is_none());
+    let owner = DetachedSlots::from_table(1, Reg(0)).unwrap();
+    assert!(!owner.intersects_prefix(words));
+    assert!(owner.intersects_prefix(&[0; 17]));
+    for bad in [Reg(1024), Reg(Reg::MAX)] {
+        let extra = [(bad, 0)];
+        let too_high = ReaderSlots::link(Reg(1), raw.iter().chain(&extra));
+        assert!(too_high.words_for(Reg(1), u16::MAX).is_none());
+        let receiver = ReaderSlots::link(bad, &raw);
+        assert!(receiver.words_for(bad, u16::MAX).is_none());
+    }
+    let empty = ReaderSlots::link(Reg(0), &[]);
+    assert!(empty.words_for(Reg(0), 1).is_none());
 }
 
 // Use real allocations and generations. Only the static owner-slot proof

@@ -12,6 +12,7 @@ use crate::{
     encoding::decode_reg,
     instruction::{Instruction as I, MemSubOpcode, RegRange},
     interpreter::{
+        dispatch_table::handlers::ReaderSlots,
         heap::ObjectHeader,
         transient::{DetachedSlots, ProofSlots},
     },
@@ -476,7 +477,7 @@ impl Locals {
         state: &InterpreterState,
         caller: FunctionId,
         receiver: Reg,
-        writes: &[(Reg, u8)],
+        writes: &ReaderSlots,
         reference: Value,
     ) -> bool {
         let locals = &state.transient.local_lists;
@@ -530,14 +531,15 @@ impl Detach {
         &self,
         caller: FunctionId,
         receiver: Reg,
-        writes: &[(Reg, u8)],
+        writes: &ReaderSlots,
         width: u16,
         current: impl Fn(&Grant) -> bool,
     ) -> bool {
+        let Some(words) = writes.words_for(receiver, width) else {
+            return false;
+        };
         self.grant.is_none()
             && !self.entries.is_empty()
-            && !writes.is_empty()
-            && writes.iter().all(|&(r, _)| r.0 < width && r != receiver)
             && self.entries.iter().all(|g| {
                 g.depth == 1
                     && g.base == 0
@@ -553,8 +555,7 @@ impl Detach {
                     && g.slots.witnessed_unary.is_none()
                     && g.output.0 < width
                     && g.slots.contains(g.output)
-                    && !g.slots.contains(receiver)
-                    && writes.iter().all(|&(r, _)| !g.slots.contains(r))
+                    && !g.slots.intersects_prefix(words)
                     && current(g)
             })
     }

@@ -661,6 +661,57 @@ fn can_enter_native(state: &InterpreterState) -> bool {
     true
 }
 
+/// Physical registers touched by a linked reader or scalar edge. Only the
+/// set is reusable. No live owner, generation or permission is cached.
+#[derive(Default)]
+pub(crate) struct ReaderSlots {
+    words: smallvec::SmallVec<[u64; 1]>,
+    receiver: Reg,
+    highest: u16,
+}
+
+impl ReaderSlots {
+    #[cold]
+    pub(crate) fn link<'a>(
+        receiver: Reg,
+        writes: impl IntoIterator<Item = &'a (Reg, u8)>,
+    ) -> Self {
+        use crate::interpreter::transient::DetachedSlots;
+
+        let mut set = Self::default();
+        if usize::from(receiver.0) >= DetachedSlots::LIMIT {
+            return set;
+        }
+        set.receiver = receiver;
+        for &(reg, _) in writes {
+            if reg == receiver || usize::from(reg.0) >= DetachedSlots::LIMIT {
+                // An unrepresentable set can never authorize a sealed entry.
+                return Self::default();
+            }
+            set.insert(reg);
+        }
+        if !set.words.is_empty() {
+            set.insert(receiver);
+        }
+        set
+    }
+
+    fn insert(&mut self, reg: Reg) {
+        let index = usize::from(reg.0) / 64;
+        if index >= self.words.len() {
+            self.words.resize(index + 1, 0);
+        }
+        self.words[index] |= 1u64 << (reg.0 % 64);
+        self.highest = self.highest.max(reg.0);
+    }
+
+    #[inline]
+    pub(in crate::interpreter) fn words_for(&self, receiver: Reg, width: u16) -> Maybe<&[u64]> {
+        (receiver == self.receiver && self.highest < width && !self.words.is_empty())
+            .then_some(self.words.as_slice())
+    }
+}
+
 /// The selected group has no writable parameter, side effect or hidden
 /// argument. A sealed local still requires an explicit proof that all
 /// physical sources and destinations are independent of the owner.
@@ -669,7 +720,7 @@ pub(crate) fn can_commit_readers(
     state: &InterpreterState,
     caller: FunctionId,
     receiver: Reg,
-    writes: &[(Reg, u8)],
+    writes: &ReaderSlots,
     reference: Value,
 ) -> bool {
     state.transient.local_lists.permits_direct_return(state.call_stack.depth(), None)

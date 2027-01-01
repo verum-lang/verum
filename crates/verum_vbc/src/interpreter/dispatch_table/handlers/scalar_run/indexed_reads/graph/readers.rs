@@ -6,7 +6,7 @@ use super::{
     I, Id, InterpreterState, List, Maybe, Opcode, Plan, Reg, Retirement, STEPS, VALUES, Value,
     ValueDef, branch_arms, decode, decode_instruction, may_publish, transient,
 };
-use crate::interpreter::dispatch_table::handlers::{can_commit_readers, data_movement};
+use crate::interpreter::dispatch_table::handlers::{ReaderSlots, can_commit_readers, data_movement};
 
 #[cfg(target_arch = "aarch64")]
 mod native;
@@ -19,10 +19,9 @@ pub(crate) struct ReaderEdge {
     // The other outcome resumes ordinary dispatch at the first scalar PC.
     required: bool,
     arm_pc: u32,
-    // Arm assignments first, followed by any prefix-only destinations.
-    // With no assignments the prefix already owns the complete write set.
+    // Keep the publication order separate from the physical owner check.
     arm_writes: List<(Reg, Id)>,
-    assignment_count: u8,
+    slots: ReaderSlots,
     steps: u8,
     start: u32,
     pub(crate) next_pc: u32,
@@ -130,17 +129,9 @@ impl ReaderEdge {
             }
             *id = plan.intern(tail.values[usize::from(*id)])?;
         }
-        // Both sets are checked at the same pre-publication state. The
-        // ownership predicate uses only destination registers. Keep the
-        // original value numbers and ordering for each separate publication.
-        let assignment_count = u8::try_from(tail.outputs.len()).ok()?;
-        if assignment_count != 0 {
-            for &output in &plan.outputs {
-                if !tail.outputs.iter().any(|&(dst, _)| dst == output.0) {
-                    tail.outputs.push(output);
-                }
-            }
-        }
+        // A retirement, a rewritten destination and a late assignment
+        // contribute the same physical bit wherever they occur.
+        let slots = ReaderSlots::link(receiver, plan.outputs.iter().chain(&tail.outputs));
         Some(Heap::new(Self {
             plan,
             drops,
@@ -148,7 +139,7 @@ impl ReaderEdge {
             required: arms[1] == arm_pc,
             arm_pc,
             arm_writes: tail.outputs,
-            assignment_count,
+            slots,
             steps: tail.steps,
             start,
             next_pc,
@@ -161,17 +152,14 @@ impl ReaderEdge {
     #[inline]
     pub(in super::super) fn checked_arm(
         &self,
-        permits: impl FnOnce(&[(Reg, Id)]) -> bool,
+        permits: impl FnOnce(&ReaderSlots) -> bool,
     ) -> Maybe<&[(Reg, Id)]> {
-        let writes = if self.arm_writes.is_empty() {
-            &self.plan.outputs
-        } else {
-            &self.arm_writes
-        };
-        if !writes.is_empty() && !permits(writes.as_slice()) {
+        // An invalid mask must still reach the permission check. Only an
+        // actual absence of destinations can bypass it.
+        if (!self.plan.outputs.is_empty() || !self.arm_writes.is_empty()) && !permits(&self.slots) {
             return None;
         }
-        Some(&self.arm_writes.as_slice()[..usize::from(self.assignment_count)])
+        Some(self.arm_writes.as_slice())
     }
 
     /// A miss leaves the scalar continuation uncharged at its original PC.

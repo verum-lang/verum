@@ -2056,11 +2056,10 @@ fn reader_edge_checks_all_destinations_once_and_preserves_publication_order() {
 
         let mut seen = 0;
         let writes = edge
-            .checked_arm(|writes| {
+            .checked_arm(|slots| {
                 seen += 1;
-                assert_eq!(writes.iter().filter(|(r, _)| *r == Reg(12)).count(), 1);
-                assert_eq!(writes.iter().any(|(r, _)| *r == Reg(9)), prefix);
-                assert_eq!(writes.iter().any(|(r, _)| *r == Reg(13)), tail);
+                let expected = 1 | (1 << 12) | (u64::from(prefix) << 9) | (u64::from(tail) << 13);
+                assert_eq!(slots.words_for(Reg(0), 14).unwrap(), &[expected]);
                 true
             })
             .unwrap();
@@ -2073,8 +2072,10 @@ fn reader_edge_checks_all_destinations_once_and_preserves_publication_order() {
         // vetoes the whole decision. No admission survives into the next call.
         for (blocked, conflict) in [(9, prefix), (12, prefix || tail), (13, tail), (14, false)] {
             assert_eq!(
-                edge.checked_arm(|writes| writes.iter().all(|(r, _)| *r != Reg(blocked)))
-                    .is_none(),
+                edge.checked_arm(|slots| {
+                    slots.words_for(Reg(0), 15).unwrap()[0] & (1u64 << blocked) == 0
+                })
+                .is_none(),
                 conflict
             );
         }

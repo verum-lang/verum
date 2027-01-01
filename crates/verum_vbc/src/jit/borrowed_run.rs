@@ -234,6 +234,7 @@ pub(super) struct Group {
     results: List<ValueRep>,
     // 0 = shared loan, 1.. = one-based result in native order.
     writes: List<(Reg, u8)>,
+    slots: handlers::ReaderSlots,
     edge: Option<verum_common::Heap<handlers::ReaderEdge>>,
     #[cfg(target_arch = "aarch64")]
     paired: Option<pair::Paired>,
@@ -287,6 +288,7 @@ impl JitCache {
             views: ViewPlan::default(),
             results: List::new(),
             writes: List::new(),
+            slots: handlers::ReaderSlots::default(),
             edge: None,
             #[cfg(target_arch = "aarch64")]
             paired: None,
@@ -367,6 +369,7 @@ impl JitCache {
                 group.writes.push((Reg(i as u16), *id));
             }
         }
+        group.slots = handlers::ReaderSlots::link(group.receiver, &group.writes);
         // The sole parameter is an immutable view. Its register is the
         // zero placeholder in the native window. No wrapper or RX allocation
         // is needed, and no view address survives the invocation.
@@ -595,7 +598,7 @@ impl Group {
             state,
             caller,
             self.receiver,
-            self.writes.as_slice(),
+            &self.slots,
             reference,
         )
         .then_some(Admission { reference, charged })
