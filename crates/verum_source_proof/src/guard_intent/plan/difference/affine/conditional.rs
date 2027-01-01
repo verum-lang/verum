@@ -121,6 +121,7 @@ impl<'a> Split<'a> {
             return Err(Failure::Unsupported);
         };
         budget(definition.len(), n)?;
+        super::require_additive(plan)?;
         let no = Linear::read(&mut rest, n, false)?;
         let yes = Linear::read(&mut rest, n, false)?;
         let conditions = clauses::polarity_pair(rest, index).map_err(Failure::Source)?;

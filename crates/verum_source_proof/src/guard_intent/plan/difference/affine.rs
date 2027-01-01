@@ -24,6 +24,7 @@ use verum_proof::{
 };
 
 pub mod conditional;
+pub mod entailment;
 
 const TAG: &str = "verum-int-affine-elimination/1";
 
@@ -55,38 +56,74 @@ struct Linear {
 }
 
 impl Linear {
-    // Consume a single maximal postfix sum. Only final claims may use result.
+    // Bound the operand stack by the checked postfix work budget. The last slot
+    // is the result. Preserve subtraction order and reject nonlinear products.
     fn read(rest: &mut &[Op], n: usize, post: bool) -> Result<Self> {
-        let mut coefficients = List::<i64>::new();
-        coefficients.resize(n + 1, 0);
-        let mut constant = 0_i64;
-        let mut pending = 1;
-        while pending != 0 {
-            let (&op, tail) = (*rest).split_last().ok_or(Failure::Unsupported)?;
+        let all = *rest;
+        let mut needed = 1;
+        while needed != 0 {
+            let (&op, tail) = rest.split_last().ok_or(Failure::Unsupported)?;
             *rest = tail;
-            pending -= 1;
             match op {
-                Op::Integer(IntOp::Add) => pending += 2,
-                Op::Integer(IntOp::Constant(c)) => {
-                    constant = constant.checked_add(c).ok_or(Failure::ArithmeticRange)?
-                }
-                Op::Integer(IntOp::Param(i)) if i < n => {
-                    coefficients[i] = coefficients[i]
-                        .checked_add(1)
-                        .ok_or(Failure::ArithmeticRange)?
-                }
-                Op::Result if post => {
-                    coefficients[n] = coefficients[n]
-                        .checked_add(1)
-                        .ok_or(Failure::ArithmeticRange)?
-                }
+                Op::Integer(IntOp::Add | IntOp::Sub | IntOp::Mul) => needed += 1,
+                Op::Integer(IntOp::Param(i)) if i < n => needed -= 1,
+                Op::Integer(IntOp::Constant(_)) => needed -= 1,
+                Op::Result if post => needed -= 1,
                 _ => return Err(Failure::Unsupported),
             }
         }
-        Ok(Self {
-            coefficients,
-            constant,
-        })
+        let expression = &all[rest.len()..];
+        budget(expression.len(), n)?;
+        let mut stack = List::<Self>::new();
+        for &op in expression {
+            match op {
+                Op::Integer(binary @ (IntOp::Add | IntOp::Sub | IntOp::Mul)) => {
+                    let rhs = stack.pop().ok_or(Failure::Unsupported)?;
+                    let mut lhs = stack.pop().ok_or(Failure::Unsupported)?;
+                    if binary == IntOp::Mul {
+                        if rhs.coefficients.iter().all(|&x| x == 0) {
+                            lhs.scale(rhs.constant)?;
+                        } else if lhs.coefficients.iter().all(|&x| x == 0) {
+                            let factor = lhs.constant;
+                            lhs = rhs;
+                            lhs.scale(factor)?;
+                        } else {
+                            return Err(Failure::Unsupported);
+                        }
+                    } else {
+                        lhs.add_scaled(if binary == IntOp::Add { 1 } else { -1 }, &rhs)?;
+                    }
+                    stack.push(lhs);
+                }
+                _ => {
+                    let mut coefficients = List::new();
+                    coefficients.resize(n + 1, 0);
+                    let mut constant = 0;
+                    match op {
+                        Op::Integer(IntOp::Param(i)) => coefficients[i] = 1,
+                        Op::Integer(IntOp::Constant(c)) => constant = c,
+                        Op::Result => coefficients[n] = 1,
+                        _ => return Err(Failure::Unsupported),
+                    }
+                    stack.push(Self {
+                        coefficients,
+                        constant,
+                    });
+                }
+            }
+        }
+        stack.pop().ok_or(Failure::Unsupported)
+    }
+
+    fn scale(&mut self, factor: i64) -> Result<()> {
+        for x in self
+            .coefficients
+            .iter_mut()
+            .chain(std::iter::once(&mut self.constant))
+        {
+            *x = x.checked_mul(factor).ok_or(Failure::ArithmeticRange)?;
+        }
+        Ok(())
     }
 
     fn add_scaled(&mut self, scale: i64, other: &Self) -> Result<()> {
@@ -248,8 +285,25 @@ fn budget(work: usize, n: usize) -> Result<()> {
     Ok(())
 }
 
+// Both version-one elimination profiles admit only additive syntax.
+// Check before normalization can erase a subtraction or product.
+fn require_additive(plan: &Plan) -> Result<()> {
+    let ctx = &plan.context;
+    let posts = plan.ensures.iter().flat_map(|s| s.conjuncts.iter().map(|c| &c.formula));
+    let mut formulas = ctx.requires.iter().chain([&ctx.result_equals]).chain(posts);
+    if formulas.any(|f| f.postfix.iter().any(|op| matches!(op, Op::Integer(IntOp::Sub | IntOp::Mul)))) {
+        return Err(Failure::Unsupported);
+    }
+    Ok(())
+}
+
 impl<'a> Definition<'a> {
     pub fn from_selection(selection: Selection<'a>) -> Result<Self> {
+        require_additive(selection.plan())?;
+        Self::from_affine_selection(selection)
+    }
+
+    fn from_affine_selection(selection: Selection<'a>) -> Result<Self> {
         let plan = selection.plan();
         let index = super::integer_domain(plan).map_err(Failure::Source)?;
         Self::checked(plan, index)
@@ -420,6 +474,7 @@ impl<'a> Elimination<'a> {
         component: usize,
     ) -> Result<Self> {
         let index = check_plan(source, approved, reported).map_err(Failure::Source)?;
+        require_additive(approved)?;
         Definition::checked(approved, index)?.projection(slot, component)
     }
 

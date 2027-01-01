@@ -25,13 +25,15 @@ pub enum Op {
     Integer(IntOp),
 }
 
-/// Source syntax only. Never interpret Add as unbounded addition or as
-/// machine arithmetic without a separate, independently checked elaboration.
+/// Source syntax only. Arithmetic semantics and operator resolution require
+/// a separate, independently checked elaboration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum IntOp {
     Param(usize),
     Constant(i64),
     Add,
+    Sub,
+    Mul,
     Eq,
     Ne,
     Ge,
@@ -252,6 +254,8 @@ fn formula(
                 _ if result_type == Int => {
                     let op = match (op, need) {
                         (BinOp::Add, Int) => IntOp::Add,
+                        (BinOp::Sub, Int) => IntOp::Sub,
+                        (BinOp::Mul, Int) => IntOp::Mul,
                         (BinOp::Eq, Bool) => IntOp::Eq,
                         (BinOp::Ne, Bool) => IntOp::Ne,
                         (BinOp::Ge, Bool) => IntOp::Ge,
