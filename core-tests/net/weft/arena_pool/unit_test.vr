@@ -1,21 +1,120 @@
 // =============================================================================
 // net/weft/arena_pool/unit_test.vr
 // =============================================================================
-// Unit tests for core.net.weft.arena_pool — ArenaPoolConfig defaults, builders,
-// and Clone fidelity.
+// Unit tests for core.net.weft.arena_pool — ArenaPoolConfig defaults/builders/
+// clone, ArenaPool warm pre-allocation, acquire/Drop reuse with generation
+// bump, burst allocation and eviction, and shared clone state.
 // =============================================================================
 
 // @test: unit
 // @level: L1
 // @tags: net, weft, arena_pool
 
-mount core.net.weft.arena_pool.ArenaPoolConfig;
+mount core.net.weft.arena_pool.{ArenaPoolConfig, ArenaPool};
 
 @test
 fn test_weft_arena_pool_config_builders() {
     let cfg = ArenaPoolConfig.default()
-        .with_warm_count(8)
-        .with_per_arena_bytes(16 * 1024)
-        .with_max_total(128);
-    let _cloned = cfg.clone();
+        .with_warm_count(3)
+        .with_per_arena_bytes(4096)
+        .with_max_total(16);
+    let cloned = cfg.clone();
+
+    let pool = ArenaPool.new(cloned);
+    assert_eq(pool.total(), 3);
+    assert_eq(pool.warm_count(), 3);
+    assert_eq(pool.leases_total(), 0);
+    assert_eq(pool.bursts_total(), 0);
+}
+
+@test
+fn test_weft_arena_pool_acquire_reuse_and_generation_bump() {
+    let cfg = ArenaPoolConfig.default()
+        .with_warm_count(1)
+        .with_per_arena_bytes(4096)
+        .with_max_total(4);
+    let pool = ArenaPool.new(cfg);
+
+    assert_eq(pool.total(), 1);
+    assert_eq(pool.warm_count(), 1);
+
+    let mut first_gen: Int = 0;
+    {
+        let lease = pool.acquire();
+        assert(lease.capacity() >= 4096);
+        assert_eq(lease.used(), 0);
+        first_gen = lease.generation();
+        assert_eq(pool.warm_count(), 0);
+        assert_eq(pool.total(), 1);
+        assert_eq(pool.leases_total(), 1);
+        assert_eq(pool.bursts_total(), 0);
+    }
+
+    // Drop resets and returns the warm arena to the pool.
+    assert_eq(pool.warm_count(), 1);
+    assert_eq(pool.total(), 1);
+
+    {
+        let lease2 = pool.acquire();
+        assert(lease2.capacity() >= 4096);
+        assert_eq(lease2.used(), 0);
+        assert(lease2.generation() > first_gen);
+        assert_eq(pool.leases_total(), 2);
+        assert_eq(pool.bursts_total(), 0);
+    }
+
+    assert_eq(pool.warm_count(), 1);
+    assert_eq(pool.total(), 1);
+}
+
+@test
+fn test_weft_arena_pool_burst_and_eviction() {
+    let cfg = ArenaPoolConfig.default()
+        .with_warm_count(1)
+        .with_per_arena_bytes(4096)
+        .with_max_total(4);
+    let pool = ArenaPool.new(cfg);
+
+    {
+        let l1 = pool.acquire();
+        assert_eq(pool.warm_count(), 0);
+        assert_eq(pool.total(), 1);
+        assert_eq(pool.bursts_total(), 0);
+
+        let l2 = pool.acquire();
+        assert(l1.capacity() >= 4096);
+        assert(l2.capacity() >= 4096);
+        assert_eq(pool.warm_count(), 0);
+        assert_eq(pool.total(), 2);
+        assert_eq(pool.leases_total(), 2);
+        assert_eq(pool.bursts_total(), 1);
+    }
+
+    // Both leases returned; pool retains only warm_count (1) and destroys excess.
+    assert_eq(pool.warm_count(), 1);
+    assert_eq(pool.total(), 1);
+    assert_eq(pool.leases_total(), 2);
+    assert_eq(pool.bursts_total(), 1);
+}
+
+@test
+fn test_weft_arena_pool_clone_shares_state() {
+    let cfg = ArenaPoolConfig.default()
+        .with_warm_count(2)
+        .with_per_arena_bytes(4096)
+        .with_max_total(8);
+    let pool1 = ArenaPool.new(cfg);
+    let pool2 = pool1.clone();
+
+    {
+        let lease = pool2.acquire();
+        assert(lease.capacity() >= 4096);
+        assert_eq(pool1.warm_count(), 1);
+        assert_eq(pool2.warm_count(), 1);
+        assert_eq(pool1.leases_total(), 1);
+        assert_eq(pool2.leases_total(), 1);
+    }
+
+    assert_eq(pool1.warm_count(), 2);
+    assert_eq(pool2.total(), 2);
 }

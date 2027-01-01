@@ -1,5 +1,9 @@
 // =============================================================================
-// core-tests/database/common/pool/unit_test.vr — Pool modes, stats, sizer config
+// core-tests/database/common/pool/unit_test.vr
+// =============================================================================
+// Conformance tests for core.database.common.pool — pooling mode markers
+// (SessionMode, TransactionMode, StatementMode), PoolStats.empty, and
+// AdaptiveSizerConfig.default clamping and overflow safety.
 // =============================================================================
 
 mount core.database.common.pool.{
@@ -7,12 +11,21 @@ mount core.database.common.pool.{
 };
 
 @test
-fn test_database_pool_modes_stats_and_sizer_config() {
+fn test_database_pool_mode_markers_and_empty_stats() {
     let _s: SessionMode = SessionMode();
     let _t: TransactionMode = TransactionMode();
     let _st: StatementMode = StatementMode();
     let _stats: PoolStats = PoolStats.empty();
-    let _cfg0: AdaptiveSizerConfig = AdaptiveSizerConfig.default(0);
-    let _cfg8: AdaptiveSizerConfig = AdaptiveSizerConfig.default(8);
-    assert(true);
+}
+
+@test
+fn test_database_pool_adaptive_sizer_config_defaults_and_bounds() {
+    // Non-positive CPU counts clamp initial_connections to 1 without panic.
+    let _cfg_neg: AdaptiveSizerConfig = AdaptiveSizerConfig.default(-4);
+    let _cfg_zero: AdaptiveSizerConfig = AdaptiveSizerConfig.default(0);
+    let _cfg_one: AdaptiveSizerConfig = AdaptiveSizerConfig.default(1);
+    let _cfg_eight: AdaptiveSizerConfig = AdaptiveSizerConfig.default(8);
+    let _cfg_wide: AdaptiveSizerConfig = AdaptiveSizerConfig.default(64);
+    // Extreme CPU count saturates max_connections = saturating_mul(initial, 2).
+    let _cfg_huge: AdaptiveSizerConfig = AdaptiveSizerConfig.default(9_223_372_036_854_775_800);
 }

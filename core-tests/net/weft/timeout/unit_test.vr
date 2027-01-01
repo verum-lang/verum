@@ -1,19 +1,65 @@
 // =============================================================================
 // net/weft/timeout/unit_test.vr
 // =============================================================================
-// Unit tests for core.net.weft.timeout — TimeoutLayer constructors (ms, secs, new).
+// Unit tests for core.net.weft.timeout — TimeoutLayer constructors (ms, secs,
+// new), Layer.wrap, immediate rejection of zero/negative budgets before
+// dispatch, and successful passthrough within a positive deadline.
 // =============================================================================
 
 // @test: unit
 // @level: L1
 // @tags: net, weft, timeout
 
+mount core.collections.list.List;
 mount core.time.Duration;
+mount core.net.http.{Method, Headers, Response};
+mount core.net.weft.error.WeftError;
+mount core.net.weft.handler.{Handler, WeftRequest};
+mount core.net.weft.response_ext.resp_text;
+mount core.net.weft.service.Layer;
 mount core.net.weft.timeout.TimeoutLayer;
+
+type FastOkHandler is {};
+
+implement Handler for FastOkHandler {
+    type Error = WeftError;
+
+    async fn handle(&self, _req: WeftRequest) -> Result<Response, WeftError> {
+        Result.Ok(resp_text("ok"))
+    }
+}
+
+fn sample_request() -> WeftRequest {
+    let empty_body: List<Byte> = List.new();
+    WeftRequest.new(Method.Get, "/ping", Maybe.None, Headers.new(), empty_body)
+}
 
 @test
 fn test_weft_timeout_layer_constructors() {
     let _t_ms = TimeoutLayer.ms(250);
     let _t_secs = TimeoutLayer.secs(5);
     let _t_dur = TimeoutLayer.new(Duration.from_millis(50));
+}
+
+@test
+async fn test_weft_timeout_zero_and_negative_budget_reject_before_dispatch() {
+    let zero_wrapped = TimeoutLayer.ms(0).wrap(FastOkHandler {});
+    let r0 = zero_wrapped.handle(sample_request()).await;
+    assert(r0 is Result.Err(WeftError.Timeout));
+
+    let neg_wrapped = TimeoutLayer.ms(-10).wrap(FastOkHandler {});
+    let r_neg = neg_wrapped.handle(sample_request()).await;
+    assert(r_neg is Result.Err(WeftError.Timeout));
+}
+
+@test
+async fn test_weft_timeout_positive_budget_completes_fast_handler() {
+    let wrapped = TimeoutLayer.ms(500).wrap(FastOkHandler {});
+    let res = wrapped.handle(sample_request()).await;
+    match res {
+        Result.Ok(resp) => {
+            assert_eq(resp.status_code().code(), 200);
+        }
+        Result.Err(_) => assert(false),
+    }
 }

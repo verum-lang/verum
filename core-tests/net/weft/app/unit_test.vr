@@ -1,19 +1,68 @@
 // =============================================================================
 // net/weft/app/unit_test.vr
 // =============================================================================
-// Unit tests for core.net.weft.app — WeftApp.new construction and listener
-// configuration accessor over a Router handler.
+// Unit tests for core.net.weft.app — WeftApp.new construction, default
+// ListenerConfig/ConnectionConfig settings, child_spec generation, and invalid
+// bind address error reporting.
 // =============================================================================
 
 // @test: unit
 // @level: L1
 // @tags: net, weft, app
 
+mount core.net.http.Response;
 mount core.net.weft.router.Router;
 mount core.net.weft.app.WeftApp;
+mount core.net.weft.error.WeftError;
+mount core.net.weft.handler.{Handler, WeftRequest};
+mount core.net.weft.response_ext.resp_ok;
+mount core.net.weft.listener.ListenerConfig;
+mount core.net.weft.connection.ConnectionConfig;
+
+type NoopHandler is {};
+
+implement Send for NoopHandler {}
+implement Sync for NoopHandler {}
+
+implement Handler for NoopHandler {
+    type Error = WeftError;
+
+    async fn handle(&self, _req: WeftRequest) -> Result<Response, WeftError> {
+        Result.Ok(resp_ok())
+    }
+}
 
 @test
 fn test_weft_app_builder_and_listener_config() {
     let app = WeftApp.new(Router.new());
-    let _cfg = app.listener_config();
+    let cfg = app.listener_config();
+    assert_eq(cfg.max_connections(), 10_000);
+}
+
+@test
+fn test_weft_app_child_spec_and_defaults() {
+    let app = WeftApp.new(Router.new());
+    let spec = app.child_spec("http-api");
+    let _cloned = spec.clone();
+
+    let lcfg = ListenerConfig.default()
+        .with_drain_grace_ms(15_000)
+        .with_reuseport(true)
+        .with_per_ip_max(50);
+    assert_eq(lcfg.max_connections(), 10_000);
+
+    let ccfg = ConnectionConfig.default();
+    assert_eq(ccfg.max_request_size, 1 * 1024 * 1024);
+    assert_eq(ccfg.read_buffer_capacity, 16 * 1024);
+    assert(ccfg.keep_alive);
+    assert_eq(ccfg.header_deadline_ms, 5_000);
+    assert_eq(ccfg.body_deadline_ms, 30_000);
+    assert_eq(ccfg.idle_deadline_ms, 60_000);
+}
+
+@test
+fn test_weft_app_bind_rejects_invalid_address() {
+    let app = WeftApp.new(NoopHandler {});
+    let bound = app.bind("not-a-valid-socket-address");
+    assert(bound is Result.Err(_));
 }

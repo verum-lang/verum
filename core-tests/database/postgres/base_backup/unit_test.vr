@@ -1,18 +1,96 @@
 // =============================================================================
-// core-tests/database/postgres/base_backup/unit_test.vr — BASE_BACKUP options
+// core-tests/database/postgres/base_backup/unit_test.vr
+// =============================================================================
+// Conformance tests for core.database.postgres.base_backup — BaseBackupOptions
+// defaults and fluent builders, BaseBackupTarget/BaseBackupManifest/
+// BaseBackupState enum discrimination, and BackupTablespace public metadata.
 // =============================================================================
 
 mount core.database.postgres.base_backup.{
     BaseBackupTarget, BaseBackupManifest, BaseBackupOptions,
+    BackupTablespace, BaseBackupState,
 };
 
+fn classify_target(t: BaseBackupTarget) -> Int {
+    match t {
+        BaseBackupTarget.BbtClient => 1,
+        BaseBackupTarget.BbtBlackhole => 2,
+    }
+}
+
+fn classify_manifest(m: BaseBackupManifest) -> Int {
+    match m {
+        BaseBackupManifest.BbmYes => 1,
+        BaseBackupManifest.BbmNo => 2,
+        BaseBackupManifest.BbmForceEncode => 3,
+    }
+}
+
+fn classify_state(s: BaseBackupState) -> Int {
+    match s {
+        BaseBackupState.BbsPreTablespaces => 1,
+        BaseBackupState.BbsInTablespaceData => 2,
+        BaseBackupState.BbsBetweenTablespaces => 3,
+        BaseBackupState.BbsInManifestData => 4,
+        BaseBackupState.BbsDone => 5,
+    }
+}
+
 @test
-fn test_postgres_base_backup_options_and_enums() {
-    let _opts = BaseBackupOptions.default();
-    let _t1 = BaseBackupTarget.BbtClient;
-    let _t2 = BaseBackupTarget.BbtBlackhole;
-    let _m1 = BaseBackupManifest.BbmYes;
-    let _m2 = BaseBackupManifest.BbmNo;
-    let _m3 = BaseBackupManifest.BbmForceEncode;
-    assert(true);
+fn test_postgres_base_backup_options_and_builders() {
+    let _default_opts = BaseBackupOptions.default();
+
+    let _opts_yes = BaseBackupOptions.default()
+        .with_label("nightly_snap")
+        .with_fast(true)
+        .with_include_wal(true)
+        .with_manifest(BaseBackupManifest.BbmYes)
+        .with_max_rate(50 * 1024 * 1024);
+
+    let _opts_no = BaseBackupOptions.default()
+        .with_label("quick_no_manifest")
+        .with_fast(false)
+        .with_include_wal(false)
+        .with_manifest(BaseBackupManifest.BbmNo)
+        .with_max_rate(0);
+
+    let _opts_force = BaseBackupOptions.default()
+        .with_manifest(BaseBackupManifest.BbmForceEncode);
+}
+
+@test
+fn test_postgres_base_backup_enum_discrimination() {
+    assert_eq(classify_target(BaseBackupTarget.BbtClient), 1);
+    assert_eq(classify_target(BaseBackupTarget.BbtBlackhole), 2);
+
+    assert_eq(classify_manifest(BaseBackupManifest.BbmYes), 1);
+    assert_eq(classify_manifest(BaseBackupManifest.BbmNo), 2);
+    assert_eq(classify_manifest(BaseBackupManifest.BbmForceEncode), 3);
+
+    assert_eq(classify_state(BaseBackupState.BbsPreTablespaces), 1);
+    assert_eq(classify_state(BaseBackupState.BbsInTablespaceData), 2);
+    assert_eq(classify_state(BaseBackupState.BbsBetweenTablespaces), 3);
+    assert_eq(classify_state(BaseBackupState.BbsInManifestData), 4);
+    assert_eq(classify_state(BaseBackupState.BbsDone), 5);
+}
+
+@test
+fn test_postgres_backup_tablespace_metadata() {
+    let default_ts = BackupTablespace {
+        oid: 0,
+        location: "",
+        size_kb: 128_000,
+    };
+    assert_eq(default_ts.oid, 0);
+    assert_eq(default_ts.location, "");
+    assert_eq(default_ts.size_kb, 128_000);
+
+    let fast_ts = BackupTablespace {
+        oid: 16384,
+        location: "/pgdata/nvme0",
+        size_kb: 4_096,
+    };
+    assert_eq(fast_ts.oid, 16384);
+    assert_eq(fast_ts.location, "/pgdata/nvme0");
+    assert_eq(fast_ts.size_kb, 4_096);
 }
