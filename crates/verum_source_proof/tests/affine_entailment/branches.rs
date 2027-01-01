@@ -533,3 +533,35 @@ fn source_order_precedes_equality_expansion_and_weight_indices() {
     changed["records"][2]["proof"]["weights"][1] = json!([0, 1, 0, 0, 0]);
     assert_eq!(check(&file, &changed), Err(Refusal("invalid_combination")));
 }
+
+#[test]
+fn the_six_residual_components_keep_their_proofs_under_explicit_path_addresses() {
+    for (mutated, select) in [(false, 7), (true, 9)] {
+        let (file, mut packet) = certificates(mutated);
+        let binary = check(&file, &packet).unwrap();
+        let statement = branches::path_statement(one(&file)).unwrap();
+        packet["statement_sha256"] = pin(&statement);
+        for (i, record) in packet["records"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .enumerate()
+        {
+            let arm = ["then", "else"][i % 2];
+            record["arm"] = json!(format!("{select}:{arm}"));
+        }
+        let result =
+            branches::replay_paths(one(&file), &serde_json::to_vec(&packet).unwrap()).unwrap();
+        assert_eq!(result["profile"], branches::PATH_PROFILE);
+        assert_eq!(
+            result["outcome"],
+            if mutated { "refuted" } else { "proved" }
+        );
+        assert_eq!(result["records"].as_array().unwrap().len(), 12);
+        for i in 0usize..12 {
+            let mut expected = binary["records"][i].clone();
+            expected["arm"] = packet["records"][i]["arm"].clone();
+            assert_eq!(result["records"][i], expected);
+        }
+    }
+}
