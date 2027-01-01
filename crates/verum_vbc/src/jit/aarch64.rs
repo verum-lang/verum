@@ -25,7 +25,7 @@ use super::JitCompileError;
 use super::block_facts::{BlockFacts, CseBinOp, CseOperand};
 use super::backend::{
     can_strength_reduce_div_const, compute_branch_pred_counts,
-    compute_cold_deopt_store_elision_plan, compute_loop_reg_plan, compute_region_liveness,
+    compute_region_liveness, NativePlan, NativeTarget,
     decode_list_fill, runtime_text_args, encode_aarch64_fmov_imm8, find_fused_branch_target,
     has_math_helper_calls, is_float_fast_leaf_eligible, is_fused_cmp_dst_dead,
     is_runtime_bridge_item, jit_math_exp_f64, jit_math_ln_f64, runtime_list_text_drop_base,
@@ -179,7 +179,7 @@ struct EpiloguePatch {
 /// Snapshot of live dirty `RegCache` entries and lazy constants that a cold
 /// straight-line guard `DeoptStub` must flush to `[regs_reg, r*8]` only if the
 /// guard actually triggers (zero hot-path store cost).
-#[derive(Default)]
+#[derive(Default, PartialEq, Eq)]
 struct DeoptFlushState {
     // Only a failed ordinary child still has an outgoing frame to release.
     child_frame_bytes: u32,
@@ -3035,24 +3035,14 @@ pub(super) fn emit_region(
     let out_reg = if is_leaf { X2 } else { X21 };
     let deopt_reg = if is_leaf { X3 } else { X22 };
 
-    let pred_counts = compute_branch_pred_counts(region);
-    let index_bounds = super::index_ranges::proven_bounds(region, &pred_counts);
-    let liveness = compute_region_liveness(region);
-    let store_elision =
-        compute_cold_deopt_store_elision_plan(region, &pred_counts, &liveness, false);
     let mut cache = RegCache::new();
     let mut pinned = PinnedViews::new();
-    let loop_plan = if !is_leaf && region.has_backedge {
-        compute_loop_reg_plan(
-            region,
-            Some(&liveness),
-            Some(&store_elision),
-            LOOP_CALLEE_GPRS.len(),
-            LOOP_CALLEE_FPS.len(),
-        )
-    } else {
-        Default::default()
-    };
+    let NativePlan { pred_counts, index_bounds, liveness, store_elision, loop_plan } =
+        NativePlan::build(region, NativeTarget {
+            gprs: LOOP_CALLEE_GPRS.len(),
+            floats: LOOP_CALLEE_FPS.len(),
+            cvt_fi_clears_cache: false,
+        });
     let mut gpr_used = 0usize;
     for &alloc in loop_plan.gprs.iter() {
         let hw = LOOP_CALLEE_GPRS[gpr_used];
@@ -5140,7 +5130,7 @@ pub(super) fn emit_region(
                 } else {
                     let fixed_len = view_fixed_len(region, view_idx);
                     let ridx = cache.read_int(&mut asm, regs_reg, idx_reg.0, X10);
-                    if !index_bounds.get(idx).copied().unwrap_or(false)
+                    if !index_bounds.proven(idx)
                         && !cache.facts.is_bound_checked(view_idx, fixed_len, idx_op)
                     {
                         // Unsigned `idx >= len` catches both negative and out-of-range indices.
@@ -5236,7 +5226,7 @@ pub(super) fn emit_region(
                 let idx_op = cache.cse_operand(idx_reg.0);
                 let fixed_len = view_fixed_len(region, view_idx);
                 let ridx = cache.read_int(&mut asm, regs_reg, idx_reg.0, X10);
-                if !index_bounds.get(idx).copied().unwrap_or(false)
+                if !index_bounds.proven(idx)
                     && !cache.facts.is_bound_checked(view_idx, fixed_len, idx_op)
                 {
                     if let Some(n) = fixed_len.filter(|&n| n < 4096) {
@@ -5963,8 +5953,13 @@ pub(super) fn emit_region(
     // Emit cold deopt stubs (exact recoverable VBC PC + live fuel writeback).
     let mut seen = pred_counts;
     let mut deopt_pcs = List::with_capacity(deopt_stubs.len().min(seen.len()));
+    let mut previous = super::backend::ColdExit::default();
     for stub in deopt_stubs.iter() {
         let stub_pos = asm.pos();
+        if let Some(target) = previous.reuse(stub.vbc_pc, stub.status, &stub.flush, stub_pos) {
+            asm.patch_branch(stub.branch_word_index, target, &stub.branch_kind)?;
+            continue;
+        }
         asm.patch_branch(stub.branch_word_index, stub_pos, &stub.branch_kind)?;
         if stub.flush.child_frame_bytes != 0 {
             asm.emit_add_sp_imm(stub.flush.child_frame_bytes);

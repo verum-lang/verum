@@ -22,7 +22,7 @@
 use super::block_facts::{BlockFacts, CseBinOp, CseOperand};
 use super::backend::{
     can_strength_reduce_div_const, compute_branch_pred_counts,
-    compute_cold_deopt_store_elision_plan, compute_loop_reg_plan, compute_region_liveness,
+    compute_region_liveness, NativePlan, NativeTarget,
     decode_list_fill, runtime_text_args, find_fused_branch_target, has_math_helper_calls,
     has_x86_cvt_fi_calls, is_float_fast_leaf_eligible, is_fused_cmp_dst_dead,
     is_runtime_bridge_item, jit_f64_to_i64_ceil, jit_f64_to_i64_floor, jit_f64_to_i64_round,
@@ -813,7 +813,7 @@ fn try_emit_mul_const_x86(asm: &mut X86Assembler, dst: u8, src: u8, c: i64) -> b
 /// Snapshot of live dirty `X86RegCache` entries and lazy constants that a cold
 /// straight-line guard `DeoptStub` must flush to `[RBX + r*8]` only if the
 /// guard actually triggers (zero hot-path store cost).
-#[derive(Default)]
+#[derive(Default, PartialEq, Eq)]
 struct X86DeoptFlushState {
     // Only a failed ordinary child still has an outgoing frame to release.
     child_frame_bytes: i32,
@@ -3590,11 +3590,6 @@ pub fn emit_region_for_abi(
     let mut asm = X86Assembler::new();
     let has_views = !region.view_params.is_empty();
     let track_fuel = region.has_backedge;
-    let pred_counts = compute_branch_pred_counts(region);
-    let index_bounds = super::index_ranges::proven_bounds(region, &pred_counts);
-    let liveness = compute_region_liveness(region);
-    let store_elision =
-        compute_cold_deopt_store_elision_plan(region, &pred_counts, &liveness, true);
     let can_promote_sysv_fp = abi == X86CallingConv::SysV
         && region.has_backedge
         && !region.has_calls
@@ -3606,17 +3601,12 @@ pub fn emit_region_for_abi(
     } else {
         0
     };
-    let loop_plan = if region.has_backedge {
-        compute_loop_reg_plan(
-            region,
-            Some(&liveness),
-            Some(&store_elision),
-            1,
-            max_loop_fps,
-        )
-    } else {
-        Default::default()
-    };
+    let NativePlan { pred_counts, index_bounds, liveness, store_elision, loop_plan } =
+        NativePlan::build(region, NativeTarget {
+            gprs: 1,
+            floats: max_loop_fps,
+            cvt_fi_clears_cache: true,
+        });
     let reserve_r15 = !loop_plan.gprs.is_empty();
     let mut cache = X86RegCache::new(abi, reserve_r15);
     let mut pinned = X86PinnedViews::new();
@@ -5709,7 +5699,7 @@ pub fn emit_region_for_abi(
                 } else {
                     let fixed_len = view_fixed_len(region, view_idx);
                     let ridx = cache.read_int(&mut asm, RBX, idx_reg.0, R10);
-                    if !index_bounds.get(idx).copied().unwrap_or(false)
+                    if !index_bounds.proven(idx)
                         && !cache.facts.is_bound_checked(view_idx, fixed_len, idx_op)
                     {
                         if let Some(imm) = fixed_len.and_then(|n| i32::try_from(n).ok()) {
@@ -5797,7 +5787,7 @@ pub fn emit_region_for_abi(
                 let idx_op = cache.cse_operand(idx_reg.0);
                 let fixed_len = view_fixed_len(region, view_idx);
                 let ridx = cache.read_int(&mut asm, RBX, idx_reg.0, R10);
-                if !index_bounds.get(idx).copied().unwrap_or(false)
+                if !index_bounds.proven(idx)
                     && !cache.facts.is_bound_checked(view_idx, fixed_len, idx_op)
                 {
                     if let Some(imm) = fixed_len.and_then(|n| i32::try_from(n).ok()) {
@@ -6480,8 +6470,13 @@ pub fn emit_region_for_abi(
     // Emit cold deopt stubs (exact recoverable VBC PC + live fuel/retired writeback).
     let mut seen = pred_counts;
     let mut deopt_pcs = List::with_capacity(deopt_stubs.len().min(seen.len()));
+    let mut previous = super::backend::ColdExit::default();
     for stub in deopt_stubs.iter() {
         let stub_pos = asm.pos();
+        if let Some(target) = previous.reuse(stub.vbc_pc, stub.status, &stub.flush, stub_pos) {
+            asm.patch_rel32(stub.patch_off, target);
+            continue;
+        }
         asm.patch_rel32(stub.patch_off, stub_pos);
         if stub.flush.child_frame_bytes != 0 {
             asm.emit_add_imm(RSP, stub.flush.child_frame_bytes);

@@ -362,6 +362,82 @@ fn only_the_range_guard_disappears_for_a_verified_fixed_extent() {
                 );
             }
             assert!(smaller.code.len() < guarded.code.len());
+            // A second guard adds a hot comparison and branch. The return,
+            // cold recovery and epilogue keep the same size on all ABIs.
+            let suffix = |code: &crate::jit::EmittedCode| {
+                code.code.len() - code.pc_map.last().unwrap().native_offset as usize
+            };
+            assert_eq!(suffix(&smaller), suffix(&guarded));
+        }
+    }
+}
+
+#[test]
+fn adjacent_exits_must_agree_on_status_pc_and_all_dirty_values() {
+    use crate::jit::backend::{
+        ColdExit, STATUS_DEOPT_TO_TIER0 as DEOPT, STATUS_FUEL_EXHAUSTED as FUEL,
+    };
+    let mut exits = ColdExit::default();
+    let a = [(INDEX, 10_i64), (SUM, 12)];
+    let b = [(INDEX, 10_i64), (SUM, 13)];
+    assert_eq!(exits.reuse(31, DEOPT, &a, 100), None);
+    assert_eq!(exits.reuse(31, DEOPT, &a, 120), Some(100));
+    assert_eq!(exits.reuse(31, DEOPT, &b, 120), None);
+    assert_eq!(exits.reuse(31, FUEL, &b, 140), None);
+    assert_eq!(exits.reuse(32, FUEL, &b, 160), None);
+    assert_eq!(exits.reuse(31, DEOPT, &a, 180), None);
+}
+
+#[test]
+fn bounds_and_tag_exits_restore_the_same_prefix_before_the_fourth_read() {
+    use crate::jit::{
+        JitArrayView, NativeViews, STATUS_DEOPT_TO_TIER0, STATUS_FUEL_EXHAUSTED, emit_host_region,
+        exec_mem::ExecCodeArena, run_native_window,
+    };
+    if !host_supports_native_jit() {
+        return;
+    }
+    let r = region(None, Case::Affine);
+    let read_pc = read(&r, false);
+    let header = r.instructions[5].pc;
+    for metered in [false, true] {
+        let code = emit_host_region(&r, metered).unwrap();
+        let mut arena = ExecCodeArena::new();
+        let ptr = arena.allocate(&code.code).unwrap();
+        // After reads 1, 4 and 7, either run out of fuel on the backedge,
+        // fail the extent check, or read a non-Int at in-bounds index 10.
+        for (len, fuel) in [(11, 2), (10, 4), (11, 4)] {
+            let mut data: [u64; 11] = std::array::from_fn(|i| Value::from_i64(i as i64).bits());
+            if len == 11 {
+                data[10] = Value::from_f64(-1.25).bits();
+            }
+            let views = [JitArrayView {
+                data: data.as_mut_ptr(),
+                len,
+            }];
+            let mut regs = List::from_elem(0_i64, usize::from(r.register_count));
+            let mut retired = 0;
+            let exit = run_native_window(
+                ptr.as_ptr() as usize,
+                &mut regs,
+                NativeViews::Fixed(&views),
+                fuel,
+                &mut retired,
+            )
+            .unwrap();
+            let (status, pc, left, charged, counter) = if fuel == 2 {
+                (STATUS_FUEL_EXHAUSTED, header, 0, 32, 3)
+            } else {
+                assert_eq!(regs[usize::from(INDEX.0)], 10);
+                (STATUS_DEOPT_TO_TIER0, read_pc, 1, 38, 4)
+            };
+            assert_eq!(
+                (exit.status, exit.vbc_pc, exit.remaining_fuel),
+                (status, pc, left)
+            );
+            assert_eq!(retired, if metered { charged } else { 0 });
+            assert_eq!(regs[usize::from(COUNTER.0)], counter);
+            assert_eq!(regs[usize::from(SUM.0)], 12);
         }
     }
 }
@@ -511,6 +587,39 @@ fn affine_stores_keep_the_exact_prefix_on_limit_or_bounds_failure() {
                 run(JitPolicy::AllowNative),
                 run(JitPolicy::Disabled),
                 "len={n} limit={limit}"
+            );
+        }
+    }
+}
+
+#[test]
+fn one_plan_removes_proven_length_uses_but_keeps_data_and_unproven_guards() {
+    use crate::jit::backend::{LoopGprAlloc, NativePlan, NativeTarget};
+    // Length 4096 cannot use the short immediate. Leave enough registers
+    // for every candidate so a missing length pin cannot be a ranking tie.
+    for cvt_fi_clears_cache in [false, true] {
+        for case in [Case::Affine, Case::Store, Case::Negative] {
+            let r = region(Some(4096), case);
+            let plan = NativePlan::build(
+                &r,
+                NativeTarget {
+                    gprs: 16,
+                    floats: 0,
+                    cvt_fi_clears_cache,
+                },
+            );
+            let index = r
+                .instructions
+                .iter()
+                .position(|op| matches!(op.instr, I::GetE { .. } | I::SetE { .. }))
+                .unwrap();
+            let proven = case != Case::Negative;
+            assert_eq!(plan.index_bounds.proven(index), proven);
+            assert!(!plan.index_bounds.proven(r.instructions.len()));
+            assert!(plan.loop_plan.gprs.contains(&LoopGprAlloc::ViewData(0)));
+            assert_eq!(
+                plan.loop_plan.gprs.contains(&LoopGprAlloc::ViewLen(0)),
+                !proven
             );
         }
     }

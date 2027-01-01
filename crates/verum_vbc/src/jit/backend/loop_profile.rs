@@ -38,10 +38,12 @@ impl ViewScore {
         }
     }
 
+    // The selected entry needs data even when its proof removes this
+    // guard. Other accesses and explicit Len still have their own costs.
     #[inline]
-    pub(super) fn indexed(&mut self, weight: u32) {
+    pub(super) fn indexed(&mut self, weight: u32, proven: bool) {
         self.data = self.data.saturating_add(weight);
-        if !self.short_bound {
+        if !proven && !self.short_bound {
             self.len = self.len.saturating_add(weight);
         }
     }

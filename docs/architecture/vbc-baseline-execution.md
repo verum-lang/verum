@@ -264,6 +264,21 @@ This pass never removes element representation, ownership or write
 checks. Explicit view callers must supply the verified extents and keep
 the backing storage live for the duration of the call.
 
+For the general native entry, both targets build a
+[NativePlan](../../crates/verum_vbc/src/jit/backend.rs) from the final
+region and the target's register and conversion constraints. The loop
+allocator uses the same index proof as the emitter. A proven access still
+needs a data pointer. It contributes no demand for a length register.
+Another access with an unknown bound or a dynamic `Len` in the loop can
+still require that register.
+
+Two adjacent cold exits can share recovery code when the VBC PC, status
+and full writeback state agree. The state includes any child frame that
+must be released. The two branches keep their original positions. Their
+live fuel and instruction counters reach the shared exit unchanged. A
+different status changes how much work the exit charges, even at the
+same PC. Recovery code belongs to one native body and one metering mode.
+
 The [control-flow tests](../../crates/verum_vbc/tests/interpreter/jit_index_ranges.rs)
 check both native encodings, the order of writes and the exact stop at
 an instruction limit. The [interval tests](../../crates/verum_vbc/tests/interpreter/jit_index_boundaries.rs)

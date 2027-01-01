@@ -94,10 +94,12 @@ fn literal_lengths_and_index_bounds_have_different_costs() {
         let literal = len.is_some_and(|n| n <= i64::MAX as u64);
         let expected = if literal { 0 } else { 8 };
         assert_eq!((scores.data, scores.len), (0, expected));
-        scores.indexed(64);
+        scores.indexed(64, false);
         let cost = if len.is_some_and(|n| n < 4096) { 0 } else { 64 };
         assert_eq!((scores.data, scores.len), (64, expected + cost));
-        scores.indexed(u32::MAX);
+        scores.indexed(8, true);
+        assert_eq!((scores.data, scores.len), (72, expected + cost));
+        scores.indexed(u32::MAX, false);
         assert_eq!(scores.data, u32::MAX);
         assert_eq!(scores.len, if cost == 0 { 0 } else { u32::MAX });
     }
@@ -109,7 +111,7 @@ fn fixed_len_literal_leaves_the_dynamic_float_view_eligible() {
         bytecode::encode_instructions_with_fixup,
         instruction::{CompareOp, Instruction as I, Reg, UnaryIntOp},
         jit::{
-            backend::{LoopGprAlloc, compute_loop_reg_plan, view_fixed_len},
+            backend::{LoopGprAlloc, NativePlan, NativeTarget, view_fixed_len},
             verify::verify_scalar_region,
         },
         module::{FunctionDescriptor, ParamDescriptor, VbcModule},
@@ -150,16 +152,19 @@ fn fixed_len_literal_leaves_the_dynamic_float_view_eligible() {
     assert_eq!(view_fixed_len(&region, 0), Some(4096));
     assert_eq!(view_fixed_len(&region, 1), None);
     assert_eq!(view_fixed_len(&region, 2), None);
-    let plan = compute_loop_reg_plan(&region, None, None, 8, 8);
+    let allocate = |r: &_| NativePlan::build(r, NativeTarget {
+        gprs: 8, floats: 8, cvt_fi_clears_cache: false,
+    }).loop_plan;
+    let plan = allocate(&region);
     assert!(!plan.gprs.contains(&LoopGprAlloc::ViewLen(0)));
     assert!(plan.gprs.contains(&LoopGprAlloc::ViewData(1)));
     assert!(plan.gprs.contains(&LoopGprAlloc::ViewLen(1)));
     region.has_runtime_ops = true;
-    let plan = compute_loop_reg_plan(&region, None, None, 8, 8);
+    let plan = allocate(&region);
     assert!(!plan.gprs.contains(&LoopGprAlloc::ViewData(1)));
     assert!(!plan.gprs.contains(&LoopGprAlloc::ViewLen(1)));
     region.view_params.as_mut_slice().swap(0, 1);
     assert_eq!(view_fixed_len(&region, 0), None);
     assert_eq!(view_fixed_len(&region, 1), None);
-    assert!(compute_loop_reg_plan(&region, None, None, 8, 8).gprs.is_empty());
+    assert!(allocate(&region).gprs.is_empty());
 }

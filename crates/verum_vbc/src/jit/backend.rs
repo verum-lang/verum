@@ -598,6 +598,28 @@ pub(crate) fn compute_branch_pred_counts(region: &VerifiedScalarRegion) -> List<
     counts
 }
 
+/// Within a single body the resume PC determines the unpaid prefix,
+/// and the status selects its charge. The complete flush also includes
+/// the outstanding child frame. Match only adjacent equivalent exits
+/// so each guard still branches directly to its own recovery code.
+#[derive(Default)]
+pub(super) struct ColdExit<'a, F> {
+    last: Option<(u32, u32, &'a F, usize)>,
+}
+
+impl<'a, F: Eq> ColdExit<'a, F> {
+    #[inline]
+    pub(super) fn reuse(&mut self, pc: u32, status: u32, flush: &'a F, pos: usize) -> Option<usize> {
+        if let Some((old_pc, old_status, old_flush, target)) = self.last
+            && old_pc == pc && old_status == status && old_flush == flush
+        {
+            return Some(target);
+        }
+        self.last = Some((pc, status, flush, pos));
+        None
+    }
+}
+
 /// Keep one snapshot PC per instruction in first-stub order. An earlier
 /// branch target may recur after unrelated guards, even with another status.
 /// The completed body no longer needs its dense predecessor counters. Every
@@ -912,6 +934,48 @@ pub(crate) struct LoopRegPlan {
     pub promoted_floats: List<u16>,
 }
 
+/// The two emitters choose a register budget and whether CvtFI uses
+/// a helper. All facts refer to one final instruction numbering, after
+/// inlining and OSR stitching. A proof that removes a length guard must
+/// also remove its register demand.
+pub(super) struct NativeTarget {
+    pub gprs: usize,
+    pub floats: usize,
+    pub cvt_fi_clears_cache: bool,
+}
+
+pub(super) struct NativePlan {
+    pub pred_counts: List<u32>,
+    pub index_bounds: IndexBounds,
+    pub liveness: RegionLiveness,
+    pub store_elision: StoreElisionPlan,
+    pub loop_plan: LoopRegPlan,
+}
+
+pub(super) struct IndexBounds(List<bool>);
+
+impl IndexBounds {
+    #[inline]
+    pub(super) fn proven(&self, index: usize) -> bool {
+        self.0.get(index).copied().unwrap_or(false)
+    }
+}
+
+impl NativePlan {
+    pub(super) fn build(region: &VerifiedScalarRegion, target: NativeTarget) -> Self {
+        let pred_counts = compute_branch_pred_counts(region);
+        let index_bounds = IndexBounds(super::index_ranges::proven_bounds(region, &pred_counts));
+        let liveness = compute_region_liveness(region);
+        let store_elision = compute_cold_deopt_store_elision_plan(
+            region, &pred_counts, &liveness, target.cvt_fi_clears_cache,
+        );
+        let loop_plan = compute_loop_reg_plan(
+            region, &index_bounds, &liveness, &store_elision, target.gprs, target.floats,
+        );
+        Self { pred_counts, index_bounds, liveness, store_elision, loop_plan }
+    }
+}
+
 /// Compute loop-nest-weighted callee-saved GPR/FP register promotions and
 /// loop-invariant view (`data`/`len`) pinnings for a region containing at
 /// least one backedge (`region.has_backedge`).
@@ -924,10 +988,11 @@ pub(crate) struct LoopRegPlan {
 ///    register is ever promoted.
 /// 3. Inner loops dominate outer loops exponentially (`8^depth`), and registers
 ///    live across a backedge header are prioritized over short-lived temps.
-pub(crate) fn compute_loop_reg_plan(
+fn compute_loop_reg_plan(
     region: &VerifiedScalarRegion,
-    liveness: Option<&RegionLiveness>,
-    store_elision: Option<&StoreElisionPlan>,
+    index_bounds: &IndexBounds,
+    liv: &RegionLiveness,
+    store_elision: &StoreElisionPlan,
     max_gprs: usize,
     max_floats: usize,
 ) -> LoopRegPlan {
@@ -941,15 +1006,6 @@ pub(crate) fn compute_loop_reg_plan(
     }
 
     // 1. Compute loop weights and the union of live-ins at loop headers.
-    let owned_liveness;
-    let liv = match liveness {
-        Some(l) => l,
-        None => {
-            owned_liveness = compute_region_liveness(region);
-            &owned_liveness
-        }
-    };
-
     let mut weights = List::from_elem(0u32, n);
     let mut headers = List::from_elem(0u64, reg_count.div_ceil(64));
     if !loop_profile::summarize(
@@ -1087,7 +1143,7 @@ pub(crate) fn compute_loop_reg_plan(
                     }
                     if in_loop {
                         int_def[r] = int_def[r].saturating_add(w);
-                        if store_elision.is_none_or(|se| se.needs_mem_store[idx]) {
+                        if store_elision.needs_mem_store[idx] {
                             reg_needs_mem_in_loop[r] = true;
                         }
                     }
@@ -1101,7 +1157,7 @@ pub(crate) fn compute_loop_reg_plan(
                     int_ok[r] = false;
                     if in_loop {
                         float_def[r] = float_def[r].saturating_add(w);
-                        if store_elision.is_none_or(|se| se.needs_mem_store[idx]) {
+                        if store_elision.needs_mem_store[idx] {
                             reg_needs_mem_in_loop[r] = true;
                         }
                     }
@@ -1314,7 +1370,8 @@ pub(crate) fn compute_loop_reg_plan(
                 use_int!(idx_reg.0);
                 if let ScalarSlotKind::ArrayView { view_idx, elem, .. } = kind_of(arr.0) {
                     if in_loop && usize::from(view_idx) < num_views {
-                        views[usize::from(view_idx)].indexed(w);
+                        views[usize::from(view_idx)]
+                            .indexed(w, index_bounds.proven(idx));
                     }
                     match elem {
                         ArrayElemKind::Float => def_float!(dst.0),
@@ -1330,7 +1387,8 @@ pub(crate) fn compute_loop_reg_plan(
                 use_int!(idx_reg.0);
                 if let ScalarSlotKind::ArrayView { view_idx, elem, .. } = kind_of(arr.0) {
                     if in_loop && usize::from(view_idx) < num_views {
-                        views[usize::from(view_idx)].indexed(w);
+                        views[usize::from(view_idx)]
+                            .indexed(w, index_bounds.proven(idx));
                     }
                     match elem {
                         ArrayElemKind::Float => use_float!(value.0),
@@ -1651,7 +1709,7 @@ pub(crate) fn compute_store_elision_plan(
 /// straight-line guards (`GetE`, `SetE`, `GetF`, `SetF`, `Div`, `Mod`) do NOT
 /// force hot-path write-through stores, while cache-clearing barriers (`Call`,
 /// `ExpF64`/`LogF64`, `deopt_to_tier0`, and x86_64 `CvtFI`) still do.
-pub(crate) fn compute_cold_deopt_store_elision_plan(
+fn compute_cold_deopt_store_elision_plan(
     region: &VerifiedScalarRegion,
     pred_counts: &[u32],
     liveness: &RegionLiveness,
