@@ -39,6 +39,7 @@ mod jit_borrowed_execution;
 #[path = "../../tests/interpreter/jit_borrowed_aarch64.rs"]
 mod jit_borrowed_aarch64;
 pub mod exec_mem;
+mod index_ranges;
 mod liveness;
 #[cfg(feature = "dispatch_samples")]
 mod osr_samples;
@@ -311,15 +312,7 @@ impl CompiledScalarRegion {
 
     /// Execute the compiled region with explicit scalar `args` and backedge `fuel`.
     pub fn execute(&self, args: &[i64], fuel: u64) -> Result<NativeExit, InterpreterError> {
-        execute_native_entry(
-            self.buffer.as_ptr() as usize,
-            self.region.param_count,
-            self.region.register_count,
-            args,
-            &[],
-            fuel,
-            &mut 0,
-        )
+        self.execute_with_views(args, &[], fuel)
     }
 
     /// Execute a compiled region that reads/writes validated [`JitArrayView`] buffers.
@@ -329,6 +322,7 @@ impl CompiledScalarRegion {
         views: &[JitArrayView],
         fuel: u64,
     ) -> Result<NativeExit, InterpreterError> {
+        check_explicit_views(self.region.view_params.as_slice(), views)?;
         execute_native_entry(
             self.buffer.as_ptr() as usize,
             self.region.param_count,
@@ -339,6 +333,42 @@ impl CompiledScalarRegion {
             &mut 0,
         )
     }
+}
+
+// These APIs take an already resolved table. Require the physical layout
+// used by the emitter, including any fields reached through a nested call.
+// The caller still owns the backing and its lifetime for the entire call.
+fn check_explicit_views(
+    params: &[VerifiedArrayViewParam],
+    views: &[JitArrayView],
+) -> InterpreterResult<()> {
+    if params.len() != views.len() {
+        return Err(InterpreterError::InvalidOperand {
+            message: format!(
+                "JIT view count mismatch: expected {}, got {}",
+                params.len(),
+                views.len()
+            ),
+        });
+    }
+    for (i, (param, view)) in params.iter().zip(views).enumerate() {
+        if usize::from(param.view_idx) != i || (view.len != 0 && view.data.is_null()) {
+            return Err(InterpreterError::InvalidOperand {
+                message: format!("invalid JIT view at slot {i}"),
+            });
+        }
+        if let Some(expected) = backend::declared_view_len(&param.kind)
+            && view.len != expected
+        {
+            return Err(InterpreterError::InvalidOperand {
+                message: format!(
+                    "JIT view {i} length mismatch: expected {expected}, got {}",
+                    view.len
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// The explicit execution API hands snapshots to its caller. Live transitions
@@ -640,15 +670,7 @@ impl CompiledEntry {
     }
 
     pub fn execute(&self, args: &[i64], fuel: u64) -> Result<NativeExit, InterpreterError> {
-        execute_native_entry(
-            self.entry_ptr,
-            self.param_reps.len(),
-            self.register_count,
-            args,
-            &[],
-            fuel,
-            &mut 0,
-        )
+        self.execute_with_views(args, &[], fuel)
     }
 
     pub fn execute_with_views(
@@ -657,6 +679,7 @@ impl CompiledEntry {
         views: &[JitArrayView],
         fuel: u64,
     ) -> Result<NativeExit, InterpreterError> {
+        check_explicit_views(self.view_params(), views)?;
         execute_native_entry(
             self.entry_ptr,
             self.param_reps.len(),

@@ -225,6 +225,33 @@ and [emitter tests](../../crates/verum_vbc/tests/interpreter/jit_sete_forward.rs
 cover invalidation, branches that bypass the store and the exact failure
 after an index change. Entry still requires a live owner and write access.
 
+### Index ranges across native blocks
+
+The [range analysis](../../crates/verum_vbc/src/jit/index_ranges.rs) runs
+on the final verified control flow before register allocation. Both emitters
+consume its result at the instruction that reads or writes an element.
+For example, if every incoming edge preserves `0 <= i < 4`, the index
+`3*i+1` fits an array of length 11. Length 10 still needs the check at
+the access, after any earlier stores. A strict comparison against a
+dynamic `Len` establishes an upper bound for that view. Its lower bound
+needs independent evidence. Physical register contents remain local to
+each block.
+
+The entry state admits every integer, including on mid-loop entry.
+Joins retain facts common to all incoming paths. Expanding endpoints
+widen at backedges. Possible arithmetic wrap loses the affected result.
+The analysis saves at most 8,192 register facts at branch targets and
+requires a stable pass within eight scans. Either limit discards the
+entire result. Calls and runtime operations retain their ordinary checks.
+This pass never removes element representation, ownership or write
+checks. Explicit view callers must supply the verified extents and keep
+the backing storage live for the duration of the call.
+
+The [control-flow tests](../../crates/verum_vbc/tests/interpreter/jit_index_ranges.rs)
+check both native encodings, the order of writes and the exact stop at
+an instruction limit. The [interval tests](../../crates/verum_vbc/tests/interpreter/jit_index_boundaries.rs)
+use wider arithmetic to check signed endpoints and overflow.
+
 ### Sharing a receiver across calls and loops
 
 A [group of read-only calls](../../crates/verum_vbc/src/jit/borrowed_run.rs)

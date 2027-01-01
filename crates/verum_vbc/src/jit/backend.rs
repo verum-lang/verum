@@ -349,6 +349,15 @@ pub(crate) extern "C" fn jit_f64_to_i64_round(x: f64) -> i64 {
     x.round() as i64
 }
 
+/// Record views count physical fields. Array views use the same extent
+/// as the bounds proof and native code. Lists have no declared length.
+pub(super) fn declared_view_len(kind: &ViewKind) -> Option<u64> {
+    match kind {
+        ViewKind::Record { field_count, .. } => Some(u64::from(*field_count)),
+        _ => loop_profile::extent(kind),
+    }
+}
+
 /// Returns the runtime-validated exact element count for `view_idx` when
 /// `region.view_params` guarantees a fixed compile-time length (`FixedArray`
 /// or `RecordFieldArray { fixed_len: Some(len) }`), enabling immediate bounds

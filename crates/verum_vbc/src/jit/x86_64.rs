@@ -3591,6 +3591,7 @@ pub fn emit_region_for_abi(
     let has_views = !region.view_params.is_empty();
     let track_fuel = region.has_backedge;
     let pred_counts = compute_branch_pred_counts(region);
+    let index_bounds = super::index_ranges::proven_bounds(region, &pred_counts);
     let liveness = compute_region_liveness(region);
     let store_elision =
         compute_cold_deopt_store_elision_plan(region, &pred_counts, &liveness, true);
@@ -5708,7 +5709,9 @@ pub fn emit_region_for_abi(
                 } else {
                     let fixed_len = view_fixed_len(region, view_idx);
                     let ridx = cache.read_int(&mut asm, RBX, idx_reg.0, R10);
-                    if !cache.facts.is_bound_checked(view_idx, fixed_len, idx_op) {
+                    if !index_bounds.get(idx).copied().unwrap_or(false)
+                        && !cache.facts.is_bound_checked(view_idx, fixed_len, idx_op)
+                    {
                         if let Some(imm) = fixed_len.and_then(|n| i32::try_from(n).ok()) {
                             asm.emit_cmp_imm(ridx, imm);
                         } else {
@@ -5794,7 +5797,9 @@ pub fn emit_region_for_abi(
                 let idx_op = cache.cse_operand(idx_reg.0);
                 let fixed_len = view_fixed_len(region, view_idx);
                 let ridx = cache.read_int(&mut asm, RBX, idx_reg.0, R10);
-                if !cache.facts.is_bound_checked(view_idx, fixed_len, idx_op) {
+                if !index_bounds.get(idx).copied().unwrap_or(false)
+                    && !cache.facts.is_bound_checked(view_idx, fixed_len, idx_op)
+                {
                     if let Some(imm) = fixed_len.and_then(|n| i32::try_from(n).ok()) {
                         asm.emit_cmp_imm(ridx, imm);
                     } else {

@@ -3036,6 +3036,7 @@ pub(super) fn emit_region(
     let deopt_reg = if is_leaf { X3 } else { X22 };
 
     let pred_counts = compute_branch_pred_counts(region);
+    let index_bounds = super::index_ranges::proven_bounds(region, &pred_counts);
     let liveness = compute_region_liveness(region);
     let store_elision =
         compute_cold_deopt_store_elision_plan(region, &pred_counts, &liveness, false);
@@ -5139,7 +5140,9 @@ pub(super) fn emit_region(
                 } else {
                     let fixed_len = view_fixed_len(region, view_idx);
                     let ridx = cache.read_int(&mut asm, regs_reg, idx_reg.0, X10);
-                    if !cache.facts.is_bound_checked(view_idx, fixed_len, idx_op) {
+                    if !index_bounds.get(idx).copied().unwrap_or(false)
+                        && !cache.facts.is_bound_checked(view_idx, fixed_len, idx_op)
+                    {
                         // Unsigned `idx >= len` catches both negative and out-of-range indices.
                         if let Some(n) = fixed_len.filter(|&n| n < 4096) {
                             asm.emit_cmp_imm(ridx, n as u32);
@@ -5233,7 +5236,9 @@ pub(super) fn emit_region(
                 let idx_op = cache.cse_operand(idx_reg.0);
                 let fixed_len = view_fixed_len(region, view_idx);
                 let ridx = cache.read_int(&mut asm, regs_reg, idx_reg.0, X10);
-                if !cache.facts.is_bound_checked(view_idx, fixed_len, idx_op) {
+                if !index_bounds.get(idx).copied().unwrap_or(false)
+                    && !cache.facts.is_bound_checked(view_idx, fixed_len, idx_op)
+                {
                     if let Some(n) = fixed_len.filter(|&n| n < 4096) {
                         asm.emit_cmp_imm(ridx, n as u32);
                     } else {
