@@ -30,6 +30,9 @@ const MAX_HELD: usize = 8;
 enum Lifetime {
     Binding,
     Dropped,
+    // The binding's own DropTyped and generation have been witnessed at
+    // cleanup, while this exact output slot still held the original value.
+    Temporary((u32, u16)),
     // The binding's retirement and the end of the result temporary
     // have both been observed. A confined reader still names this pair.
     Reader,
@@ -339,7 +342,7 @@ impl Returns {
             // A confined reader can outlive cleanup. Wait for a successful
             // return into the same output or the end of the entire frame.
             if ticket.reader.is_none()
-                && ticket.lifetime == Lifetime::Dropped
+                && matches!(ticket.lifetime, Lifetime::Dropped | Lifetime::Temporary(_))
                 && match exit {
                     None => ticket.after_cleanup == Some(state.pc()) || ticket.overwritten(state),
                     Some(exit) => exit.permits(
@@ -358,6 +361,15 @@ impl Returns {
                 let (_, ticket) = active.held.remove(i);
                 active.depth = active.held.last().map_or(0, |(d, _)| *d);
                 ticket.release(state, depth, Value::unit(), false);
+            } else if exit.is_none()
+                && ticket.reader.is_none()
+                && ticket.lifetime == Lifetime::Dropped
+                && let Some(stamp) = ticket.temporary(state)
+            {
+                // The output is observable at this checkpoint. Do not
+                // clear, release or modify either register here.
+                state.transient.local_lists.returned.held[i].1.lifetime =
+                    Lifetime::Temporary(stamp);
             }
         }
     }
@@ -438,6 +450,27 @@ impl Returns {
 }
 
 impl Ticket {
+    fn temporary(&self, state: &InterpreterState) -> Maybe<(u32, u16)> {
+        let frame = state.call_stack.current()?;
+        if frame.reg_base != self.base
+            || frame.function != self.site.caller
+            || !frame.parameter_convention_checked
+            || frame.operand_end != u32::MAX
+            || !state.get_reg(self.binding).is_unit()
+            || state.get_reg(self.site.output).to_bits() != self.value.to_bits()
+            || slot_generation(state, self.base, self.binding)?
+                != after_typed_drop(self.generation, true)?
+            || !state.registers.no_slot_refs(self.base, [self.site.output, self.binding])
+        {
+            return None;
+        }
+        live_array_storage(
+            state, &self.owner, &self.backing, self.capacity, self.length,
+            self.value, Value::unit(),
+        )?;
+        slot_generation(state, self.base, self.site.output)
+    }
+
     // A later scope can establish actual overwrite even if the original
     // scope ended with the temporary still live. The binding was consumed
     // by its own DropTyped. Neither slot nor any other live register may
@@ -522,10 +555,26 @@ impl Ticket {
             if self.reader.is_none() || output_live {
                 return None;
             }
-        } else if slot_generation(state, self.base, self.binding)?
-            != after_typed_drop(self.generation, true)?
-        {
-            return None;
+        } else {
+            let current = slot_generation(state, self.base, self.binding)?;
+            let dropped = after_typed_drop(self.generation, true)?;
+            if current != dropped {
+                // A subsequent use of the already retired binding may have
+                // consumed its own generation. Require the observed transfer,
+                // the same epoch and a real overwrite of the last temporary
+                // with its exact original stamp. Recheck every current slot.
+                let Lifetime::Temporary(stamp) = self.lifetime else {
+                    return None;
+                };
+                if current.1 != dropped.1
+                    || current.0 <= dropped.0
+                    || slot_generation(state, self.base, self.site.output)? != stamp
+                    || !self.overwritten(state)
+                    || !state.registers.no_slot_refs(self.base, [self.site.output, self.binding])
+                {
+                    return None;
+                }
+            }
         }
         let (owner, backing) = self.storage(state, result)?;
         if let Some((reg, stamp)) = self.reader {
