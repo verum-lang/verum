@@ -301,6 +301,9 @@ fn question_and_facts_share_the_scene_word_limit_on_each_side() {
     }
 }
 
+#[path = "paid_embedding_facts/cross.rs"]
+mod cross_width;
+
 mod cross {
     use super::*;
     use verum_proof::paid_provenance::renaming::{self as old, Record};
@@ -336,7 +339,7 @@ mod cross {
 
     // Reorder the same physical pairs for the legacy row-major ledger.
     // The independently pinned rule takes word zero when left of the pivot.
-    fn ledger(
+    pub(super) fn ledger(
         window: usize,
         facts: &str,
         q: &str,

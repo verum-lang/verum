@@ -359,6 +359,19 @@ impl Frozen<'_> {
         window: usize,
         ledger: &mut Ledger<'_>,
     ) -> Result<CopySite<'b>, Failure> {
+        self.walk_projected(w, window, ledger, None)
+    }
+
+    // Only the cross-width verifier selects one rule. Its total, increasing
+    // image maps every original position to a position in the physical scene.
+    fn walk_projected<'b>(
+        &self,
+        w: &Input<'b>,
+        window: usize,
+        ledger: &mut Ledger<'_>,
+        selected: Option<(usize, &[usize])>,
+    ) -> Result<CopySite<'b>, Failure> {
+        let position = |i: usize| selected.map_or(i, |(_, image)| image[i]);
         let mut first: Option<CopySite<'b>> = None;
         let mut multiple = false;
         let mut conflict = false;
@@ -375,7 +388,15 @@ impl Frozen<'_> {
             let k = key(w.q[i]);
             group[i] = k;
             full[k] += 1;
-            if matches!(self.pair.pattern[i], Atom::Variable(_)) {
+            // Insertions participate in contact counts but are never variables.
+            let original = match selected {
+                None => i,
+                Some((_, image)) => match image.binary_search(&i) {
+                    Ok(j) => j,
+                    Err(_) => continue,
+                },
+            };
+            if matches!(self.pair.pattern[original], Atom::Variable(_)) {
                 variable[k] += 1;
             }
         }
@@ -419,14 +440,18 @@ impl Frozen<'_> {
             // after assigning available copies in question order.
             let mut used = [0; WIDTH];
             let omitted = self.pair.slots.iter().copied().find(|&j| {
-                let k = group[j];
+                let k = group[position(j)];
                 used[k] += 1;
                 used[k] > counts[k]
             });
             for (program, rule) in self.rules.iter().enumerate() {
-                let query = w.q[rule.slot].site;
+                if selected.is_some_and(|(i, _)| i != program) {
+                    continue;
+                }
+                let slot = position(rule.slot);
+                let query = w.q[slot].site;
                 for (at, word) in row.iter().enumerate() {
-                    if ids[at] != group[rule.slot] {
+                    if ids[at] != group[slot] {
                         continue;
                     }
                     let k = rule
@@ -438,7 +463,7 @@ impl Frozen<'_> {
                     let source = copy.site;
                     ledger.next(Record::Copy {
                         program: rule.id,
-                        slot: rule.slot,
+                        slot,
                         query,
                         anchor: word.site,
                         source,
@@ -448,7 +473,7 @@ impl Frozen<'_> {
                         challenge.get_or_insert_with(|| UnverifiedContact {
                             window,
                             row: number,
-                            omitted: w.q[j].site,
+                            omitted: w.q[position(j)].site,
                             seeds: [self.lessons[0].q[j].site, self.lessons[1].q[j].site],
                             query,
                             anchor: word.site,
@@ -489,6 +514,41 @@ impl Frozen<'_> {
             ledger.refusal = refusal;
         }
         Ok(copy)
+    }
+
+    // Caller has already checked both full masks, image, and retained
+    // literal/variable classes via the joint and equal-width replays.
+    // Keep local index bounds independent of that semantic precondition.
+    pub(crate) fn replay_selected(
+        &self,
+        program: usize,
+        scenes: [Scene<'_>; 2],
+        image: &[usize],
+        approved: [u8; 32],
+        evidence: Evidence<'_>,
+    ) -> Result<(), Failure> {
+        if program >= self.rules.len() {
+            return Err(Roster);
+        }
+        let mut ledger = Ledger::new(evidence, approved)?;
+        let n = self.pair.pattern.len();
+        let identity: [usize; WIDTH] = std::array::from_fn(|i| i);
+        for (side, (scene, map)) in scenes.into_iter().zip([&identity[..n], image]).enumerate() {
+            let input = Input::scene(scene)?;
+            if map.len() != n
+                || map.windows(2).any(|p| p[0] >= p[1])
+                || map.iter().any(|&i| i >= input.q.len())
+                || input.mask.len() > WIDTH
+                || input.mask.iter().any(|&i| i >= input.q.len())
+            {
+                return Err(Unsupported);
+            }
+            if side == 0 {
+                input.validate(2, self.pair, &self.lessons[0])?;
+            }
+            self.walk_projected(&input, side + 2, &mut ledger, Some((program, map)))?;
+        }
+        ledger.end()
     }
 }
 
