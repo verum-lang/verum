@@ -195,6 +195,23 @@ steps even when no user limit is configured. The tests cover
 [argument windows](../../crates/verum_vbc/tests/jit_call_parity.rs) and
 [the final representable step](../../crates/verum_vbc/tests/jit_retired_steps.rs).
 
+For a nested native `Call`, the [verifier](../../crates/verum_vbc/src/jit/verify.rs)
+maps each child view to a caller slot, checking element types, field
+origins and fixed extents. The VM checks the live owners, generations,
+backing allocations and current lengths at entry. Both emitters use the
+[same rule](../../crates/verum_vbc/src/jit/backend.rs) to pass a slice of
+that table to a linked reader. The mapped slots must be consecutive, in
+order and read-only on both sides. Gaps, duplicates, permutations or a
+writable source require a separate table. The direct link excludes children
+with writable views or runtime bridge operations.
+
+Each nested reader can pass a smaller slice until it returns. Frame
+limits and fuel accounting still include every call. If a child exhausts
+its fuel, the caller reports its own `Call` as the resume point. Earlier
+writes remain intact. The [view tests](../../crates/verum_vbc/tests/interpreter/jit_view_window.rs)
+check all three calling conventions during emission and exercise nested
+calls, remapping and changing lengths on the host.
+
 ### Sharing facts inside a native basic block
 
 Both machine code emitters use [BlockFacts](../../crates/verum_vbc/src/jit/block_facts.rs)

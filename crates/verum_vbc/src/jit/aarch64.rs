@@ -5772,8 +5772,12 @@ pub(super) fn emit_region(
                     let callee_slots =
                         u32::from(nc.callee_reg_count).max(u32::from(args.count)).max(1);
                     let regs_bytes = (callee_slots * 8 + 15) & !15;
-                    let views_count = item.call_view_map.map_or(0u32, |(_, c)| u32::from(c));
-                    let views_bytes = views_count * 16;
+                    let window = super::backend::call_view_window(region, item);
+                    let views_bytes = if window.is_some() {
+                        0
+                    } else {
+                        item.call_view_map.map_or(0, |(_, c)| u32::from(c) * 16)
+                    };
                     let frame_bytes = regs_bytes + 16 + views_bytes; // +16 for [out_val: i64, deopt_pc: u32]
                     let out_slot = (regs_bytes / 8) as u16;
                     let views_off = regs_bytes + 16;
@@ -5811,7 +5815,9 @@ pub(super) fn emit_region(
                             asm.emit_str_x(r, SP, k);
                         }
                     }
-                    if let Some((map, count)) = item.call_view_map {
+                    if let Some(first) = window {
+                        asm.emit_add_imm(X4, X24, u32::from(first) * 16);
+                    } else if let Some((map, count)) = item.call_view_map {
                         for cv in 0..u16::from(count) {
                             let caller_v = map[usize::from(cv)];
                             let dreg = pinned.load_view_data(&mut asm, caller_v, X10);

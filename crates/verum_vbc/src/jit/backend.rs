@@ -373,6 +373,38 @@ pub(crate) fn view_fixed_len(region: &VerifiedScalarRegion, view_idx: u8) -> Opt
     loop_profile::extent(&view.kind)
 }
 
+/// A linked reader can borrow a contiguous slice of the incoming ABI table
+/// until it returns. The verifier already matched each element kind, parent
+/// and extent. No pointer is retained across a call or a view refresh.
+pub(super) fn call_view_window(
+    region: &VerifiedScalarRegion,
+    item: &VerifiedInstruction,
+) -> Option<u8> {
+    let (map, count) = item.call_view_map.as_ref()?;
+    let child = item.native_callee.as_ref()?;
+    if *count == 0 || *count != child.callee_view_count {
+        return None;
+    }
+    let first = map[0];
+    for (i, &slot) in map.get(..usize::from(*count))?.iter().enumerate() {
+        let src = region.view_params.get(usize::from(slot))?;
+        let dst = child.callee_view_params[i]?;
+        if usize::from(slot) != usize::from(first) + i
+            || src.view_idx != slot
+            || usize::from(dst.view_idx) != i
+            || src.writable
+            || dst.writable
+        {
+            return None;
+        }
+    }
+    Some(first)
+}
+
+#[cfg(test)]
+#[path = "../../tests/interpreter/jit_view_window.rs"]
+mod view_window;
+
 /// True iff `region` qualifies for the zero-frame, register-only Float fast
 /// leaf ABI (`(D0..D3) -> D0` on AArch64, `(XMM0..XMM3) -> XMM0` on x86_64):
 /// pure, deopt-free, loop-free, call-free, helper-free, `<= 4` `UnboxedF64`

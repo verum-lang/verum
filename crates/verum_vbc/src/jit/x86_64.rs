@@ -6273,8 +6273,12 @@ pub fn emit_region_for_abi(
                     let callee_slots =
                         i32::from(nc.callee_reg_count).max(i32::from(args.count)).max(1);
                     let regs_bytes = (callee_slots * 8 + 15) & !15;
-                    let views_count = item.call_view_map.map_or(0i32, |(_, c)| i32::from(c));
-                    let views_bytes = views_count * 16;
+                    let window = super::backend::call_view_window(region, item);
+                    let views_bytes = if window.is_some() {
+                        0
+                    } else {
+                        item.call_view_map.map_or(0, |(_, c)| i32::from(c) * 16)
+                    };
                     let call_area: i32 = match abi {
                         X86CallingConv::SysV => 0,
                         X86CallingConv::Win64 => 48, // 32B shadow + 16B stack args 5 & 6
@@ -6313,8 +6317,9 @@ pub fn emit_region_for_abi(
                         asm.emit_store_i64(RSP, regs_off + i32::from(k) * 8, R10);
                     }
 
-                    // Populate forwarded read-only view table on stack if needed.
-                    if let Some((map, count)) = item.call_view_map {
+                    let views = if let Some(first) = window {
+                        Some((R12, i32::from(first) * 16))
+                    } else if let Some((map, count)) = item.call_view_map {
                         for cv in 0..i32::from(count) {
                             let caller_v = map[cv as usize];
                             let dreg = pinned.load_view_data(&mut asm, caller_v, R10);
@@ -6322,7 +6327,10 @@ pub fn emit_region_for_abi(
                             asm.emit_store_i64(RSP, views_off + cv * 16, dreg);
                             asm.emit_store_i64(RSP, views_off + cv * 16 + 8, lreg);
                         }
-                    }
+                        Some((RSP, views_off))
+                    } else {
+                        None
+                    };
 
                     match abi {
                         X86CallingConv::SysV => {
@@ -6330,16 +6338,16 @@ pub fn emit_region_for_abi(
                             asm.emit_load_i64(RSI, RBP, fuel_slot);
                             asm.emit_lea_disp(RDX, RSP, out_off);
                             asm.emit_lea_disp(RCX, RSP, deopt_off);
-                            if views_count > 0 {
-                                asm.emit_lea_disp(R8, RSP, views_off);
+                            if let Some((base, offset)) = views {
+                                asm.emit_lea_disp(R8, base, offset);
                             } else {
                                 asm.emit_mov_i64(R8, 0);
                             }
                             asm.emit_mov_i64(R9, 0);
                         }
                         X86CallingConv::Win64 => {
-                            if views_count > 0 {
-                                asm.emit_lea_disp(R10, RSP, views_off);
+                            if let Some((base, offset)) = views {
+                                asm.emit_lea_disp(R10, base, offset);
                             } else {
                                 asm.emit_mov_i64(R10, 0);
                             }
