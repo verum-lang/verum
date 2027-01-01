@@ -29,6 +29,8 @@ for name in ("stable","joint","helper","vectors"):
     parser.add_argument(name,type=Path)
 parser.add_argument("--save",type=Path)
 parser.add_argument("--pins",nargs=3,metavar=("STABLE_SHA256","JOINT_SHA256","HELPER_SHA256"))
+parser.add_argument("--joint-source", type=Path, help="approved verum_proof source tree for joint checker v2")
+parser.add_argument("--stable-checker", help="independently approved shared stable checker")
 args = parser.parse_args()
 binaries = [sha256(x.read_bytes()).hexdigest() for x in (args.stable,args.joint,args.helper)]
 if args.pins:
@@ -38,6 +40,10 @@ facts = "verum-ascii-embedding-fact-masks/1"
 joint = "verum-ascii-embedding-joint-rows/1"
 sc = "31644bd8093c06983cd0d637be9c8a2773440884c6441c848f1d5d69e21a16fe"
 jc = "0fdffab99d58fb193cdb816f285baf27adb2d8a939b27151fa983de98ec17138"
+if args.stable_checker is not None:
+    require(args.pins and re.fullmatch("[0-9a-f]{64}",args.stable_checker),
+            "--stable-checker requires --pins and lowercase hex")
+    sc = args.stable_checker
 consumer = Path(__file__).resolve().with_name("accept_stable_joint.py")
 calls = []
 
@@ -49,6 +55,22 @@ def digest(data,context=None):
     out = proc.stdout.strip().decode("ascii")
     require(not proc.stderr and re.fullmatch("[0-9a-f]{64}",out),"BLAKE3")
     return out
+
+
+if args.joint_source:
+    # The pinned anchor checker input is unchanged. Recompute the new joint
+    # identity from this separately approved source snapshot before any
+    # client call, including --identity.
+    require(args.pins is not None, "--joint-source requires --pins")
+    previous = jc
+    anchor_checker = "0f0e869408d083095eda2951aec0748ded4e2055cecca19afd80cc681595e2f1"
+    parts = [joint.encode("ascii"), facts.encode("ascii"), anchor_checker.encode("ascii")]
+    for filename in ("examples/paid-embedding-joint.rs", "examples/embedding_joint/mod.rs",
+                     "src/paid_domain.rs", "src/paid_embedding_facts.rs", "src/paid_embedding_joint.rs"):
+        parts.append((args.joint_source / filename).read_bytes())
+    jc = digest(b"".join(len(x).to_bytes(8,"little")+x for x in parts),
+                "Verum ASCII embedding joint checker v2")
+    require(jc != previous, "joint checker was not revised")
 
 
 def all_positions(directory,pins,packet,anchor):
@@ -212,6 +234,22 @@ with TemporaryDirectory() as tmp:
     require(old["extension"]["root"]==now["extension"]["root"] and
             old["extension"]["extrema"]==now["extension"]["extrema"] and
             old["approval"]!=now["approval"] and baseline[0][2]==full[0][2],"fixture pins")
+    if args.joint_source:
+        stale = fixture(Path(tmp)/"old-source","baseline")
+        directory = stale[0][0]
+        path = directory/"sources.json"
+        src = wire(dict(json.loads(path.read_bytes()),checker=previous))
+        path.write_bytes(src)
+        path = directory/"approval.json"
+        changed = wire(dict(json.loads(path.read_bytes()),DPIN=digest(src)))
+        path.write_bytes(changed)
+        stale[0][-1] = sha256(changed).hexdigest()
+        case("old-source-header",stale,hold=True,failure=("freeze_joint","checker_mismatch"))
+        for layer in ("joint", "facts"):
+            bad = deepcopy(baseline[-1])
+            block = bad if layer == "joint" else bad["facts"]
+            block["checker"] = previous
+            case("old-"+layer+"-header",baseline,proof=bad,failure=("joint","checker_mismatch"))
     case("freeze",baseline,mode="--freeze",hold=True,status="frozen")
     case("replay",baseline)
     case("same-two-rows",double,status="ambiguous_pivot",counts=(1,2),mentions=(1,2))

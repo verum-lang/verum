@@ -1,5 +1,8 @@
 //! Bounded cross-width admission shared by both consumers.
 use super::{credit_wire, embedding_anchor, renaming_wire, wire};
+#[allow(dead_code)]
+#[path = "../embedding_joint/mod.rs"]
+mod embedding_joint;
 use credit_wire::{Name, Reject, Result, Rows, hash};
 use embedding_anchor::{file, header, with_registration};
 use renaming_wire as rw;
@@ -20,7 +23,7 @@ pub(super) fn hex(p: [u8; 32]) -> Value {
 pub(super) fn identity() -> Result<Value> {
     // Use the sibling registrations verbatim. Their identifiers describe file
     // formats and implementations. No previous result is consumed as proof.
-    let anchor = embedding_anchor::identity();
+    let parent = embedding_joint::identity()?;
     let ep = rw::checker(
         "Verum ASCII equal question checker v1",
         &[
@@ -31,26 +34,13 @@ pub(super) fn identity() -> Result<Value> {
         ],
     )
     .to_hex();
-    let mut h = blake3::Hasher::new_derive_key("Verum ASCII embedding joint checker v1");
-    for s in [
-        joint::PROFILE,
-        facts::PROFILE,
-        anchor["checker"].as_str().ok_or(Reject::Malformed)?,
-        include_str!("../paid-embedding-joint.rs"),
-        include_str!("../../src/paid_domain.rs"),
-        include_str!("../../src/paid_embedding_facts.rs"),
-        include_str!("../../src/paid_embedding_joint.rs"),
-    ] {
-        h.update(&(s.len() as u64).to_le_bytes());
-        h.update(s.as_bytes());
-    }
-    let jp = h.finalize().to_hex();
+    let jp = parent["checker"].as_str().ok_or(Reject::Malformed)?;
     let digest = rw::checker(
         "Verum ASCII embedding cross checker v2",
         &[
             cross::PROFILE,
             ep.as_str(),
-            jp.as_str(),
+            jp,
             include_str!("../paid-embedding-cross.rs"),
             include_str!("mod.rs"),
             include_str!("../../src/paid_embedding_cross.rs"),
@@ -59,7 +49,7 @@ pub(super) fn identity() -> Result<Value> {
     Ok(
         json!({"profile":cross::PROFILE,"checker":digest.to_hex().as_str(),
         "equal":{"profile":equal::PROFILE,"checker":ep.as_str()},
-        "facts":{"profile":facts::PROFILE,"checker":jp.as_str()},"anchor":anchor}),
+        "facts":parent["facts"],"anchor":parent["anchor"]}),
     )
 }
 
@@ -78,19 +68,6 @@ struct Lessons {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Sources {
-    profile: Name,
-    checker: Name,
-    closed: bool,
-    id: u64,
-    anchor_blake3: Name,
-    anchor_pin: Name,
-    sources: [(Name, Name, bool); 2],
-}
-
-type Event = (usize, usize, usize, usize, Rows<usize, 128>);
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct Packet {
     profile: Name,
     checker: Name,
@@ -104,8 +81,8 @@ pub(super) struct Packet {
     words: Rows<[usize; 4], 128>,
     pivots: Rows<[usize; 12], 128>,
     anchor: Object<embedding_anchor::Packet>,
-    contacts: Rows<[usize; 7], 4096>,
-    rows: Rows<Event, 256>,
+    contacts: embedding_joint::ContactRows,
+    rows: embedding_joint::EventRows,
     records: rw::Records,
 }
 
@@ -255,34 +232,15 @@ pub(super) fn run(
     with_registration(&args[4..11], av, out, |input, out| {
         out["stage"] = json!("sources");
         let dp = rw::pin(&args[12])?;
-        let Object(d): Object<Sources> =
-            serde_json::from_slice(&file(&args[11], dp)?).map_err(|_| Reject::Malformed)?;
-        header(&version["facts"], &d.profile, &d.checker, d.closed)?;
-        if d.id != input.prior.slot.id || d.anchor_blake3.as_ref() != input.hp {
-            return Err(Reject::InputMismatch);
-        }
-        if hash(&d.anchor_pin)? != input.pin {
-            return Err(Reject::ApprovalMismatch);
-        }
-        let prior = facts::Approval {
-            anchor_pin: input.pin,
-            sources: d
-                .sources
-                .each_ref()
-                .map(|(owner, facts, closed)| facts::Source {
-                    owner,
-                    facts,
-                    closed: *closed,
-                }),
-        };
-        let fp = match prior.pin() {
-            Ok(p) => p,
+        let source = embedding_joint::sources(input, &args[11], dp, version)?;
+        let bound = match source.bind() {
+            Ok(v) => v,
             Err(e) => {
                 refuse(out, cross::Error::Joint(joint::Error::Facts(e)));
                 return Ok(());
             }
         };
-        let jp = joint::pin(fp);
+        let (prior, fp, jp) = (bound.prior, bound.fp, bound.jp);
         if hash(rw::pin(&args[13])?)? != jp {
             return Err(Reject::ApprovalMismatch);
         }
@@ -294,18 +252,11 @@ pub(super) fn run(
             refuse(out, cross::Error::Slots);
             return Ok(());
         }
-        for (i, axis) in [input.plan.left, input.plan.right].into_iter().enumerate() {
-            if prior.sources[i].owner != axis.owner
-                || pair.lessons.iter().any(|l| l.owner == axis.owner)
-            {
-                refuse(out, cross::Error::Owner(i));
-                return Ok(());
-            }
-            if prior.sources[i].facts.trim_ascii().is_empty()
-                || !axis.text.trim_ascii_end().ends_with('?')
-            {
-                return Err(Reject::Unsupported);
-            }
+        if let Some(i) =
+            bound.owner_mismatch(|owner| pair.lessons.iter().any(|l| l.owner == owner))?
+        {
+            refuse(out, cross::Error::Owner(i));
+            return Ok(());
         }
         if args[0] == "--freeze" {
             out["outcome"] = json!("frozen");
@@ -354,31 +305,8 @@ pub(super) fn run(
                     },
                 )
                 .collect::<Box<[_]>>();
-            let contacts = packet
-                .contacts
-                .get()?
-                .iter()
-                .map(|&[side, position, l, r, row, a, b]| facts::Contact {
-                    side,
-                    position,
-                    query: Span { start: l, end: r },
-                    row,
-                    mention: Span { start: a, end: b },
-                })
-                .collect::<Box<[_]>>();
-            let rows = packet
-                .rows
-                .get()?
-                .iter()
-                .map(|&(side, row, a, b, ref indices)| {
-                    Ok(joint::Row {
-                        side,
-                        row,
-                        event: Span { start: a, end: b },
-                        indices: indices.get()?,
-                    })
-                })
-                .collect::<Result<Box<[_]>>>()?;
+            let contacts = embedding_joint::contacts(&packet.contacts)?;
+            let rows = embedding_joint::rows(&packet.rows)?;
             input.with_packet(av, packet.anchor.0, |item, anchor| {
                 let evidence = cross::Evidence {
                     seeds: equal::Evidence {
