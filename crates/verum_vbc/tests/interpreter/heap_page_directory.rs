@@ -971,3 +971,111 @@ fn split_fragment_limit_reuses_slots_and_releases_every_page_except_the_survivor
         assert!(heap.census().complete);
     }
 }
+
+#[test]
+fn private_slots_follow_rounded_classes_across_sparse_bitmap_words() {
+    let mut heap = Heap::new();
+    heap.alloc(TypeId::U64, 8).unwrap();
+    for _ in 0..63 {
+        heap.alloc(TypeId::U64, 24).unwrap();
+    }
+    let first = heap.alloc(TypeId::U64, 24).unwrap();
+    for _ in 64..128 {
+        heap.alloc(TypeId::U64, 24).unwrap();
+    }
+    let second = heap.alloc(TypeId::U64, 24).unwrap();
+    heap.alloc(TypeId::U64, 24).unwrap();
+    // SAFETY: these two test-owned slots have never been lent or published to a guest.
+    unsafe {
+        heap.free(first);
+        heap.free(second);
+    }
+
+    let sizes = [17, 8, 24, 19];
+    let hints = heap.objects.hints;
+    let generation = heap.generation;
+    let slots = heap.objects.private_slots(sizes).unwrap();
+    assert_eq!(slots.map(|(_, slot, _)| slot), [63, 1, 128, 130]);
+    assert_eq!(heap.objects.private_slots(sizes), Some(slots));
+    assert!(heap.objects.private_slots([8, 0]).is_none());
+    assert!(heap.objects.private_slots([8, usize::MAX]).is_none());
+    assert_eq!(heap.objects.hints, hints);
+    assert_eq!(heap.generation, generation);
+    for (size, (index, slot, address)) in sizes.into_iter().zip(slots) {
+        let obj = heap.alloc(TypeId::U64, size).unwrap();
+        assert_eq!(obj.as_ptr().addr(), address);
+        assert_eq!(heap.objects.pages[index].slot_bytes(slot), size);
+    }
+}
+
+#[test]
+fn private_slots_stop_at_a_cold_page_and_resume_in_availability_order() {
+    let mut heap = Heap::new();
+    let class = SizeClass::for_size(16).unwrap();
+    for _ in 1..class.capacity() {
+        heap.alloc(TypeId::U64, 16).unwrap();
+    }
+    let end = heap.objects.private_slot(16).unwrap();
+    assert_eq!(end.1, class.capacity() - 1);
+    heap.objects.deny_next_page = true;
+    assert!(heap.objects.private_slots([9, 16]).is_none());
+    assert!(heap.objects.deny_next_page);
+    assert_eq!(heap.objects.pages.len(), 1);
+    assert_eq!(heap.objects.private_slot(16), Some(end));
+    heap.objects.deny_next_page = false;
+    let last = heap.alloc(TypeId::U64, 9).unwrap();
+    assert_eq!(last.as_ptr().addr(), end.2);
+    heap.alloc(TypeId::U64, 16).unwrap();
+    // SAFETY: last is an exclusive allocation on the first, now full page.
+    unsafe { heap.free(last) };
+    let sizes = [16, 9, 11];
+    let slots = heap.objects.private_slots(sizes).unwrap();
+    assert_eq!(slots[0], end);
+    assert_eq!(slots.map(|(p, _, _)| p), [0, 1, 1]);
+    for (size, (_, _, address)) in sizes.into_iter().zip(slots) {
+        assert_eq!(heap.alloc(TypeId::U64, size).unwrap().as_ptr().addr(), address);
+    }
+}
+
+#[test]
+fn private_slots_require_ordinary_medium_warmup_even_with_a_live_fragment() {
+    use super::{super::TEXT_RECORD_SIZE, FRAGMENT_MIN_FIELDS, OBJECT_HEADER_SIZE};
+    let mut heap = Heap::new();
+    let bytes = [b'u'; 73];
+    let size = TEXT_RECORD_SIZE + bytes.len();
+    let class = SizeClass::for_size(size).unwrap();
+    for _ in 0..=(PAGE_BYTES / 4).div_ceil(OBJECT_HEADER_SIZE + size) {
+        heap.alloc_split_text(&bytes, FRAGMENT_MIN_FIELDS).unwrap();
+    }
+    let single = heap.objects.private_slot(size).unwrap();
+    assert!(heap.objects.pages[single.0].fragment);
+    for _ in 0..class.capacity() {
+        assert!(heap.objects.private_slots([size, size]).is_none());
+        let ordinary = heap.alloc(TypeId::U64, size).unwrap();
+        assert_ne!(ordinary.as_ptr().addr(), single.2);
+    }
+    let pair = heap.objects.private_slots([size, size]).unwrap();
+    assert_eq!(pair[0], single);
+    for (_, _, address) in pair {
+        assert_eq!(heap.alloc(TypeId::U64, size).unwrap().as_ptr().addr(), address);
+    }
+}
+
+#[test]
+fn private_slots_match_maximum_interleaved_batch_for_all_small_classes() {
+    for bytes in (8..=super::SMALL_MAX).step_by(8) {
+        let mut heap = Heap::new();
+        for size in [0, bytes, 8] {
+            heap.alloc(TypeId::U64, size).unwrap();
+        }
+        let sizes = [bytes, bytes - 1, 0, 8, bytes - 7, 0, bytes, 8];
+        let preview = heap.objects.private_slots(sizes).expect("warm pages");
+        let before = heap.allocated();
+        assert_eq!(heap.objects.private_slots(sizes), Some(preview));
+        assert_eq!(heap.allocated(), before);
+        for (size, (_, _, address)) in sizes.into_iter().zip(preview) {
+            let actual = heap.alloc(TypeId::U64, size).unwrap();
+            assert_eq!(actual.as_ptr().addr(), address, "size={size}, batch={sizes:?}");
+        }
+    }
+}

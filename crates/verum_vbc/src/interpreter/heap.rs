@@ -1479,15 +1479,18 @@ impl Heap {
         let record = fields * size_of::<Value>();
         let empty = 8;
         let payload = empty + size_of::<Value>();
-        let vacant = |size| {
-            let (_, _, addr) = self.objects.private_slot(size)?;
+        // Resolve all three addresses before consulting observers. A preview
+        // never publishes an object or changes a vacancy hint.
+        let [(_, _, owner_addr), (_, _, payload_addr), (_, _, empty_addr)] =
+            self.objects.private_slots([record, payload, empty])?;
+        let checked = |addr: usize| {
             let value = Value::from_exposed_address(addr as u128)?;
             (value.is_regular_ptr() && value.as_ptr::<u8>().addr() == addr && allow(addr))
-                .then_some((addr, value))
+                .then_some(value)
         };
-        let (owner_addr, owner) = vacant(record)?;
-        let (payload_addr, _) = vacant(payload)?;
-        let (empty_addr, terminal) = vacant(empty)?;
+        let owner = checked(owner_addr)?;
+        checked(payload_addr)?;
+        let terminal = checked(empty_addr)?;
         let peak = record + payload + 2 * OBJECT_HEADER_SIZE;
         let traffic = record + empty + 2 * OBJECT_HEADER_SIZE
             + usize::from(turns) * (payload + OBJECT_HEADER_SIZE);

@@ -244,15 +244,25 @@ fn closed_owner_uses_the_actual_vacancies_and_only_one_return_is_live() {
 fn closed_owner_refusals_leave_all_three_reservations_pending() {
     let mut heap = Heap::new();
     for size in [24, 16, 8] {
-        assert!(heap.closed_owner(3, 7, |_| true).is_none());
+        assert!(
+            heap.closed_owner(3, 7, |_| panic!("incomplete preview")).is_none()
+        );
         heap.alloc(TypeId::U64, size).unwrap();
     }
     let next = |heap: &Heap| [24, 16, 8].map(|size| heap.objects.private_slot(size).unwrap().2);
     let expected = next(&heap);
     let generation = heap.generation;
     let live = heap.allocated();
-    for reject in expected {
-        assert!(heap.closed_owner(3, 7, |addr| addr != reject).is_none());
+    for (stop, reject) in expected.into_iter().enumerate() {
+        let visits = core::cell::Cell::new(0);
+        let result = heap.closed_owner(3, 7, |addr| {
+            let i = visits.get();
+            assert_eq!(addr, expected[i]);
+            visits.set(i + 1);
+            addr != reject
+        });
+        assert!(result.is_none());
+        assert_eq!(visits.get(), stop + 1);
     }
     for size in [0, 1, 2, 9, usize::MAX] {
         assert!(heap.closed_owner(size, 7, |_| true).is_none());

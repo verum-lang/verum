@@ -241,6 +241,23 @@ impl Page {
         word * 64 + self.live[word].trailing_ones() as usize
     }
 
+    /// The previous preview took the lowest free bit. Mask its prefix,
+    /// including earlier previews, and never issue a tail padding bit.
+    #[inline]
+    fn next_vacancy(&self, previous: usize) -> Option<usize> {
+        let start = previous + 1;
+        let mut mask = u64::MAX << (start % 64);
+        for (word, &live) in self.live.iter().enumerate().skip(start / 64) {
+            let free = !live & mask;
+            if free != 0 {
+                let slot = word * 64 + free.trailing_zeros() as usize;
+                return (slot < self.capacity()).then_some(slot);
+            }
+            mask = u64::MAX;
+        }
+        None
+    }
+
     #[inline]
     fn pointer(&self, slot: usize) -> NonNull<ObjectHeader> {
         debug_assert!(slot < self.capacity());
@@ -592,22 +609,56 @@ impl Objects {
         })
     }
 
-    /// Inspect a small vacancy without changing the availability hints. A
-    /// caller holding several reservations at once must prove their size
-    /// classes are disjoint before consulting them independently.
+    /// A single transient can reuse an existing slot even while ordinary
+    /// medium allocations are still warming up on standalone storage.
     #[inline]
     pub(super) fn private_slot(&self, size: usize) -> Option<(usize, usize, usize)> {
-        let class = SizeClass::for_size(size)?;
-        let available = &self.available[class.index()];
-        let &index = available.last()?;
-        let page = &self.pages[index];
-        if page.count == 0 && (page.fragment || available.len() > 1) {
-            // Ordinary retirement would remove this page and relocate another.
-            return None;
+        let [slot] = self.private_slots([size])?;
+        Some(slot)
+    }
+
+    /// Preview simultaneously live reservations in issue order. Each result
+    /// is (page, slot, address), never a pointer or an authority to publish.
+    /// A batch must match ordinary reserve + publish on existing pages only.
+    #[inline]
+    pub(super) fn private_slots<const N: usize>(
+        &self,
+        sizes: [usize; N],
+    ) -> Option<[(usize, usize, usize); N]> {
+        const { assert!(N > 0 && N <= 8) };
+        let mut slots = [(0usize, 0usize, 0usize); N];
+        for (i, size) in sizes.into_iter().enumerate() {
+            let class = SizeClass::for_size(size)?;
+            if N > 1 && let Some(m) = class.medium()
+                && usize::from(self.warmup[m]) < class.capacity()
+            {
+                return None;
+            }
+            let available = &self.available[class.index()];
+            // Within a class, reserve always takes the lowest vacant slot
+            // from the last available page. Each full page pops exactly once.
+            let mut index = *available.last()?;
+            if N > 1 && let Some(&(previous, slot, _)) = slots[..i]
+                .iter()
+                .rev()
+                .find(|&&(p, _, _)| self.pages[p].class.index() == class.index())
+            {
+                let page = &self.pages[previous];
+                if let Some(next) = page.next_vacancy(slot) {
+                    slots[i] = (previous, next, page.pointer(next).as_ptr().addr());
+                    continue;
+                }
+                index = *available.get(page.position.checked_sub(1)?)?;
+            }
+            let page = &self.pages[index];
+            if page.count == 0 && (page.fragment || available.len() > 1) {
+                // Ordinary retirement would remove this page and relocate another.
+                return None;
+            }
+            let slot = page.first_vacancy();
+            slots[i] = (index, slot, page.pointer(slot).as_ptr().addr());
         }
-        let slot = page.first_vacancy();
-        let address = page.pointer(slot).as_ptr().addr();
-        Some((index, slot, address))
+        Some(slots)
     }
 
     /// Fold a same-slot reserve, publish and immediate retirement without
