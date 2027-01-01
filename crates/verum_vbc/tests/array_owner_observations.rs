@@ -1289,7 +1289,7 @@ fn a_cleanup_for_an_unrelated_vacant_binding_does_not_consume_its_former_array()
     }
 }
 
-fn two_field_machines(duplicate: bool) -> [Interpreter; 3] {
+fn two_field_ops(duplicate: bool) -> (List<I>, TypeRef, TypeRef) {
     let short = short_ints();
     let other = if duplicate {
         short.clone()
@@ -1332,7 +1332,96 @@ fn two_field_machines(duplicate: bool) -> [Interpreter; 3] {
             type_ref: short.clone(),
         },
     ]));
+    (ops, short, other)
+}
+
+fn two_field_machines(duplicate: bool) -> [Interpreter; 3] {
+    let (ops, short, other) = two_field_ops(duplicate);
     record_machines(&ops, &[("short", short), ("other", other)], 8)
+}
+
+#[test]
+fn transfer_compares_the_entire_register_when_checking_root_drops() {
+    for (root, other) in [(Reg(1), Reg(65)), (Reg(65), Reg(1))] {
+        let mut ops = packet_ops(ReturnArray::LastUse);
+        for op in &mut ops {
+            match op {
+                I::NewList { dst, .. } => *dst = root,
+                I::ListPush { list, .. } => *list = root,
+                I::Mov { src, .. } if *src == ARRAY => *src = root,
+                _ => {}
+            }
+        }
+        ops.insert(0, I::LoadI { dst: other, value: 0 });
+        let before_ret = ops.len() - 1;
+        ops.insert(
+            before_ret,
+            I::DropTyped {
+                src: other,
+                type_ref: TypeRef::Concrete(TypeId::INT),
+            },
+        );
+        for (index, mut vm) in record_machines(&ops, &[("samples", fixed_ints())], 66)
+            .into_iter()
+            .enumerate()
+        {
+            let before = vm.state.heap.stats().clone();
+            let result = vm.execute_function(ID).unwrap();
+            check_packet(&vm, result);
+            assert_eq!(vm.state.global_instruction_count, 310);
+            assert_eq!(
+                vm.state.heap.stats().elided_allocs - before.elided_allocs,
+                if index == 0 { 0 } else { 3 }
+            );
+        }
+    }
+}
+
+#[test]
+fn transfer_preserves_field_order_across_reversed_sources_and_cleanups() {
+    for (reverse_fields, reverse_drops) in [(true, false), (false, true), (true, true)] {
+        let (mut ops, mut first, mut second) = two_field_ops(false);
+        let end = ops.len();
+        if reverse_fields {
+            // Swap the two copy sources, keeping the SetF indices in wire order.
+            ops.swap(end - 8, end - 6);
+            std::mem::swap(&mut first, &mut second);
+        }
+        if reverse_drops {
+            ops.swap(end - 3, end - 2);
+        }
+        let fields = [("first", first), ("second", second)];
+        for (index, mut vm) in record_machines(&ops, &fields, 8).into_iter().enumerate() {
+            let mut previous = None;
+            for _ in 0..2 {
+                let before = vm.state.heap.stats().clone();
+                let start = vm.state.global_instruction_count;
+                let result = vm.execute_function(ID).unwrap();
+                let check = |value| {
+                    let short_slot = usize::from(reverse_fields);
+                    let short = backing_of(&vm, packet_field(&vm, value, short_slot), 17);
+                    let long = backing_of(&vm, packet_field(&vm, value, 1 - short_slot), 49);
+                    assert_ne!(short, long);
+                    assert_contents(&vm, short, 32, 17);
+                    assert_contents(&vm, long, 64, 49);
+                    (short, long)
+                };
+                let current = check(result);
+                if let Some(old) = previous {
+                    let prior = check(old);
+                    assert_ne!(current.0, prior.0);
+                    assert_ne!(current.1, prior.1);
+                }
+                previous = Some(result);
+                let after = vm.state.heap.stats();
+                assert_eq!(
+                    after.elided_allocs - before.elided_allocs,
+                    if index == 0 { 0 } else { 5 }
+                );
+                assert_eq!(vm.state.global_instruction_count - start, 421);
+            }
+        }
+    }
 }
 
 #[test]

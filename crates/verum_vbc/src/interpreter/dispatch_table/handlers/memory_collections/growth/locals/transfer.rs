@@ -41,6 +41,7 @@ struct Plan {
     fields: [Field; MAX_FIELDS],
     output: Reg,
     drops: [(Reg, Maybe<u16>); MAX_DROPS],
+    low_drops: u64,
     count: usize,
     resume: u32,
     // The final handler exit and return run under ordinary dispatch.
@@ -52,6 +53,15 @@ struct Plan {
 pub(super) struct Cache(Map<Site, Maybe<Plan>>);
 
 impl Plan {
+    #[inline]
+    fn drops_root(&self, root: Reg) -> bool {
+        if root.0 < 64 {
+            self.low_drops & (1u64 << root.0) != 0
+        } else {
+            self.drops[..self.count].iter().any(|&(r, _)| r == root)
+        }
+    }
+
     fn lower(state: &InterpreterState, site: Site) -> Maybe<Self> {
         let ty = state.module.get_type(site.kind)?;
         let n = usize::from(site.count);
@@ -116,6 +126,7 @@ impl Plan {
         // source dies, and retain the original order of slot invalidations.
         let mut drops = [(Reg(0), None); MAX_DROPS];
         let mut count = 0;
+        let mut low_drops = 0u64;
         let mut consumed = 0usize;
         while code.get(pc..)?.starts_with(&[
             Opcode::Extended.to_byte(),
@@ -149,6 +160,9 @@ impl Plan {
                 _ => None,
             };
             *drops.get_mut(count)? = (src, length);
+            if src.0 < 64 {
+                low_drops |= 1u64 << src.0;
+            }
             count += 1;
         }
         if consumed != n {
@@ -177,6 +191,7 @@ impl Plan {
             fields,
             output,
             drops,
+            low_drops,
             count,
             resume,
             remaining,
@@ -267,8 +282,17 @@ impl Locals {
         let locals = &state.transient.local_lists;
         let mut pairs = [const { None }; MAX_FIELDS];
         let mut total = 0;
+        let mut candidates = locals.active.as_slice();
         for (slot, field) in pairs.iter_mut().zip(&plan.fields[..count]) {
-            let local = locals.active.iter().find(|l| l.binding == field.source)?;
+            // The plan has distinct sources. Only skip a matching prefix.
+            // A miss can be the first binding for a later field.
+            let (first, rest) = candidates.split_first()?;
+            let local = if first.binding == field.source {
+                candidates = rest;
+                first
+            } else {
+                rest.iter().find(|l| l.binding == field.source)?
+            };
             let producer = &local.producer;
             if producer.owner.epoch != state.heap.current_epoch()
                 || producer.backing.epoch != state.heap.current_epoch()
@@ -276,9 +300,7 @@ impl Locals {
                 || local.len != usize::from(field.length)
                 || producer.list == plan.output
                 || producer.list == dst
-                || plan.drops[..plan.count]
-                    .iter()
-                    .any(|&(r, _)| r == producer.list)
+                || plan.drops_root(producer.list)
                 || state.get_reg(field.source).to_bits() != state.get_reg(producer.list).to_bits()
                 || producer.owner.kind != TypeId::LIST
                 || producer.backing.kind != TypeId::UNIT
@@ -298,6 +320,11 @@ impl Locals {
             total += payload + 2 * OBJECT_HEADER_SIZE;
             *slot = Some((pair, producer.list));
         }
+
+        // An exhausted slice proves a bijection in field order. A drop
+        // then has at most one active recipient. Keep the general hook
+        // whenever a loan or returned ticket can observe the same slot.
+        let exclusive = candidates.is_empty() && !locals.has_active_cleanup_for(depth);
 
         // All source/backing identities come from distinct private NewList
         // grants. Reissue them in copy order, matching the ordinary backing
@@ -334,15 +361,22 @@ impl Locals {
             next += 2;
         }
         state.set_reg(plan.output, state.get_reg(dst));
+        let mut next_binding = 0;
         for &(reg, length) in &plan.drops[..plan.count] {
             let value = state.get_reg(reg);
             if let Some(len) = length
                 && value.is_regular_ptr()
             {
-                state
-                    .transient
-                    .local_lists
-                    .dropped(depth, reg, value, u64::from(len));
+                let locals = &mut state.transient.local_lists;
+                if exclusive
+                    && let Some(local) = locals.active.get_mut(next_binding)
+                    && local.binding == reg
+                {
+                    local.mark_drop(reg, value, u64::from(len));
+                    next_binding += 1;
+                } else {
+                    locals.dropped(depth, reg, value, u64::from(len));
+                }
             }
             cbgr::retire_typed_slot(state, reg);
         }

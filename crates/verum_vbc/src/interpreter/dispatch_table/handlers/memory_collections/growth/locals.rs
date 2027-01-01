@@ -300,14 +300,7 @@ impl Locals {
         length: u64,
     ) {
         self.returned.dropped(depth, src, value, length);
-        let mark = |local: &mut Local| {
-            if local.binding == src
-                && local.len as u64 == length
-                && value.as_ptr::<u8>().addr() == local.producer.owner.address
-            {
-                local.dropped = true;
-            }
-        };
+        let mark = |local: &mut Local| local.mark_drop(src, value, length);
         if self.borrow_depth == depth
             && let Some(borrow) = &mut self.borrowed
         {
@@ -600,6 +593,16 @@ impl Locals {
 }
 
 impl Local {
+    #[inline]
+    fn mark_drop(&mut self, src: Reg, value: Value, length: u64) {
+        if self.binding == src
+            && self.len as u64 == length
+            && value.as_ptr::<u8>().addr() == self.producer.owner.address
+        {
+            self.dropped = true;
+        }
+    }
+
     fn release(&self, state: &mut InterpreterState, result: Value) {
         if self.dropped
             && state.get_reg(self.binding).is_unit()
