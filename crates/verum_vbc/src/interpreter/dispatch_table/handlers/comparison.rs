@@ -26,8 +26,15 @@ pub(in super::super) fn handle_eqi(
             va.is_ptr(), vb.is_ptr(), va.to_bits(), vb.to_bits(),
         );
     }
-    if va.is_inline_int() && vb.is_inline_int() {
+    if (va.is_inline_int() && vb.is_inline_int())
+        || (va.is_small_string() && vb.is_small_string())
+        || (va.is_bool() && vb.is_bool())
+    {
         state.set_reg(dst, Value::from_bool(va.to_bits() == vb.to_bits()));
+        return Ok(DispatchResult::Continue);
+    }
+    if va.is_int() && vb.is_int() && !va.is_boxed_i128() && !vb.is_boxed_i128() {
+        state.set_reg(dst, Value::from_bool(va.as_i64() == vb.as_i64()));
         return Ok(DispatchResult::Continue);
     }
     let result = deep_value_eq(&va, &vb, state)?;
@@ -41,8 +48,15 @@ pub(in super::super) fn handle_nei(
     let (dst, a, b) = read_reg3(state)?;
     let va = state.get_reg(a);
     let vb = state.get_reg(b);
-    if va.is_inline_int() && vb.is_inline_int() {
+    if (va.is_inline_int() && vb.is_inline_int())
+        || (va.is_small_string() && vb.is_small_string())
+        || (va.is_bool() && vb.is_bool())
+    {
         state.set_reg(dst, Value::from_bool(va.to_bits() != vb.to_bits()));
+        return Ok(DispatchResult::Continue);
+    }
+    if va.is_int() && vb.is_int() && !va.is_boxed_i128() && !vb.is_boxed_i128() {
+        state.set_reg(dst, Value::from_bool(va.as_i64() != vb.as_i64()));
         return Ok(DispatchResult::Continue);
     }
     let result = !deep_value_eq(&va, &vb, state)?;
@@ -176,8 +190,15 @@ pub(in super::super) fn handle_eqi_narrow(state: &mut InterpreterState) -> Dispa
     {
         let va = state.get_reg(a);
         let vb = state.get_reg(b);
-        if va.is_inline_int() && vb.is_inline_int() {
+        if (va.is_inline_int() && vb.is_inline_int())
+            || (va.is_small_string() && vb.is_small_string())
+            || (va.is_bool() && vb.is_bool())
+        {
             state.set_reg(dst, Value::from_bool(va.to_bits() == vb.to_bits()));
+            return DispatchStatus::Continue;
+        }
+        if va.is_int() && vb.is_int() && !va.is_boxed_i128() && !vb.is_boxed_i128() {
+            state.set_reg(dst, Value::from_bool(va.as_i64() == vb.as_i64()));
             return DispatchStatus::Continue;
         }
         let prev = state.pc().wrapping_sub(3);
@@ -196,8 +217,15 @@ pub(in super::super) fn handle_nei_narrow(state: &mut InterpreterState) -> Dispa
     if let Some((dst, a, b)) = read_reg3_fast(state) {
         let va = state.get_reg(a);
         let vb = state.get_reg(b);
-        if va.is_inline_int() && vb.is_inline_int() {
+        if (va.is_inline_int() && vb.is_inline_int())
+            || (va.is_small_string() && vb.is_small_string())
+            || (va.is_bool() && vb.is_bool())
+        {
             state.set_reg(dst, Value::from_bool(va.to_bits() != vb.to_bits()));
+            return DispatchStatus::Continue;
+        }
+        if va.is_int() && vb.is_int() && !va.is_boxed_i128() && !vb.is_boxed_i128() {
+            state.set_reg(dst, Value::from_bool(va.as_i64() != vb.as_i64()));
             return DispatchStatus::Continue;
         }
         let prev = state.pc().wrapping_sub(3);

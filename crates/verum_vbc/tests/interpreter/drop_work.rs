@@ -1139,3 +1139,287 @@ fn canonical_list_drop_fast_path_rejects_custom_nonzero_or_metered_drops() {
         }
     }
 }
+
+#[test]
+fn flat_sum_drop_fast_path_retires_scalar_sums_and_preserves_negative_controls() {
+    use super::super::flat_drop::{Prepared, flat_work};
+    use crate::{
+        Reg,
+        types::{FieldDescriptor, TypeDescriptor, TypeKind, VariantDescriptor, VariantKind},
+    };
+
+    let mut module = VbcModule::new("flat_sum_drop".into());
+    let maybe_id = TypeId(TypeId::FIRST_USER);
+    let mut maybe_desc = TypeDescriptor {
+        id: maybe_id,
+        name: module.intern_string("MaybeInt"),
+        kind: TypeKind::Sum,
+        size: 16,
+        alignment: 8,
+        ..Default::default()
+    };
+    maybe_desc.variants.push(VariantDescriptor {
+        name: module.intern_string("None"),
+        tag: 0,
+        kind: VariantKind::Unit,
+        arity: 0,
+        fields: Default::default(),
+        ..Default::default()
+    });
+    let some_fields = smallvec::smallvec![FieldDescriptor {
+        name: module.intern_string("0"),
+        offset: 8,
+        type_ref: TypeRef::Concrete(TypeId::INT),
+        declaration_type: Some(TypeRef::Concrete(TypeId::INT)),
+        ..Default::default()
+    }];
+    maybe_desc.variants.push(VariantDescriptor {
+        name: module.intern_string("Some"),
+        tag: 1,
+        kind: VariantKind::Tuple,
+        arity: 1,
+        fields: some_fields,
+        ..Default::default()
+    });
+    module.types.push(maybe_desc);
+
+    let owned_sum_id = TypeId(TypeId::FIRST_USER + 1);
+    let mut owned_sum = TypeDescriptor {
+        id: owned_sum_id,
+        name: module.intern_string("MaybeText"),
+        kind: TypeKind::Sum,
+        size: 16,
+        alignment: 8,
+        ..Default::default()
+    };
+    let text_fields = smallvec::smallvec![FieldDescriptor {
+        name: module.intern_string("0"),
+        offset: 8,
+        type_ref: TypeRef::Concrete(TypeId::TEXT),
+        declaration_type: Some(TypeRef::Concrete(TypeId::TEXT)),
+        ..Default::default()
+    }];
+    owned_sum.variants.push(VariantDescriptor {
+        name: module.intern_string("Some"),
+        tag: 0,
+        kind: VariantKind::Tuple,
+        arity: 1,
+        fields: text_fields,
+        ..Default::default()
+    });
+    module.types.push(owned_sum);
+
+    let ty = TypeRef::Concrete(maybe_id);
+    let plan = crate::drop_plan::build(&module, &ty).unwrap();
+    assert_eq!(flat_work(&module, &ty, &plan), Some(3));
+
+    // Negative control: sum with a non-Ignore (Text) field MUST NOT be flat.
+    let owned_ty = TypeRef::Concrete(owned_sum_id);
+    let owned_plan = crate::drop_plan::build(&module, &owned_ty).unwrap();
+    assert_eq!(flat_work(&module, &owned_ty, &owned_plan), None);
+
+    let prepared = Prepared {
+        ty: ty.clone(),
+        plan: plan.clone(),
+        flat: flat_work(&module, &ty, &plan),
+    };
+    let mut state = InterpreterState::new(Arc::new(module));
+    let _ = state.call_stack.push_frame(crate::module::FunctionId(0), 4, 0, Reg(0));
+    state.registers.push_frame(4);
+    let baseline = (state.heap.object_count(), state.heap.allocated());
+
+    // Repeated flat drops across 256 None/Some values must leak zero memory
+    // and bump slot generation every time.
+    for i in 0..256 {
+        let (tag, count) = if i % 2 == 0 { (0u32, 0u32) } else { (1u32, 1u32) };
+        let obj = state.heap.alloc_variant(maybe_id, tag, count).unwrap();
+        if count == 1 {
+            unsafe {
+                obj.data_ptr()
+                    .add(8)
+                    .cast::<Value>()
+                    .write_unaligned(Value::from_i64(i as i64));
+            }
+        }
+        let val = Value::from_ptr(obj.as_ptr());
+        let slot = state.registers.physical_slot(state.reg_base());
+        let gen_before = state.registers.get_generation(slot);
+        state.set_reg(Reg(0), val);
+        super::apply_typed_drop(&mut state, Reg(0), &prepared).unwrap();
+        assert!(state.get_reg(Reg(0)).is_unit());
+        assert_ne!(state.registers.get_generation(slot), gen_before);
+        assert!(!state.heap.contains(val.as_ptr()));
+    }
+    assert_eq!((state.heap.object_count(), state.heap.allocated()), baseline);
+
+    // Negative control: tight work budget (max_work = 2) falls back to exact
+    // per-variant validation — None (needs 2) passes, Some (needs 3) fails.
+    state.config.typed_copy_limits.max_work = 2;
+    let none_obj = state.heap.alloc_variant(maybe_id, 0, 0).unwrap();
+    let none_val = Value::from_ptr(none_obj.as_ptr());
+    state.set_reg(Reg(0), none_val);
+    super::apply_typed_drop(&mut state, Reg(0), &prepared).unwrap();
+    assert!(!state.heap.contains(none_val.as_ptr()));
+
+    let some_obj = state.heap.alloc_variant(maybe_id, 1, 1).unwrap();
+    let some_val = Value::from_ptr(some_obj.as_ptr());
+    state.set_reg(Reg(0), some_val);
+    assert!(matches!(
+        super::apply_typed_drop(&mut state, Reg(0), &prepared),
+        Err(InterpreterError::InvalidOperand { message })
+            if message.contains("runtime work budget")
+    ));
+    assert!(state.heap.contains(some_val.as_ptr()));
+
+    // Restore normal budget and verify bad tag / wrong extent / non-pointer refusals.
+    state.config.typed_copy_limits.max_work = 1000;
+    super::apply_typed_drop(&mut state, Reg(0), &prepared).unwrap();
+
+    for (tag, count, expected_err) in [
+        (7u32, 0u32, "sum tag is not declared"),
+        (1u32, 0u32, "payload extent does not match"),
+        (0u32, 1u32, "payload extent does not match"),
+    ] {
+        let bad = state.heap.alloc_variant(maybe_id, tag, count).unwrap();
+        let bad_val = Value::from_ptr(bad.as_ptr());
+        let frees_before = state.heap.stats().total_frees;
+        state.set_reg(Reg(0), bad_val);
+        assert!(matches!(
+            super::apply_typed_drop(&mut state, Reg(0), &prepared),
+            Err(InterpreterError::Panic { message }) if message.contains(expected_err)
+        ));
+        assert!(state.heap.contains(bad_val.as_ptr()));
+        assert_eq!(state.heap.stats().total_frees, frees_before);
+    }
+
+    state.set_reg(Reg(0), Value::from_i64(99));
+    assert!(matches!(
+        super::apply_typed_drop(&mut state, Reg(0), &prepared),
+        Err(InterpreterError::Panic { message }) if message.contains("not an owned object")
+    ));
+}
+
+#[test]
+fn single_pass_canonical_list_text_root_drop_preserves_atomicity_and_literals() {
+    use super::super::{flat_drop::Prepared, text_storage};
+    use crate::Reg;
+    use crate::value::Capabilities;
+
+    let (canonical, list_id) =
+        build_canonical_list_drop_module("core.collections.list.List.drop", 0, false, false);
+    let ty = TypeRef::Instantiated {
+        base: list_id,
+        args: vec![TypeRef::Concrete(TypeId::TEXT)],
+    };
+    let plan = crate::drop_plan::build(&canonical, &ty).unwrap();
+    let prepared = Prepared {
+        ty,
+        plan,
+        flat: None,
+    };
+
+    let mut state = InterpreterState::new(Arc::new(canonical));
+    let _ = state.call_stack.push_frame(crate::module::FunctionId(0), 4, 0, Reg(0));
+    state.registers.push_frame(4);
+
+    let src = state
+        .heap
+        .alloc_text(b"first segment/xy/second longer segment/z/third longer segment")
+        .unwrap();
+    let lit = state.heap.alloc_text(b"shared module literal text").unwrap();
+    unsafe {
+        (*lit.as_ptr())
+            .flags
+            .insert(crate::interpreter::heap::ObjectFlags::MODULE_LITERAL);
+    }
+    let lit_val = Value::from_ptr(lit.as_ptr());
+    let baseline = (state.heap.object_count(), state.heap.allocated());
+
+    // 1. Positive: repeated single-pass drops (including duplicate MODULE_LITERAL
+    //    entries and active CBGR projections) leak zero memory and revoke tickets.
+    for iter in 0..32 {
+        let split_list = text_storage::split_checked(
+            &mut state,
+            Value::from_ptr(src.as_ptr()),
+            Value::from_small_string("/").unwrap(),
+        )
+        .unwrap();
+        let buffer = split_backing(&state, split_list);
+        if iter % 2 == 1 {
+            // Replace the two SmallString slots (indices 1 and 3) with the SAME
+            // immutable MODULE_LITERAL — repeated literal entries MUST succeed
+            // without freeing the literal!
+            unsafe {
+                let data = state.heap.backing_view(buffer.as_ptr()).data.cast::<Value>();
+                data.add(1).write_unaligned(lit_val);
+                data.add(3).write_unaligned(lit_val);
+            }
+        }
+        let elems = state.list_elements(split_list).unwrap();
+        let ticket = state
+            .heap
+            .project_object_field(split_list.as_ptr::<u8>().addr(), 0, Capabilities::READ_ONLY)
+            .unwrap();
+        let instr_before = state.global_instruction_count;
+        state.set_reg(Reg(0), split_list);
+        super::apply_typed_drop(&mut state, Reg(0), &prepared).unwrap();
+
+        assert_eq!(state.global_instruction_count, instr_before);
+        assert!(state.get_reg(Reg(0)).is_unit());
+        assert!(state.heap.thin_ref(ticket).is_err());
+        assert!(!state.heap.contains(split_list.as_ptr()));
+        assert!(!state.heap.contains(buffer.as_ptr()));
+        assert!(!state.heap.contains(elems[0].as_ptr()));
+        assert!(!state.heap.contains(elems[2].as_ptr()));
+        assert!(!state.heap.contains(elems[4].as_ptr()));
+        assert!(state.heap.contains(lit.as_ptr()));
+        assert_eq!((state.heap.object_count(), state.heap.allocated()), baseline);
+    }
+
+    // 2. Negative control: corrupted mid-list element fails atomically with
+    //    zero objects freed and register still holding the intact list.
+    let bad_list = text_storage::split_checked(
+        &mut state,
+        Value::from_ptr(src.as_ptr()),
+        Value::from_small_string("/").unwrap(),
+    )
+    .unwrap();
+    let bad_buf = split_backing(&state, bad_list);
+    let bad_elems = state.list_elements(bad_list).unwrap();
+    unsafe {
+        let data = state.heap.backing_view(bad_buf.as_ptr()).data.cast::<Value>();
+        data.add(1).write_unaligned(Value::from_i64(777));
+    }
+    let frees_before = state.heap.stats().total_frees;
+    state.set_reg(Reg(0), bad_list);
+    assert!(super::apply_typed_drop(&mut state, Reg(0), &prepared).is_err());
+    assert_eq!(state.heap.stats().total_frees, frees_before);
+    assert_eq!(state.get_reg(Reg(0)).to_bits(), bad_list.to_bits());
+    assert!(state.heap.contains(bad_list.as_ptr()));
+    assert!(state.heap.contains(bad_buf.as_ptr()));
+    assert!(state.heap.contains(bad_elems[0].as_ptr()));
+    assert!(state.heap.contains(bad_elems[4].as_ptr()));
+
+    // 3. Negative control: duplicate non-literal heap Text pointer inside one
+    //    list MUST NOT double-free; it falls back cleanly to the general engine
+    //    and reports the live-allocation refusal on the second visit.
+    let dup_list = text_storage::split_checked(
+        &mut state,
+        Value::from_ptr(src.as_ptr()),
+        Value::from_small_string("/").unwrap(),
+    )
+    .unwrap();
+    let dup_buf = split_backing(&state, dup_list);
+    let dup_elems = state.list_elements(dup_list).unwrap();
+    unsafe {
+        let data = state.heap.backing_view(dup_buf.as_ptr()).data.cast::<Value>();
+        // Put the same heap Text (`dup_elems[0]`) in slot 1 (which was a SmallString).
+        data.add(1).write_unaligned(dup_elems[0]);
+    }
+    state.set_reg(Reg(0), dup_list);
+    assert!(matches!(
+        super::apply_typed_drop(&mut state, Reg(0), &prepared),
+        Err(InterpreterError::InvalidOperand { message })
+            if message.contains("live record allocation")
+    ));
+}

@@ -1374,16 +1374,95 @@ pub(in super::super) fn handle(state: &mut InterpreterState) -> InterpreterResul
                 publish_copy(state, dst, src, result);
                 return Ok(DispatchResult::Continue);
             }
+            Action::GenericCopy { dst, template } => {
+                state.set_pc(next);
+                return handle_generic_copy(state, dst, src, &template);
+            }
             _ => {}
         }
     }
     let dst = read_reg(state)?;
     let src = read_reg(state)?;
     let declared = read_type_ref(state)?;
-    let site = site.filter(|_| super::flat_drop::simple(&declared));
+    let closed = super::flat_drop::simple(&declared);
+    if !closed {
+        if let Some(site) = site
+            && super::flat_drop::simple_generic_template(&declared)
+        {
+            let shared = verum_common::Shared::new(declared);
+            site.link(
+                state,
+                src,
+                Action::GenericCopy {
+                    dst,
+                    template: shared.clone(),
+                },
+            );
+            return handle_generic_copy(state, dst, src, &shared);
+        }
+        return handle_generic_copy(state, dst, src, &declared);
+    }
     let declared = state.resolve_generic_witness(&declared)?;
     let source = state.get_reg(src);
     let result = copy_declared_at(state, source, &declared, site.map(|s| (s, dst, src)))?;
+    publish_copy(state, dst, src, result);
+    Ok(DispatchResult::Continue)
+}
+
+/// Zero-allocation fast path for generic `CloneTyped` sites whose parameter
+/// resolves to a concrete primitive/identity or `Text` type in the current
+/// frame, falling back cleanly to `resolve_generic_witness` otherwise.
+fn handle_generic_copy(
+    state: &mut InterpreterState,
+    dst: Reg,
+    src: Reg,
+    template: &TypeRef,
+) -> InterpreterResult<DispatchResult> {
+    if let TypeRef::Generic(param_id) = template
+        && let Some(args) = state.call_stack.current_generic_witnesses()
+        && args.len() as u64 <= u64::from(u16::MAX) + 1
+        && let Some(function) = state
+            .call_stack
+            .current()
+            .and_then(|frame| state.get_function(frame.function))
+    {
+        let resolved = if args.len() > function.type_params.len() {
+            args.get(usize::from(param_id.0))
+        } else {
+            function
+                .type_params
+                .iter()
+                .zip(args)
+                .rev()
+                .find_map(|(p, arg)| (p.id == *param_id).then_some(arg))
+        };
+        if let Some(TypeRef::Concrete(cid)) = resolved {
+            let concrete = TypeRef::Concrete(*cid);
+            let source = state.get_reg(src);
+            let limits = state.config.typed_copy_limits;
+            match copy_plan::direct_node(&concrete) {
+                Some(CopyNode::Identity) => {
+                    Budget::new(limits).step()?;
+                    publish_copy(state, dst, src, source);
+                    return Ok(DispatchResult::Continue);
+                }
+                Some(CopyNode::Text) => {
+                    let result = if source.is_small_string() {
+                        Budget::new(limits).step()?;
+                        source
+                    } else {
+                        copy_text(state, source, limits)?
+                    };
+                    publish_copy(state, dst, src, result);
+                    return Ok(DispatchResult::Continue);
+                }
+                _ => {}
+            }
+        }
+    }
+    let declared = state.resolve_generic_witness(template)?;
+    let source = state.get_reg(src);
+    let result = copy_declared_at(state, source, &declared, None)?;
     publish_copy(state, dst, src, result);
     Ok(DispatchResult::Continue)
 }

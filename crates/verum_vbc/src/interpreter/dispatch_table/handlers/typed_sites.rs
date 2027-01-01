@@ -29,8 +29,10 @@ pub(super) enum Action {
     Retire { reference: bool },
     Text,
     Destroy(Shared<Prepared>),
+    GenericDrop(Shared<crate::types::TypeRef>),
     CopyText { dst: Reg },
     Copy { dst: Reg, plan: Shared<CopyPlan> },
+    GenericCopy { dst: Reg, template: Shared<crate::types::TypeRef> },
 }
 
 struct Entry {

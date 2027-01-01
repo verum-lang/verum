@@ -11,39 +11,62 @@ use std::sync::{Arc, Weak};
 use verum_common::{Maybe, Shared, well_known_types::WellKnownType};
 
 pub(super) fn flat_work(module: &VbcModule, ty: &TypeRef, plan: &DropPlan) -> Maybe<usize> {
-    let DropPlan::Record {
-        owner,
-        owner_args,
-        fields,
-        ..
-    } = plan
-    else {
-        return None;
-    };
     let direct = |args: &[TypeRef]| {
         args.len() <= 8 && args.iter().all(|arg| matches!(arg, TypeRef::Concrete(_)))
     };
-    if *owner == TypeId::TUPLE
-        || module.get_type(*owner)?.kind != TypeKind::Record
-        || fields.len() > 16
-        || !fields.iter().all(|p| matches!(p, DropPlan::Ignore))
-        || !direct(owner_args)
-        || !match ty {
-            TypeRef::Concrete(id) => id == owner,
-            TypeRef::Instantiated { base, args } => base == owner && direct(args),
-            _ => false,
+    let ty_matches = |owner: TypeId| match ty {
+        TypeRef::Concrete(id) => *id == owner,
+        TypeRef::Instantiated { base, args } => *base == owner && direct(args),
+        _ => false,
+    };
+    match plan {
+        DropPlan::Record {
+            owner,
+            owner_args,
+            fields,
+            ..
+        } => {
+            if *owner == TypeId::TUPLE
+                || module.get_type(*owner)?.kind != TypeKind::Record
+                || fields.len() > 16
+                || !fields.iter().all(|p| matches!(p, DropPlan::Ignore))
+                || !direct(owner_args)
+                || !ty_matches(*owner)
+            {
+                return None;
+            }
+            // These records can own storage outside the declared field graph.
+            for kind in [WellKnownType::Heap, WellKnownType::List, WellKnownType::Map] {
+                if plan.standard_record_arguments(module, kind).is_some() {
+                    return None;
+                }
+            }
+            // Each independent walk charges the root, every field and the free.
+            Some(fields.len() + 2)
         }
-    {
-        return None;
-    }
-    // These records can own storage outside the declared field graph.
-    for kind in [WellKnownType::Heap, WellKnownType::List, WellKnownType::Map] {
-        if plan.standard_record_arguments(module, kind).is_some() {
-            return None;
+        DropPlan::Sum { owner, variants } => {
+            if *owner == TypeId::TUPLE
+                || module.get_type(*owner)?.kind != TypeKind::Sum
+                || variants.is_empty()
+                || variants.len() > 16
+                || !ty_matches(*owner)
+            {
+                return None;
+            }
+            let mut max_fields = 0usize;
+            for (_, fields) in variants {
+                if fields.len() > 16 || !fields.iter().all(|p| matches!(p, DropPlan::Ignore)) {
+                    return None;
+                }
+                max_fields = max_fields.max(fields.len());
+            }
+            // Conservative upper bound across all variants (root + max_fields + free).
+            // Tight budgets below this bound fall back to `validate_typed_drop` so
+            // exact per-variant work limits remain preserved.
+            Some(max_fields + 2)
         }
+        _ => None,
     }
-    // Each independent walk charges the root, every field and the free.
-    Some(fields.len() + 2)
 }
 
 // A weak module identity prevents pointer reuse and causes Arc::make_mut
@@ -117,6 +140,39 @@ impl Plans {
             .cloned()
     }
 
+    /// Zero-allocation lookup for `TypeRef::Instantiated { base, args }` whose
+    /// resolved type arguments are all `TypeRef::Concrete(id)`.
+    pub(super) fn find_instantiated_concrete(
+        &self,
+        module: &Arc<VbcModule>,
+        base: TypeId,
+        arg_ids: &[TypeId],
+    ) -> Maybe<Shared<Prepared>> {
+        if self.image.as_ptr() != Arc::as_ptr(module)
+            || arg_ids.len() > MAX_CHILDREN
+            || (base == TypeId::ARRAY && arg_ids.len() != 1)
+        {
+            return None;
+        }
+        self.direct
+            .entries
+            .iter()
+            .map_while(Option::as_ref)
+            .find(|p| {
+                matches!(
+                    &p.ty,
+                    TypeRef::Instantiated { base: b, args }
+                        if *b == base
+                            && args.len() == arg_ids.len()
+                            && args
+                                .iter()
+                                .zip(arg_ids)
+                                .all(|(a, id)| matches!(a, TypeRef::Concrete(c) if *c == *id))
+                )
+            })
+            .cloned()
+    }
+
     pub(super) fn remember(
         cache: &mut Maybe<Box<Self>>,
         module: &Arc<VbcModule>,
@@ -167,6 +223,35 @@ pub(super) fn simple(ty: &TypeRef) -> bool {
     loop {
         let children = match current {
             TypeRef::Concrete(_) => &[][..],
+            TypeRef::Reference { inner, .. } => std::slice::from_ref(inner.as_ref()),
+            TypeRef::Instantiated {
+                base: TypeId::ARRAY,
+                ..
+            } => return false,
+            TypeRef::Instantiated { args, .. } | TypeRef::Tuple(args) => args.as_slice(),
+            _ => return false,
+        };
+        if children.len() > left {
+            return false;
+        }
+        left -= children.len();
+        pending.extend(children);
+        let Some(next) = pending.pop() else {
+            return true;
+        };
+        current = next;
+    }
+}
+
+/// Bounded shape check for caching an immutable generic `TypeRef` operand at a
+/// `DropTyped` site so generic frames skip repeated bytecode decoding.
+pub(super) fn simple_generic_template(ty: &TypeRef) -> bool {
+    let mut left = MAX_CHILDREN;
+    let mut pending = smallvec::SmallVec::<[&TypeRef; MAX_CHILDREN]>::new();
+    let mut current = ty;
+    loop {
+        let children = match current {
+            TypeRef::Concrete(_) | TypeRef::Generic(_) => &[][..],
             TypeRef::Reference { inner, .. } => std::slice::from_ref(inner.as_ref()),
             TypeRef::Instantiated {
                 base: TypeId::ARRAY,

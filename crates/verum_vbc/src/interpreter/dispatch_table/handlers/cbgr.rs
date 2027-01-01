@@ -1452,6 +1452,10 @@ pub(in super::super) fn handle_drop_typed(state: &mut InterpreterState) -> Inter
                 state.set_pc(next);
                 return apply_typed_drop(state, src, &prepared);
             }
+            Action::GenericDrop(template) => {
+                state.set_pc(next);
+                return handle_drop_typed_generic(state, src, &template);
+            }
             _ => {}
         }
     }
@@ -1489,24 +1493,17 @@ pub(in super::super) fn handle_drop_typed(state: &mut InterpreterState) -> Inter
         }
         return apply_typed_drop(state, src, &prepared);
     }
-    let resolved = state.resolve_generic_witness(&ty)?;
     if !closed {
-        // Only a lexical reference bypasses the root charge. A generic
-        // witness still owes the visit even when it resolves to a reference.
-        if state.config.typed_copy_limits.max_work != 0
-            && crate::drop_plan::has_trivial_cleanup(&resolved)
+        if let Some(site) = site
+            && super::flat_drop::simple_generic_template(&ty)
         {
-            retire_typed_slot(state, src);
-            return Ok(DispatchResult::Continue);
+            let shared_ty = verum_common::Shared::new(ty);
+            site.link(state, src, Action::GenericDrop(shared_ty.clone()));
+            return handle_drop_typed_generic(state, src, &shared_ty);
         }
-        if matches!(resolved, crate::types::TypeRef::Concrete(TypeId::TEXT)) {
-            return drop_typed_text(state, src);
-        }
-        if let Some(prepared) = cached(&resolved) {
-            return apply_typed_drop(state, src, &prepared);
-        }
+        return handle_drop_typed_generic(state, src, &ty);
     }
-    let ty = resolved;
+    let ty = state.resolve_generic_witness(&ty)?;
     let plan = crate::drop_plan::build(&state.module, &ty).map_err(|message| {
         InterpreterError::InvalidOperand {
             message: format!(
@@ -1517,7 +1514,7 @@ pub(in super::super) fn handle_drop_typed(state: &mut InterpreterState) -> Inter
         }
     })?;
     if matches!(plan, crate::drop_plan::DropPlan::Text) {
-        if let Some(site) = site.filter(|_| closed) {
+        if let Some(site) = site {
             site.link(state, src, Action::Text);
         }
         return drop_typed_text(state, src);
@@ -1526,9 +1523,144 @@ pub(in super::super) fn handle_drop_typed(state: &mut InterpreterState) -> Inter
     let prepared = Prepared { ty, plan, flat };
     if prepared.reusable() {
         let shared = Plans::remember(&mut state.drop_plans, &state.module, prepared);
-        if let Some(site) = site.filter(|_| closed) {
+        if let Some(site) = site {
             site.link(state, src, Action::Destroy(shared.clone()));
         }
+        return apply_typed_drop(state, src, &shared);
+    }
+    apply_typed_drop(state, src, &prepared)
+}
+
+/// Resolve a generic `TypeRef` operand in the current frame without allocating
+/// temporary `TypeRef` vectors on hot concrete-instantiated paths (`T`, `Maybe<T>`,
+/// `List<T>`, `Map<K, V>`), falling back to full witness substitution otherwise.
+fn handle_drop_typed_generic(
+    state: &mut InterpreterState,
+    src: Reg,
+    ty: &crate::types::TypeRef,
+) -> InterpreterResult<DispatchResult> {
+    use super::flat_drop::{Plans, Prepared};
+    use crate::types::TypeRef;
+
+    let frame_arg = |param_id: crate::types::TypeParamId| -> Option<&TypeRef> {
+        let args = state.call_stack.current_generic_witnesses()?;
+        if args.len() as u64 > u64::from(u16::MAX) + 1 {
+            return None;
+        }
+        let function = state
+            .call_stack
+            .current()
+            .and_then(|frame| state.get_function(frame.function))?;
+        if args.len() > function.type_params.len() {
+            args.get(usize::from(param_id.0))
+        } else {
+            function
+                .type_params
+                .iter()
+                .zip(args)
+                .rev()
+                .find_map(|(p, arg)| (p.id == param_id).then_some(arg))
+        }
+    };
+
+    // Fast zero-allocation resolution for `Generic(param)` -> `Concrete(cid)`.
+    if let TypeRef::Generic(param_id) = ty
+        && let Some(TypeRef::Concrete(cid)) = frame_arg(*param_id)
+    {
+        let concrete = TypeRef::Concrete(*cid);
+        if state.config.typed_copy_limits.max_work != 0
+            && crate::drop_plan::has_trivial_cleanup(&concrete)
+        {
+            retire_typed_slot(state, src);
+            return Ok(DispatchResult::Continue);
+        }
+        if *cid == TypeId::TEXT {
+            return drop_typed_text(state, src);
+        }
+        if let Some(prepared) = state
+            .drop_plans
+            .as_deref()
+            .and_then(|p| p.find(&state.module, &concrete))
+        {
+            return apply_typed_drop(state, src, &prepared);
+        }
+    }
+
+    // Fast zero-allocation resolution for `Instantiated { base, args }` whose
+    // arguments are all `Concrete` or `Generic` resolving to `Concrete`.
+    if let TypeRef::Instantiated { base, args } = ty
+        && *base != TypeId::ARRAY
+        && !args.is_empty()
+        && args.len() <= 4
+    {
+        let mut concrete_ids = [TypeId::UNIT; 4];
+        let mut all_concrete = true;
+        for (slot, arg) in concrete_ids.iter_mut().zip(args.iter()) {
+            match arg {
+                TypeRef::Concrete(cid) => *slot = *cid,
+                TypeRef::Generic(pid) => {
+                    if let Some(TypeRef::Concrete(cid)) = frame_arg(*pid) {
+                        *slot = *cid;
+                    } else {
+                        all_concrete = false;
+                        break;
+                    }
+                }
+                _ => {
+                    all_concrete = false;
+                    break;
+                }
+            }
+        }
+        if all_concrete
+            && let Some(prepared) = state
+                .drop_plans
+                .as_deref()
+                .and_then(|p| p.find_instantiated_concrete(&state.module, *base, &concrete_ids[..args.len()]))
+        {
+            return apply_typed_drop(state, src, &prepared);
+        }
+    }
+
+    let resolved = state.resolve_generic_witness(ty)?;
+    // Only a lexical reference bypasses the root charge. A generic
+    // witness still owes the visit even when it resolves to a reference.
+    if state.config.typed_copy_limits.max_work != 0
+        && crate::drop_plan::has_trivial_cleanup(&resolved)
+    {
+        retire_typed_slot(state, src);
+        return Ok(DispatchResult::Continue);
+    }
+    if matches!(resolved, TypeRef::Concrete(TypeId::TEXT)) {
+        return drop_typed_text(state, src);
+    }
+    if let Some(prepared) = state
+        .drop_plans
+        .as_deref()
+        .and_then(|p| p.find(&state.module, &resolved))
+    {
+        return apply_typed_drop(state, src, &prepared);
+    }
+    let plan = crate::drop_plan::build(&state.module, &resolved).map_err(|message| {
+        InterpreterError::InvalidOperand {
+            message: format!(
+                "{message} for {} in {}",
+                state.module.display_type_ref(&resolved),
+                state.call_stack.frame_names(&state.module, 8),
+            ),
+        }
+    })?;
+    if matches!(plan, crate::drop_plan::DropPlan::Text) {
+        return drop_typed_text(state, src);
+    }
+    let flat = super::flat_drop::flat_work(&state.module, &resolved, &plan);
+    let prepared = Prepared {
+        ty: resolved,
+        plan,
+        flat,
+    };
+    if prepared.reusable() {
+        let shared = Plans::remember(&mut state.drop_plans, &state.module, prepared);
         return apply_typed_drop(state, src, &shared);
     }
     apply_typed_drop(state, src, &prepared)
@@ -1600,8 +1732,19 @@ fn apply_typed_drop(
         && let Some(work) = *flat
         && work <= budget
     {
-        let generation = flat_record_generation(state, value, plan)?;
-        return retire_flat_record(state, src, value, generation);
+        let object = flat_owner_object(state, value, plan)?;
+        return retire_flat_record(state, src, value, object);
+    }
+    if matches!(
+        plan,
+        crate::drop_plan::DropPlan::Glue {
+            canonical_list_cleanup: Some(_),
+            ..
+        }
+    ) && let Some(outcome) =
+        super::list_storage::try_fast_drop_canonical_list_root(state, src, value, plan)?
+    {
+        return Ok(outcome);
     }
     validate_typed_drop(state, value, plan)?;
     let fast_canonical_list =
@@ -1630,22 +1773,26 @@ fn apply_typed_drop(
 /// Recheck the live owner and exact extent on every visit. Ignore children
 /// have no cleanup and there is no callback between validation and release,
 /// so no field or address needs to survive retirement.
-fn flat_record_generation(state: &InterpreterState, value: Value, plan: &crate::drop_plan::DropPlan)
-    -> InterpreterResult<u32>
+fn flat_owner_object(state: &InterpreterState, value: Value, plan: &crate::drop_plan::DropPlan)
+    -> InterpreterResult<heap::Object>
 {
     let Some(_) = typed_drop_fields(state, value, plan)? else {
         return Err(InterpreterError::InvalidOperand { message: "missing record owner".into() });
     };
-    // SAFETY: typed_drop_fields just checked this exact allocation and header.
-    Ok(unsafe { (*value.as_ptr::<heap::ObjectHeader>()).generation })
+    let pointer = value.as_ptr::<heap::ObjectHeader>();
+    // SAFETY: typed_drop_fields just verified live heap membership and header validity.
+    unsafe { heap::Object::from_raw(pointer) }
+        .ok_or_else(|| InterpreterError::InvalidOperand { message: "missing record owner".into() })
 }
 
-fn retire_flat_record(state: &mut InterpreterState, src: Reg, value: Value, generation: u32)
+fn retire_flat_record(state: &mut InterpreterState, src: Reg, value: Value, object: heap::Object)
     -> InterpreterResult<DispatchResult>
 {
     let fields = super::memory_collections::Locals::retiring_record(state, src, value);
     retire_typed_slot(state, src);
-    release_drop_owner(state, value, generation)?;
+    // SAFETY: `flat_owner_object` just verified this live allocation and neither
+    // `retiring_record` nor `retire_typed_slot` invokes guest code or frees `object`.
+    unsafe { state.heap.free(object) };
     if let Some(fields) = fields {
         fields.release(state);
     }
@@ -1978,7 +2125,35 @@ pub(super) fn validate_typed_drop(state: &InterpreterState, value: Value, plan: 
     push_drop_work(&mut work, DropWork::Value(value, WorkPlan::Borrowed(plan)), &mut budget)?;
     // Charge even a no-op root before taking this exit.
     if empty_drop(value, plan) { return Ok(()); }
-    let mut cells = verum_common::Set::new();
+    struct SeenAddrs {
+        first: Option<usize>,
+        rest: Option<heap::AddrSet>,
+    }
+    impl SeenAddrs {
+        #[inline]
+        fn new() -> Self {
+            Self { first: None, rest: None }
+        }
+        #[inline]
+        fn insert(&mut self, addr: usize) -> bool {
+            match self.first {
+                None => {
+                    self.first = Some(addr);
+                    true
+                }
+                Some(first) if first == addr => false,
+                Some(first) => {
+                    let set = self.rest.get_or_insert_with(|| {
+                        let mut s = heap::AddrSet::default();
+                        s.insert(first);
+                        s
+                    });
+                    set.insert(addr)
+                }
+            }
+        }
+    }
+    let mut cells = SeenAddrs::new();
     let mut callables = verum_common::Set::new();
     while let Some(DropWork::Value(value, binding)) = work.pop() {
         let plan = binding.plan();

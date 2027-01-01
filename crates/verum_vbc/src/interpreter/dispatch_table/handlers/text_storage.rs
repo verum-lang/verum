@@ -202,11 +202,21 @@ impl CheckedTextBytes {
         if receiver.is_small_string() {
             return Ok(Self::Small(receiver.as_small_string()));
         }
-        let input = super::cbgr_helpers::resolve_receiver_place(state, receiver)?.into_record(state)?;
-        if input.value.is_small_string() {
-            return Ok(Self::Small(input.value.as_small_string()));
-        }
-        let storage = TextStorage::checked(state, input.value)?;
+        let direct = if receiver.is_regular_ptr()
+            && !receiver.is_nil()
+            && (state.cbgr_mutable_ptrs.is_empty()
+                || !state.cbgr_mutable_ptrs.contains(&receiver.as_ptr::<u8>().addr()))
+        {
+            receiver
+        } else {
+            let input = super::cbgr_helpers::resolve_receiver_place(state, receiver)?
+                .into_record(state)?;
+            if input.value.is_small_string() {
+                return Ok(Self::Small(input.value.as_small_string()));
+            }
+            input.value
+        };
+        let storage = TextStorage::checked(state, direct)?;
         storage.read_extent(state)?;
         Ok(Self::Heap {
             ptr: storage.data,
@@ -823,15 +833,15 @@ pub(crate) struct TextStorage {
 }
 
 impl TextStorage {
+    #[inline]
     pub fn checked(state: &InterpreterState, value: Value) -> InterpreterResult<Self> {
         if !value.is_regular_ptr() || value.is_nil() {
             return Err(invalid("Text requires a live record allocation"));
         }
         let pointer = value.as_ptr::<heap::ObjectHeader>();
-        let backing = state.heap.backing_view(pointer.cast());
-        if backing.owner != Some(pointer.cast()) {
+        let Some(backing) = state.heap.exact_backing(pointer.cast()) else {
             return Err(invalid("Text requires a live record allocation"));
-        }
+        };
         // SAFETY: exact live allocation membership precedes all reads.
         let header = unsafe { &*pointer };
         if !header.is_valid() || header.type_id != TypeId::TEXT
@@ -843,13 +853,47 @@ impl TextStorage {
         // SAFETY: the entire three-slot record is in the live allocation.
         let (data, len, capacity) = unsafe {
             let fields = pointer.cast::<u8>().add(heap::OBJECT_HEADER_SIZE).cast::<Value>();
-            let natural = |value: Value| value.try_as_i64()
-                .and_then(|value| usize::try_from(value).ok())
-                .ok_or_else(|| invalid("Text length and capacity must be nonnegative Int values"));
-            let len = natural(fields.add(1).read_unaligned())?;
-            let capacity = natural(fields.add(2).read_unaligned())?;
-            let (data, _) = heap::text_record_payload(pointer.cast())
-                .ok_or_else(|| invalid("Text requires its byte-buffer codec"))?;
+            let f0 = fields.read_unaligned();
+            let f1 = fields.add(1).read_unaligned();
+            let f2 = fields.add(2).read_unaligned();
+            let (len, capacity) = if f1.is_inline_int() && f2.is_inline_int() {
+                let l = super::arith_helpers::inline_int_i64(f1);
+                let c = super::arith_helpers::inline_int_i64(f2);
+                if l < 0 || c < 0 {
+                    return Err(invalid(
+                        "Text length and capacity must be nonnegative Int values",
+                    ));
+                }
+                (l as usize, c as usize)
+            } else {
+                let natural = |value: Value| {
+                    value
+                        .try_as_i64()
+                        .and_then(|value| usize::try_from(value).ok())
+                        .ok_or_else(|| {
+                            invalid("Text length and capacity must be nonnegative Int values")
+                        })
+                };
+                let l = natural(f1)?;
+                let c = natural(f2)?;
+                if !f1.is_int() {
+                    return Err(invalid("Text requires its byte-buffer codec"));
+                }
+                (l, c)
+            };
+            let data: *const u8 = if f0.is_regular_ptr() {
+                f0.as_ptr::<u8>() as *const u8
+            } else if f0.is_nil() {
+                std::ptr::null()
+            } else if f0.is_ptr() {
+                f0.as_ptr::<u8>() as *const u8
+            } else if f0.is_inline_int() {
+                super::arith_helpers::inline_int_i64(f0) as usize as *const u8
+            } else if f0.is_int() {
+                f0.as_i64() as usize as *const u8
+            } else {
+                f0.to_bits() as *const u8
+            };
             (data, len, capacity)
         };
         if capacity != 0 && len > capacity {

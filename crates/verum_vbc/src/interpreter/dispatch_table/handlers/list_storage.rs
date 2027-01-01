@@ -767,27 +767,27 @@ impl PendingBuffer {
     }
 }
 
-/// True when a `DropPlan::Glue` targeting the verified pure canonical
-/// `core.collections.list.List.drop` can safely retire its leaf elements
-/// (`Ignore` or `Text`) and exclusive backing directly without running
-/// Tier-0 bytecode.
+/// Returns `Some(private_buffer)` when a `DropPlan::Glue` targeting the
+/// verified pure canonical `core.collections.list.List.drop` can safely retire
+/// its leaf elements (`Ignore` or `Text`) and exclusive backing directly
+/// without running Tier-0 bytecode.
 ///
-/// Always declines when execution is metered, traced, cancellable, deadline-
-/// bounded, autodiff-recording, exceeds `budget`, carries a detach/reader
-/// loan, or lacks an exclusively releasable backing.
-pub(super) fn canonical_list_fast_drop_eligible(
+/// Always returns `None` when execution is metered, traced, cancellable,
+/// deadline-bounded, autodiff-recording, exceeds `budget`, carries a
+/// detach/reader loan, or lacks an exclusively releasable backing.
+fn canonical_list_fast_drop_private_buffer(
     state: &InterpreterState,
     plan: &crate::drop_plan::DropPlan,
     value: Value,
     list: &OwnedElements<'_, '_>,
     budget: usize,
-) -> bool {
+) -> Option<Option<heap::Object>> {
     let crate::drop_plan::DropPlan::Glue {
         canonical_list_cleanup: Some(cleanup),
         ..
     } = plan
     else {
-        return false;
+        return None;
     };
     if state.config.count_instructions
         || state.config.trace_enabled
@@ -801,7 +801,7 @@ pub(super) fn canonical_list_fast_drop_eligible(
         || state.scalar_recording.is_some()
         || state.hessian_input.is_some()
     {
-        return false;
+        return None;
     }
     let is_scalar = matches!(cleanup, crate::drop_plan::CanonicalListCleanup::Ignore);
     let element_matches = if is_scalar {
@@ -810,10 +810,10 @@ pub(super) fn canonical_list_fast_drop_eligible(
         matches!(&*list.element, crate::drop_plan::DropPlan::Text)
     };
     if !element_matches {
-        return false;
+        return None;
     }
     if super::memory_collections::Locals::detach_requires_glue(state, value, is_scalar) {
-        return false;
+        return None;
     }
     let count = if is_scalar { 0 } else { list.len };
     if state.config.max_instructions != 0 {
@@ -823,17 +823,167 @@ pub(super) fn canonical_list_fast_drop_eligible(
             .checked_add(conservative_steps)
             .is_some_and(|end| end <= state.config.max_instructions)
         {
-            return false;
+            return None;
         }
     }
     if !count.checked_add(1).is_some_and(|need| need <= budget) {
-        return false;
+        return None;
     }
-    list.storage.data.is_null()
-        || private_list_buffer(state, &list.storage).is_some()
-        || state
-            .cbgr_bridge_extents
-            .contains_key(&(list.storage.data as usize))
+    if list.storage.data.is_null() {
+        return Some(None);
+    }
+    if let Some(buf) = private_list_buffer(state, &list.storage) {
+        return Some(Some(buf));
+    }
+    if state
+        .cbgr_bridge_extents
+        .contains_key(&(list.storage.data as usize))
+    {
+        return Some(None);
+    }
+    None
+}
+
+/// True when a `DropPlan::Glue` targeting the verified pure canonical
+/// `core.collections.list.List.drop` can safely retire its leaf elements
+/// (`Ignore` or `Text`) and exclusive backing directly without running
+/// Tier-0 bytecode.
+pub(super) fn canonical_list_fast_drop_eligible(
+    state: &InterpreterState,
+    plan: &crate::drop_plan::DropPlan,
+    value: Value,
+    list: &OwnedElements<'_, '_>,
+    budget: usize,
+) -> bool {
+    canonical_list_fast_drop_private_buffer(state, plan, value, list, budget).is_some()
+}
+
+/// Single-pass failure-atomic root destruction for a verified pure canonical
+/// `List<Scalar>` or `List<Text>` (`DropPlan::Glue` with
+/// `canonical_list_cleanup`).
+///
+/// Resolves `OwnedElements` and `private_list_buffer` once, validates every
+/// element in exact reverse order (returning `Err` before any mutation on
+/// corruption, or `Ok(None)` to fall back to the general engine when
+/// ineligible, tight on budget, or containing aliased non-literal `Text`
+/// pointers), then atomically detaches the descriptor, retires `src`, frees
+/// the backing buffer, destroys staged `TextStorage` handles without a second
+/// `TextStorage::checked` pass, frees the `List` header, preserves any pending
+/// exception, and runs `Locals::after_cleanup`.
+pub(super) fn try_fast_drop_canonical_list_root(
+    state: &mut InterpreterState,
+    src: crate::instruction::Reg,
+    value: Value,
+    plan: &crate::drop_plan::DropPlan,
+) -> InterpreterResult<Option<DispatchResult>> {
+    let crate::drop_plan::DropPlan::Glue {
+        canonical_list_cleanup: Some(cleanup),
+        ..
+    } = plan
+    else {
+        return Ok(None);
+    };
+    let Some(budget_after_root) = state.config.typed_copy_limits.max_work.checked_sub(1) else {
+        return Ok(None);
+    };
+    let (owner_fields, backing_addr, backing_is_null, private_buf, staged) = {
+        let Ok(Some(list)) = OwnedElements::resolve(state, value, plan) else {
+            return Ok(None);
+        };
+        let Some(private_buf) =
+            canonical_list_fast_drop_private_buffer(state, plan, value, &list, budget_after_root)
+        else {
+            return Ok(None);
+        };
+        let mut staged = smallvec::SmallVec::<[super::text_storage::TextStorage; 8]>::new();
+        if matches!(cleanup, crate::drop_plan::CanonicalListCleanup::Text) {
+            let mut seen_large: Option<heap::AddrSet> = None;
+            for word in list.values().rev() {
+                if word.is_unit() || word.is_small_string() {
+                    continue;
+                }
+                let ts = super::text_storage::TextStorage::checked(state, word)?;
+                ts.validate_release(state)?;
+                // Module literals are immutable and never freed on drop;
+                // validating them suffices and repeated literal entries are valid.
+                if ts
+                    .object
+                    .header()
+                    .flags
+                    .contains(heap::ObjectFlags::MODULE_LITERAL)
+                {
+                    continue;
+                }
+                let ptr_addr = ts.object.as_ptr().addr();
+                let duplicate = if let Some(seen) = seen_large.as_mut() {
+                    !seen.insert(ptr_addr)
+                } else if staged.len() < 16 {
+                    staged.iter().any(|prev| prev.object.as_ptr().addr() == ptr_addr)
+                } else {
+                    let mut set = heap::AddrSet::default();
+                    for prev in &staged {
+                        set.insert(prev.object.as_ptr().addr());
+                    }
+                    let dup = !set.insert(ptr_addr);
+                    seen_large = Some(set);
+                    dup
+                };
+                if duplicate {
+                    // Aliased non-literal heap Text pointers inside one list
+                    // fall back to the general engine so exact error reporting
+                    // runs with zero mutations committed here.
+                    return Ok(None);
+                }
+                staged.try_reserve(1).map_err(|_| InterpreterError::InvalidOperand {
+                    message: "cannot allocate typed destruction workspace".into(),
+                })?;
+                staged.push(ts);
+            }
+        }
+        (
+            list.owner,
+            list.storage.data as usize,
+            list.storage.data.is_null(),
+            private_buf,
+            staged,
+        )
+    };
+
+    let owner_ptr = value.as_ptr::<heap::ObjectHeader>();
+    let owner_addr = owner_ptr.addr();
+    // SAFETY: `OwnedElements::resolve` verified live membership of `owner_ptr`.
+    let owner_obj = unsafe { heap::Object::from_raw(owner_ptr) }
+        .expect("checked live list owner");
+    // SAFETY: all fallible validation and staging succeeded above; no guest
+    // code runs between detachment, slot retirement, and deallocation.
+    unsafe {
+        owner_fields.write_unaligned(Value::from_i64(0));
+        owner_fields.add(1).write_unaligned(Value::from_i64(0));
+        owner_fields
+            .add(2)
+            .write_unaligned(Value::from_ptr(std::ptr::null_mut::<()>()));
+    }
+    state.heap.revoke_projections(owner_addr);
+    super::cbgr::retire_typed_slot(state, src);
+    if let Some(buffer) = private_buf {
+        // SAFETY: exclusive producer-bound buffer detached from its sole descriptor.
+        unsafe { state.heap.free(buffer) };
+    } else if !backing_is_null && state.cbgr_bridge_extents.contains_key(&backing_addr) {
+        super::ffi_extended::cbgr_user_deallocate(state, backing_addr as i64);
+    }
+    for ts in staged {
+        ts.destroy_validated(state)?;
+    }
+    // SAFETY: all elements and backing have been detached and released.
+    unsafe { state.heap.free(owner_obj) };
+    super::memory_collections::Locals::retire_fast_dropped_list(state, owner_addr);
+    if state.current_exception.is_some() {
+        let original = state.current_exception.take();
+        super::exceptions::discard_unread_panic(state)?;
+        state.current_exception = original;
+    }
+    super::memory_collections::Locals::after_cleanup(state);
+    Ok(Some(DispatchResult::Continue))
 }
 
 /// Read-only pre-check used by `apply_typed_drop` to decide whether a root
