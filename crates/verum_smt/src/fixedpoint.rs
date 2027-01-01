@@ -189,6 +189,15 @@ pub struct FixedPointEngine {
     start_time: Instant,
 }
 
+fn require_active_context(ctx: &Context) -> Result<(), Text> {
+    if ctx != &Context::thread_local() {
+        return Err(Text::from(
+            "Fixedpoint engine requires the active Z3 context",
+        ));
+    }
+    Ok(())
+}
+
 impl FixedPointEngine {
     /// Create new fixed-point engine
     ///
@@ -201,11 +210,7 @@ impl FixedPointEngine {
     /// let engine = FixedPointEngine::new(ctx).expect("Failed to create engine");
     /// ```
     pub fn new(ctx: Context) -> Result<Self, Text> {
-        if ctx != Context::thread_local() {
-            return Err(Text::from(
-                "Fixedpoint engine requires the active Z3 context",
-            ));
-        }
+        require_active_context(&ctx)?;
         let fp = Fixedpoint::new();
 
         Ok(Self {
@@ -1223,47 +1228,31 @@ pub fn validate_solution(
 
 // ==================== Inductive Datatype Support ====================
 
-/// Builder for inductive datatypes with refinements
+/// An inductive measure needs checked constructor and recursion equations.
+/// An uninterpreted sort cannot provide them. Keep the context boundary,
+/// but do not manufacture an engine, relation or rule for unsupported input.
 pub struct InductiveDatatypeBuilder {
-    engine: FixedPointEngine,
+    _context: Context,
 }
 
 impl InductiveDatatypeBuilder {
     pub fn new(ctx: Context) -> Result<Self, Text> {
-        let engine = FixedPointEngine::new(ctx)?;
-        Ok(Self { engine })
+        require_active_context(&ctx)?;
+        Ok(Self { _context: ctx })
     }
 
-    /// Define list datatype with size predicate
+    /// Unsupported until list constructors and the size equations are checked.
     pub fn define_list_with_size(&mut self) -> Result<(), Text> {
-        let list_sort = Sort::uninterpreted(Symbol::String("List".to_string()));
-        let int_sort = Sort::int();
-
-        let size_pred = RecursivePredicate {
-            vars: Default::default(),
-            name: Text::from("list_size"),
-            params: List::from(vec![list_sort, int_sort]),
-            body: PredicateBody::Base(Bool::from_bool(true)),
-            well_founded: true,
-        };
-
-        self.engine.register_predicate(size_pred)
+        Err(Text::from(
+            "unsupported_inductive_measure: list_size requires checked nil and cons equations",
+        ))
     }
 
-    /// Define tree datatype with height predicate
+    /// Unsupported until tree constructors and the height equations are checked.
     pub fn define_tree_with_height(&mut self) -> Result<(), Text> {
-        let tree_sort = Sort::uninterpreted(Symbol::String("Tree".to_string()));
-        let int_sort = Sort::int();
-
-        let height_pred = RecursivePredicate {
-            vars: Default::default(),
-            name: Text::from("tree_height"),
-            params: List::from(vec![tree_sort, int_sort]),
-            body: PredicateBody::Base(Bool::from_bool(true)),
-            well_founded: true,
-        };
-
-        self.engine.register_predicate(height_pred)
+        Err(Text::from(
+            "unsupported_inductive_measure: tree_height requires checked leaf and node equations",
+        ))
     }
 }
 

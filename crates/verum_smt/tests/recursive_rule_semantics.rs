@@ -1,8 +1,8 @@
 //! Semantic controls for recursive Horn rules, not construction-only smoke tests.
 use verum_common::{List, Text};
 use verum_smt::fixedpoint::{
-    Atom, DatalogSolver, FixedPointEngine, PredicateBody, PredicateCase, RecursiveCall,
-    RecursivePredicate,
+    Atom, DatalogSolver, FixedPointEngine, InductiveDatatypeBuilder, PredicateBody, PredicateCase,
+    RecursiveCall, RecursivePredicate,
 };
 use z3::{
     Context, FuncDecl, Params, SatResult, Sort,
@@ -151,6 +151,39 @@ fn boolean_constants_are_not_relation_definitions() {
     );
     assert_eq!(engine.get_statistics().num_rules, 0);
     assert_eq!(engine.get_statistics().num_predicates, 0);
+}
+
+#[test]
+fn missing_inductive_measures_report_unsupported_on_every_request() {
+    let mut builder = InductiveDatatypeBuilder::new(Context::thread_local()).unwrap();
+    // Repeated and interleaved requests must not leave a partial registration
+    // or report malformed caller rules in place of a missing capability.
+    for _ in 0..2 {
+        let list = builder.define_list_with_size().unwrap_err();
+        let tree = builder.define_tree_with_height().unwrap_err();
+        assert!(
+            list.as_str()
+                .starts_with("unsupported_inductive_measure: list_size ")
+        );
+        assert!(
+            tree.as_str()
+                .starts_with("unsupported_inductive_measure: tree_height ")
+        );
+    }
+}
+
+#[test]
+fn measure_names_remain_ordinary_relations_for_explicit_horn_clauses() {
+    let mut engine = engine();
+    for label in ["list_size", "tree_height"] {
+        let malformed = predicate(label, PredicateBody::Base(Bool::from_bool(true)));
+        let error = engine.register_predicate(malformed).unwrap_err();
+        assert!(!error.as_str().starts_with("unsupported_inductive_measure:"));
+        engine
+            .register_predicate(predicate(label, PredicateBody::Base(atom(label))))
+            .unwrap();
+        assert_eq!(engine.query(&atom(label)).unwrap(), SatResult::Sat);
+    }
 }
 
 #[test]
