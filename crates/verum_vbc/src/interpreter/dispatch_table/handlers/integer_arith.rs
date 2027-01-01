@@ -3,7 +3,6 @@
 use super::super::super::error::{InterpreterError, InterpreterResult};
 use super::super::super::state::InterpreterState;
 use super::super::DispatchResult;
-use super::super::format_value_for_print;
 use super::arith_helpers::{fast_as_f64, inline_int_i64, resolve_arith_value};
 use super::bytecode_io::*;
 use crate::value::Value;
@@ -125,17 +124,7 @@ pub(in super::super) fn handle_addi(
         || super::string_helpers::is_heap_string(&val_a)
         || super::string_helpers::is_heap_string(&val_b)
     {
-        let a_str = format_value_for_print(state, val_a);
-        let b_str = format_value_for_print(state, val_b);
-        let concat = format!("{}{}", a_str, b_str);
-        let result = if let Some(small) = Value::from_small_string(&concat) {
-            small
-        } else {
-            // Canonical heap Text record (ARCH-P5 final leg).
-            let obj = state.heap.alloc_text(concat.as_bytes())?;
-            state.record_allocation();
-            Value::from_ptr(obj.as_ptr() as *mut u8)
-        };
+        let result = super::string_ops::concat_values(state, val_a, val_b)?;
         state.set_reg(dst, result);
     } else if val_a.is_ptr()
         && super::object_dispatch::try_push_operator_method_frame(

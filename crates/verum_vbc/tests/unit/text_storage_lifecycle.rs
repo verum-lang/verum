@@ -459,6 +459,38 @@ fn display_revalidates_the_borrow_and_backing_before_allocating() {
 }
 
 #[test]
+fn erased_text_addition_owns_its_result_and_checks_borrowed_inputs() {
+    use super::super::ffi_extended::cbgr_user_invalidate;
+    use crate::{Instruction, Reg, instruction::{BinaryGenericOp, BinaryIntOp}};
+
+    let (dst, a, b) = (Reg(0), Reg(0), Reg(1));
+    for op in [
+        Instruction::BinaryI { op: BinaryIntOp::Add, dst, a, b },
+        Instruction::BinaryG { op: BinaryGenericOp::Add, dst, a, b, protocol_id: 0 },
+    ] {
+        let (mut vm, id) = string_vm(op);
+        let prefix = Value::from_small_string("docs/").unwrap();
+        let part = owned(&mut vm, b"long\0part", 16);
+        let out = vm.execute_function_with_args(id, &[prefix, part]).unwrap();
+        TextStorage::checked(&vm.state, part).unwrap().destroy(&mut vm.state).unwrap();
+        assert_eq!(CheckedTextBytes::resolve(&vm.state, out).unwrap().as_slice(), b"docs/long\0part");
+        TextStorage::checked(&vm.state, out).unwrap().destroy(&mut vm.state).unwrap();
+
+        let mixed = vm.execute_function_with_args(id, &[prefix, Value::from_i64(2)]).unwrap();
+        assert_eq!(mixed.as_small_string().as_bytes(), b"docs/2");
+        let blocked = owned(&mut vm, b"blocked", 7);
+        let storage = TextStorage::checked(&vm.state, blocked).unwrap();
+        assert!(cbgr_user_invalidate(&mut vm.state, storage.data as i64).is_some());
+        let before = vm.state.heap.stats().total_allocs;
+        let err = vm.execute_function_with_args(id, &[prefix, blocked]).unwrap_err();
+        assert!(matches!(err, InterpreterError::CbgrViolation { .. }));
+        assert_eq!(vm.state.get_reg(dst).to_bits(), prefix.to_bits());
+        assert_eq!(vm.state.heap.stats().total_allocs, before);
+        storage.destroy(&mut vm.state).unwrap();
+    }
+}
+
+#[test]
 fn concat_wire_formats_fallback_operands_independently_before_overwriting_input() {
     let (mut vm, id) = concat_vm();
     let a = owned(&mut vm, &[0xc3], 1);

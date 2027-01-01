@@ -5,6 +5,7 @@ use super::super::super::state::InterpreterState;
 use super::super::DispatchResult;
 use super::super::format_value_for_print;
 use super::bytecode_io::*;
+use crate::value::Value;
 
 // ============================================================================
 // String Operations
@@ -40,16 +41,24 @@ pub(in super::super) fn handle_concat(
     let a_value = state.get_reg(a_reg);
     let b_value = state.get_reg(b_reg);
 
-    let result = match super::text_storage::concat_direct(state, a_value, b_value)? {
-        Some(value) => value,
-        None => {
-            let a = format_value_for_print(state, a_value);
-            let b = format_value_for_print(state, b_value);
-            super::text_storage::concat_strings(state, &a, &b)?
-        }
-    };
+    let result = concat_values(state, a_value, b_value)?;
     state.set_reg(dst, result);
     Ok(DispatchResult::Continue)
+}
+
+/// Concat and the text arms of erased addition share one ownership
+/// boundary. Validate both direct operands before any display fallback.
+pub(super) fn concat_values(
+    state: &mut InterpreterState,
+    left: Value,
+    right: Value,
+) -> InterpreterResult<Value> {
+    if let Some(result) = super::text_storage::concat_direct(state, left, right)? {
+        return Ok(result);
+    }
+    let a = format_value_for_print(state, left);
+    let b = format_value_for_print(state, right);
+    super::text_storage::concat_strings(state, &a, &b)
 }
 
 /// CharToStr (0xCB) - Convert Char to string.

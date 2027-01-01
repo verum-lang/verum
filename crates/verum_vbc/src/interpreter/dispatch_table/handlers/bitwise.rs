@@ -3,7 +3,6 @@
 use super::super::super::error::{InterpreterError, InterpreterResult};
 use super::super::super::state::InterpreterState;
 use super::super::DispatchResult;
-use super::super::format_value_for_print;
 use super::arith_helpers::{arith_operand, inline_int_i64, resolve_arith_value};
 use super::bytecode_io::*;
 use super::integer_arith::{i128_result_signed, is_i128_op};
@@ -42,18 +41,7 @@ pub(in super::super) fn handle_addg(
             && !val_b.is_int()
             && !val_b.is_float())
     {
-        // String concatenation: convert both to strings and concat
-        let a_str = format_value_for_print(state, val_a);
-        let b_str = format_value_for_print(state, val_b);
-        let concat = format!("{}{}", a_str, b_str);
-        if let Some(small) = Value::from_small_string(&concat) {
-            small
-        } else {
-            // Canonical heap Text record (ARCH-P5 final leg).
-            let obj = state.heap.alloc_text(concat.as_bytes())?;
-            state.record_allocation();
-            Value::from_ptr(obj.as_ptr() as *mut u8)
-        }
+        super::string_ops::concat_values(state, val_a, val_b)?
     } else if is_i128_op(val_a, val_b) {
         // 128-bit arm (T0272): full-width generic add.
         Value::from_i128_raw_signed(
