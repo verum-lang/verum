@@ -697,22 +697,65 @@ pub(super) fn emit_borrowed_group(
     readers: &[super::borrowed_run::Reader],
     window: super::borrowed_run::ReaderWindow,
 ) -> Result<List<u8>, JitCompileError> {
+    emit_reader_chain(readers, window, None)
+}
+
+/// The first child commits independently. Scratch above the common window
+/// holds phase, raw A, remaining fuel A, raw B and then the typed SSA lanes.
+#[cfg(any(test, target_arch = "aarch64"))]
+pub(super) fn emit_reader_pair(
+    readers: &[super::borrowed_run::Reader],
+    window: super::borrowed_run::ReaderWindow,
+    gate: &super::borrowed_run::PairGate,
+) -> Result<List<u8>, JitCompileError> {
+    if readers.len() != 2 || readers.iter().any(|r| r.view_start != 0) {
+        return Err(invalid_reader_gate());
+    }
+    emit_reader_chain(readers, window, Some(gate))
+}
+
+#[cfg(any(test, target_arch = "aarch64"))]
+fn invalid_reader_gate() -> JitCompileError {
+    JitCompileError::Rejected(super::verify::JitRejectReason::UnsupportedInstruction {
+        pc: 0,
+        detail: "invalid linked reader gate".into(),
+    })
+}
+
+#[cfg(any(test, target_arch = "aarch64"))]
+fn emit_reader_chain(
+    readers: &[super::borrowed_run::Reader],
+    window: super::borrowed_run::ReaderWindow,
+    gate: verum_common::Maybe<&super::borrowed_run::PairGate>,
+) -> Result<List<u8>, JitCompileError> {
     let mut asm = AArch64Assembler::new();
-    asm.emit_stp_pre(X29, X30, SP, -48);
+    let suffix = gate.is_some_and(|g| g.suffix);
+    let frame = if suffix { 64 } else { 48 };
+    asm.emit_stp_pre(X29, X30, SP, -frame);
     asm.emit_add_x_sp_imm(X29, 0);
     asm.emit_stp_off(X19, X20, SP, 16);
     asm.emit_stp_off(X21, X22, SP, 32);
+    if suffix {
+        // The seventh argument belongs to the wrapper. Neither reader
+        // receives it, and A can freely clobber the incoming X6.
+        asm.emit_str_x(X6, SP, 6); // [sp, #48]
+    }
     asm.emit_mov_reg(X19, X0);
     asm.emit_mov_reg(X20, X1);
     asm.emit_mov_reg(X21, X4);
     asm.emit_mov_reg(X22, X3);
     let mut stops = List::new();
+    let width = window.registers() as u16;
+    if gate.is_some() {
+        asm.emit_str_x(31, X19, width); // phase zero even on reused scratch
+    }
     for (index, reader) in readers.iter().enumerate() {
         // The sole view parameter is represented by a zero register.
         asm.emit_str_x(31, X19, 0);
         asm.emit_mov_reg(X0, X19);
         asm.emit_mov_reg(X1, X20);
-        asm.emit_add_imm(X2, X19, (window.registers() as u32 + index as u32) * 8);
+        let result = if gate.is_some() { 1 + 2 * index } else { index };
+        asm.emit_add_imm(X2, X19, (u32::from(width) + result as u32) * 8);
         asm.emit_mov_reg(X3, X22);
         asm.emit_add_imm(X4, X21, u32::from(reader.view_start) * 16);
         asm.emit_movz_x(X5, 0, 0);
@@ -720,16 +763,19 @@ pub(super) fn emit_borrowed_group(
         asm.emit_mov_i64(X12, reader.entry_ptr as i64);
         asm.emit_blr(X12);
         if index + 1 != readers.len() {
-            stops.push(asm.pos());
+            stops.push((asm.pos(), PatchKind::ChildFailed));
             asm.emit(0);
+            if let Some(gate) = gate {
+                emit_reader_gate(&mut asm, width, gate, &mut stops)?;
+            }
         }
     }
-    for stop in stops {
-        asm.patch_branch(stop, asm.pos(), &PatchKind::ChildFailed)?;
+    for (stop, kind) in stops {
+        asm.patch_branch(stop, asm.pos(), &kind)?;
     }
     asm.emit_ldp_off(X21, X22, SP, 32);
     asm.emit_ldp_off(X19, X20, SP, 16);
-    asm.emit_ldp_post(X29, X30, SP, 48);
+    asm.emit_ldp_post(X29, X30, SP, frame);
     asm.emit_ret();
     let mut code = List::with_capacity(asm.byte_pos()? as usize);
     for &word in &asm.words {
@@ -737,6 +783,108 @@ pub(super) fn emit_borrowed_group(
     }
     Ok(code)
 }
+
+// The linker checks types, predecessor indices and total scratch width.
+// W0 still holds A's normal status on every early exit. No live VM storage
+// is changed here. Even a late B fault preserves all words above its frame.
+#[cfg(any(test, target_arch = "aarch64"))]
+fn emit_reader_gate(
+    asm: &mut AArch64Assembler,
+    width: u16,
+    gate: &super::borrowed_run::PairGate,
+    stops: &mut List<(usize, PatchKind)>,
+) -> Result<(), JitCompileError> {
+    use super::borrowed_run::GateOp;
+    use crate::instruction::Opcode;
+
+    let lane = |id: u8| width + 4 + u16::from(id);
+    let mut ordered = |asm: &mut AArch64Assembler, reg| {
+        asm.emit_fcmp_d(reg, reg);
+        stops.push((asm.pos(), PatchKind::BCond(0x6))); // VS iff unordered
+        asm.emit(0);
+    };
+    asm.emit_ldr_x(X9, X20, 0);
+    asm.emit_str_x(X9, X19, width + 2);
+    asm.emit_movz_x(X9, 1, 0);
+    asm.emit_str_x(X9, X19, width);
+    asm.emit_ldr_d(D19, X19, width + 1);
+    ordered(asm, D19);
+    for (i, &op) in gate.ops.iter().enumerate() {
+        let dst = width + 4 + i as u16;
+        match op {
+            GateOp::Input => asm.emit_str_d(D19, X19, dst),
+            GateOp::Unit => asm.emit_str_x(31, X19, dst),
+            GateOp::Float(bits) => {
+                asm.emit_load_f64_bits(D0, bits, X9);
+                if f64::from_bits(bits).is_nan() {
+                    ordered(asm, D0);
+                }
+                asm.emit_str_d(D0, X19, dst);
+            }
+            GateOp::Binary(op, a, b) => {
+                asm.emit_ldr_d(D0, X19, lane(a));
+                asm.emit_ldr_d(D1, X19, lane(b));
+                match op {
+                    Opcode::AddF => asm.emit_fadd_d(D0, D0, D1),
+                    Opcode::SubF => asm.emit_fsub_d(D0, D0, D1),
+                    Opcode::MulF => asm.emit_fmul_d(D0, D0, D1),
+                    _ => return Err(invalid_reader_gate()),
+                }
+                ordered(asm, D0);
+                asm.emit_str_d(D0, X19, dst);
+            }
+            GateOp::Unary(op, a) => {
+                asm.emit_ldr_d(D0, X19, lane(a));
+                match op {
+                    UnaryFloatOp::Abs => asm.emit_fabs_d(D0, D0),
+                    UnaryFloatOp::Neg => asm.emit_fneg_d(D0, D0),
+                    _ => return Err(invalid_reader_gate()),
+                }
+                // Abs and Neg only change the sign of an ordered input.
+                asm.emit_str_d(D0, X19, dst);
+            }
+            GateOp::Compare(op, a, b) => {
+                asm.emit_ldr_d(D0, X19, lane(a));
+                asm.emit_ldr_d(D1, X19, lane(b));
+                asm.emit_fcmp_d(D0, D1);
+                asm.emit_cset_x(X9, fcmp_to_cond(op));
+                asm.emit_str_x(X9, X19, dst);
+            }
+        }
+    }
+    asm.emit_ldr_x(X9, X19, lane(gate.test));
+    let skip = if gate.required {
+        PatchKind::Cbz(X9)
+    } else {
+        PatchKind::Cbnz(X9)
+    };
+    stops.push((asm.pos(), skip));
+    asm.emit(0);
+    if gate.suffix {
+        // The predicate selected B. An unavailable suffix leaves its Ref
+        // unpaid, with A and the complete edge available for publication.
+        asm.emit_movz_x(X9, 3, 0);
+        asm.emit_str_x(X9, X19, width);
+        asm.emit_ldr_x(X0, SP, 6);
+        let resolve: unsafe extern "C" fn(*mut core::ffi::c_void) -> u32 =
+            super::borrowed_run::resolve_suffix;
+        asm.emit_mov_i64(X12, resolve as *const () as usize as i64);
+        asm.emit_blr(X12);
+        asm.emit(0x7100_041f); // cmp w0, #1 (the high half of X0 is unspecified)
+        asm.emit_movz_x(X0, 0, 0); // normal return, preserving NZCV
+        stops.push((asm.pos(), PatchKind::BCond(COND_NE)));
+        asm.emit(0);
+    }
+    asm.emit_mov_i64(X9, super::NATIVE_FUEL as i64);
+    asm.emit_str_x(X9, X20, 0);
+    asm.emit_movz_x(X9, 2, 0);
+    asm.emit_str_x(X9, X19, width);
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "../../tests/interpreter/paired_arm.rs"]
+mod paired_arm;
 
 /// Emit exact signed 64-bit constant division (`is_mod == false`) or remainder
 /// (`is_mod == true`) for `d` satisfying `can_strength_reduce_div_const(d)`.

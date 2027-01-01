@@ -8,6 +8,9 @@ use super::{
 };
 use crate::interpreter::dispatch_table::handlers::{can_commit_readers, data_movement};
 
+#[cfg(target_arch = "aarch64")]
+mod native;
+
 pub(crate) struct ReaderEdge {
     plan: Plan,
     drops: List<Retirement>,
@@ -181,6 +184,17 @@ impl ReaderEdge {
         receiver: Reg,
         reference: Value,
     ) -> Maybe<()> {
+        self.commit_values(state, caller, receiver, reference, None)
+    }
+
+    pub(crate) fn commit_values(
+        &self,
+        state: &mut InterpreterState,
+        caller: FunctionId,
+        receiver: Reg,
+        reference: Value,
+        _words: Maybe<&[i64]>,
+    ) -> Maybe<()> {
         let count = state.global_instruction_count;
         let branch = count.checked_add(u64::from(self.plan.steps))?;
         let due = branch.checked_add(u64::from(self.steps))?;
@@ -199,7 +213,11 @@ impl ReaderEdge {
         let assignments = self
             .checked_arm(|writes| can_commit_readers(state, caller, receiver, writes, reference))?;
         let mut values = [Value::unit(); VALUES];
-        self.plan.evaluate(state, &mut values, None, 0, None)?;
+        match _words {
+            #[cfg(target_arch = "aarch64")]
+            Some(words) => self.read_native(state, words, &mut values)?,
+            _ => self.plan.evaluate(state, &mut values, None, 0, None)?,
+        }
         let condition = values[usize::from(self.test)];
         if !condition.is_bool() || condition.as_bool() != self.required {
             return None;

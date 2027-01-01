@@ -203,7 +203,7 @@ type JitEntryFn = unsafe extern "C" fn(
     deopt_pc: *mut u32,
     views: *mut JitArrayView,
     retired: *mut u64,
-    ctx: *mut runtime_bridge::JitRuntimeContext,
+    ctx: *mut core::ffi::c_void,
 ) -> u32;
 
 fn emit_host_region(
@@ -2235,6 +2235,8 @@ impl WindowExit {
 /// A runtime call can move storage and must refresh the very table in the ABI.
 enum NativeViews<'a> {
     Fixed(&'a [JitArrayView]),
+    #[cfg(target_arch = "aarch64")]
+    Reader(&'a mut borrowed_run::Suffix<'a>),
     Refreshable(&'a mut runtime_bridge::JitRuntimeContext),
 }
 
@@ -2335,9 +2337,11 @@ fn run_native_window(
             };
             (ptr, std::ptr::null_mut())
         }
+        #[cfg(target_arch = "aarch64")]
+        NativeViews::Reader(ctx) => (ctx.table(), std::ptr::from_mut(ctx).cast()),
         NativeViews::Refreshable(ctx) => {
             ctx.retired_ptr = retired_ptr;
-            (ctx.views, std::ptr::from_mut(ctx))
+            (ctx.views, std::ptr::from_mut(ctx).cast::<core::ffi::c_void>())
         }
     };
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]

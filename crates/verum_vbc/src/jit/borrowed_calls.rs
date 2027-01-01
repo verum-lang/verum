@@ -450,7 +450,13 @@ impl Body {
     // pair can become complete. Neither native descriptor can be replaced
     // without discarding the whole image-local Body.
     #[cold]
-    fn link_edge(&mut self, module: &VbcModule, caller: FunctionId, next: u16) {
+    fn link_edge(
+        &mut self,
+        module: &VbcModule,
+        caller: FunctionId,
+        next: u16,
+        arena: &mut super::ExecCodeArena,
+    ) {
         let i = usize::from(next);
         let Some([a, b]) = self.groups.as_mut_slice().get_mut(i.saturating_sub(1)..=i) else {
             return;
@@ -470,7 +476,7 @@ impl Body {
             Some(Ready::Native { pc, group: second }),
         ) = (a.ready.as_deref_mut(), b.ready.as_deref())
         {
-            first.link_edge(module, caller, second, (*pc, next));
+            first.link_edge(module, caller, second, (*pc, next), arena);
         } else {
             return;
         }
@@ -482,10 +488,8 @@ impl Body {
             let [prev, next] = &mut self.groups.as_mut_slice()[end - 1..=end] else {
                 break;
             };
-            let (
-                Some(Ready::Native { group: left, .. }),
-                Some(Ready::Native { group: right, .. }),
-            ) = (prev.ready.as_deref_mut(), next.ready.as_deref())
+            let (Some(Ready::Native { group: left, .. }), Some(Ready::Native { group: right, .. })) =
+                (prev.ready.as_deref_mut(), next.ready.as_deref())
             else {
                 break;
             };
@@ -647,7 +651,7 @@ impl JitCache {
         caller: FunctionId,
         pc: u32,
         next: Ready,
-    ) -> Option<(&mut Body, u16)> {
+    ) -> Option<(&mut Body, u16, &mut super::ExecCodeArena)> {
         let body = self.borrowed_plans.get_mut(&caller)?.as_deref_mut()?;
         let &index = body.by_pc.get(&pc)?;
         let head = body.groups.get_mut(usize::from(index))?;
@@ -660,7 +664,7 @@ impl JitCache {
             return None;
         }
         *plan = next;
-        Some((body, index))
+        Some((body, index, &mut self.arena))
     }
 
     pub(crate) fn defer_borrowed_group(&mut self, caller: FunctionId, pc: u32, call_pc: u32) {
@@ -700,10 +704,11 @@ impl JitCache {
         pc: u32,
         group: super::borrowed_run::Group,
     ) -> Option<u16> {
-        let (body, index) = self.update_borrowed_plan(caller, pc, Ready::Native { pc, group })?;
-        body.link_edge(module, caller, index);
+        let (body, index, arena) =
+            self.update_borrowed_plan(caller, pc, Ready::Native { pc, group })?;
+        body.link_edge(module, caller, index, arena);
         if let Some(next) = index.checked_add(1) {
-            body.link_edge(module, caller, next);
+            body.link_edge(module, caller, next, arena);
         }
         Some(index)
     }

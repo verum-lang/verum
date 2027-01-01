@@ -15,6 +15,13 @@ use super::{
 use crate::interpreter::dispatch_table::handlers;
 use crate::value::{MAX_SMALL_INT, MIN_SMALL_INT};
 
+#[cfg(any(test, target_arch = "aarch64"))]
+mod pair;
+#[cfg(any(test, target_arch = "aarch64"))]
+pub(crate) use pair::{GateOp, PairGate};
+#[cfg(any(test, target_arch = "aarch64"))]
+pub(super) use pair::{Suffix, resolve_suffix};
+
 pub(super) const MAX_READERS: usize = 16;
 const MAX_VIEWS: usize = MAX_JIT_VIEWS * MAX_READERS;
 const _: () = assert!((STACK_REG_WINDOW + MAX_READERS) * 8 < 4096 && MAX_VIEWS * 16 < 4096);
@@ -228,6 +235,8 @@ pub(super) struct Group {
     // 0 = shared loan, 1.. = one-based result in native order.
     writes: List<(Reg, u8)>,
     edge: Option<verum_common::Heap<handlers::ReaderEdge>>,
+    #[cfg(target_arch = "aarch64")]
+    paired: Option<pair::Paired>,
     #[cfg(test)]
     pub(super) transfer_attempts: std::sync::atomic::AtomicU64,
 }
@@ -279,6 +288,8 @@ impl JitCache {
             results: List::new(),
             writes: List::new(),
             edge: None,
+            #[cfg(target_arch = "aarch64")]
+            paired: None,
             #[cfg(test)]
             transfer_attempts: Default::default(),
         };
@@ -503,6 +514,7 @@ impl Group {
         caller: FunctionId,
         next: &Self,
         boundary: (u32, u16),
+        _arena: &mut super::ExecCodeArena,
     ) {
         if self.loans == 1
             && self.results.len() == 1
@@ -519,6 +531,10 @@ impl Group {
                 &self.writes,
                 boundary,
             );
+            #[cfg(target_arch = "aarch64")]
+            {
+                self.paired = pair::Paired::link(_arena, module, self, next);
+            }
         }
     }
 
@@ -528,6 +544,12 @@ impl Group {
             return false;
         }
         let before = (self.scratch_words, self.scratch_views);
+        // Pair scratch may already cover a newly installed wider reader.
+        // Account for its growth here so earlier entries also see that reader.
+        #[cfg(target_arch = "aarch64")]
+        if let Some(pair) = &self.paired {
+            self.scratch_words = self.scratch_words.max(pair.words as u16);
+        }
         self.scratch_words = self.scratch_words.max(next.scratch_words);
         self.scratch_views = self.scratch_views.max(next.scratch_views);
         before != (self.scratch_words, self.scratch_views)
@@ -541,10 +563,26 @@ impl Group {
         inputs: &ReaderInputs,
         ref_charged: bool,
     ) -> Option<Admission> {
+        self.admit_from(
+            state,
+            caller,
+            inputs,
+            ref_charged,
+            state.global_instruction_count,
+        )
+    }
+
+    #[inline]
+    fn admit_from(
+        &self,
+        state: &InterpreterState,
+        caller: FunctionId,
+        inputs: &ReaderInputs,
+        ref_charged: bool,
+        count: u64,
+    ) -> Option<Admission> {
         let operations = self.operations.checked_sub(u32::from(ref_charged))?;
-        let charged = state
-            .global_instruction_count
-            .checked_add(u64::from(operations))?;
+        let charged = count.checked_add(u64::from(operations))?;
         if self.frames > inputs.frames
             || self.room > inputs.registers
             || super::needs_exact_counter(charged)
@@ -603,22 +641,35 @@ impl Group {
         let len = self.window.slots(self.results.len());
         let width = usize::from(self.scratch_words);
         let scratch = words[..width].write_copy_of_slice(&[0; LIMIT][..width]);
-        if !self.invoke_window(
-            state,
-            caller,
-            &first,
-            &views[..slots],
-            &mut scratch[..len],
-            returned,
-        )? {
+        #[allow(unused_mut)]
+        let mut current = self;
+        #[cfg(target_arch = "aarch64")]
+        if let Some(pair) = &self.paired {
+            match pair.invoke(
+                self, body, state, caller, &inputs, &first, views, scratch, returned,
+            )? {
+                pair::Attempt::Separate => {}
+                pair::Attempt::Resume(progress) => return Ok(progress),
+                pair::Attempt::Completed(next) => current = next,
+            }
+        }
+        if *returned == 0
+            && !self.invoke_window(
+                state,
+                caller,
+                &first,
+                &views[..slots],
+                &mut scratch[..len],
+                returned,
+            )?
+        {
             return Ok(false);
         }
         // Only forward edges between installed unary readers can be
         // linked. Respect the same bound as a fused group, with no commit
         // of the trailing edge once the last window has completed.
         let base = state.reg_base();
-        let mut current = self;
-        for _ in 1..MAX_READERS {
+        for _ in *returned as usize..MAX_READERS {
             let Some(edge) = current.edge.as_deref() else {
                 break;
             };
@@ -644,8 +695,10 @@ impl Group {
             // debug cross-check against fresh resolution if the edge
             // language or its allowed side effects change in the future.
             debug_assert_eq!(next.receiver, self.receiver);
-            debug_assert!(handlers::borrowed_receiver(state, next.receiver)
-                .is_some_and(|loan| inputs.loan.same_binding(&loan)));
+            debug_assert!(
+                handlers::borrowed_receiver(state, next.receiver)
+                    .is_some_and(|loan| inputs.loan.same_binding(&loan))
+            );
             let Some(admission) = next.admit(state, caller, &inputs, false) else {
                 break;
             };
@@ -697,8 +750,6 @@ impl Group {
         window: &mut [i64],
         returned: &mut u64,
     ) -> InterpreterResult<bool> {
-        let reference = admission.reference;
-        let charged = admission.charged;
         debug_assert_eq!(window.len(), self.window.slots(self.results.len()));
         let exit = run_native_window(
             self.entry,
@@ -707,8 +758,23 @@ impl Group {
             NATIVE_FUEL,
             &mut 0,
         )?;
+        Ok(self.publish_window(state, _caller, admission, window, returned, exit))
+    }
+
+    #[inline]
+    fn publish_window(
+        &self,
+        state: &mut InterpreterState,
+        _caller: FunctionId,
+        admission: &Admission,
+        window: &[i64],
+        returned: &mut u64,
+        exit: super::WindowExit,
+    ) -> bool {
+        let reference = admission.reference;
+        let charged = admission.charged;
         if exit.status != STATUS_NORMAL_RETURN {
-            return Ok(false);
+            return false;
         }
         // A unary entry returns directly, including both sides of a linked
         // edge. Only a multi-result group needs an atomic staging array.
@@ -716,7 +782,7 @@ impl Group {
         let mut group;
         let values: &[Value] = if let [rep] = self.results.as_slice() {
             let Some(result) = scalar_result(*rep, exit.value) else {
-                return Ok(false);
+                return false;
             };
             single = [reference, result];
             &single
@@ -726,7 +792,7 @@ impl Group {
             let results = &window[self.window.registers()..];
             for (i, (&rep, &raw)) in self.results.iter().zip(results).enumerate() {
                 let Some(value) = scalar_result(rep, raw) else {
-                    return Ok(false);
+                    return false;
                 };
                 group[i + 1] = value;
             }
@@ -760,7 +826,7 @@ impl Group {
                 "jit_shared_readers",
             );
         }
-        Ok(true)
+        true
     }
 }
 
