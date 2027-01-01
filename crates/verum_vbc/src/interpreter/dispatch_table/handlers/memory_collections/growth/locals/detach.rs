@@ -271,6 +271,11 @@ impl LastBuffer {
         let pointer = Value::from_bits(u64::from_ne_bytes(
             head.data_slice()[16..24].try_into().ok()?,
         ));
+        self.bind(pointer)
+    }
+
+    #[inline]
+    fn bind(self, pointer: Value) -> Maybe<Grant> {
         if !pointer.is_regular_ptr() || pointer.as_ptr::<u8>().addr() != self.buffer.address {
             return None;
         }
@@ -565,6 +570,14 @@ impl Grant {
     fn intact(&self, state: &InterpreterState) -> Maybe<Object> {
         let data = self.pointer.as_ptr::<u8>().wrapping_add(OBJECT_HEADER_SIZE);
         let buf = self.buffer.live(state, data, self.capacity)?;
+        self.check_access(state, &buf)?;
+        Some(buf)
+    }
+
+    // The backing has already passed exact allocation and exclusivity checks
+    // in this immutable inspection. Revalidate after any guest operation.
+    fn check_access(&self, state: &InterpreterState, buf: &Object) -> Maybe<()> {
+        let data = buf.data_ptr();
         if self.split_drop.is_some()
             && (!buf.header().flags.contains(crate::interpreter::heap::ObjectFlags::HAS_REFS)
                 || state.heap.has_projections(self.owner.address))
@@ -594,7 +607,7 @@ impl Grant {
         {
             return None;
         }
-        Some(buf)
+        Some(())
     }
 
     fn checked_buffer(&self, state: &InterpreterState, v: Value, count: usize) -> Maybe<Object> {
@@ -1426,13 +1439,30 @@ impl Locals {
             return None;
         }
 
-        // No guest operation intervened after publication. Check the exact
-        // header addresses before reading either descriptor. No raw alias
-        // or byte extent alone can confer ownership.
-        let owner = state
-            .heap
-            .get_object(value.as_ptr::<u8>().wrapping_add(OBJECT_HEADER_SIZE))?;
-        if owner.type_id() != crate::TypeId::LIST || owner.size() as usize != 3 * size_of::<Value>() {
+        let grant = Self::split_grant(state, caller, root, value, slots, binding, resume)?;
+        state.transient.local_lists.detach.reserve(grant)
+    }
+
+    // Capture both identities in one immutable inspection of the fresh
+    // split. There is no prior generation to revalidate until the next
+    // use, which still goes through Grant::checked_buffer.
+    fn split_grant(
+        state: &InterpreterState,
+        caller: FunctionId,
+        root: Reg,
+        value: Value,
+        slots: DetachedSlots,
+        binding: Reg,
+        resume: u32,
+    ) -> Maybe<Grant> {
+        let owner = Allocation::unique_plain(
+            state,
+            value.as_ptr::<u8>().wrapping_add(OBJECT_HEADER_SIZE),
+            3 * size_of::<Value>(),
+        )?;
+        if owner.type_id() != crate::TypeId::LIST
+            || owner.as_ptr().addr() != value.as_ptr::<u8>().addr()
+        {
             return None;
         }
         let mut fields = owner.data_slice().chunks_exact(8);
@@ -1447,12 +1477,12 @@ impl Locals {
         if count == 0 || count != capacity || !pointer.is_regular_ptr() {
             return None;
         }
-        let backing = state
-            .heap
-            .get_object(pointer.as_ptr::<u8>().wrapping_add(OBJECT_HEADER_SIZE))?;
-        if backing.type_id() != crate::TypeId::UNIT
-            || backing.size() as usize != count.checked_mul(size_of::<Value>())?
-        {
+        let backing = Allocation::unique_plain(
+            state,
+            pointer.as_ptr::<u8>().wrapping_add(OBJECT_HEADER_SIZE),
+            count.checked_mul(size_of::<Value>())?,
+        )?;
+        if backing.type_id() != crate::TypeId::UNIT {
             return None;
         }
         let last = LastBuffer {
@@ -1464,13 +1494,12 @@ impl Locals {
             buffer: Allocation::issued(&backing),
             capacity,
             count,
-            exports: None,
+            exports: Some(state.heap.projection_export_stamp()?),
         };
-        let mut g = last.transfer(state, value)?;
+        let mut g = last.bind(pointer)?;
         g.split_drop = Some((binding, resume, slot_generation(state, 0, binding)?));
-        g.exports = Some(state.heap.projection_export_stamp()?);
-        g.checked_buffer(state, value, g.count)?;
-        state.transient.local_lists.detach.reserve(g)
+        g.check_access(state, &backing)?;
+        Some(g)
     }
 
     pub(super) fn park_buffer(

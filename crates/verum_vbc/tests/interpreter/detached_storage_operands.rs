@@ -322,6 +322,59 @@ fn a_checked_buffer_is_exact_and_cannot_outlive_its_inspection() {
 }
 
 #[test]
+fn split_issuance_and_revalidation_both_require_unique_unaliased_storage() {
+    use super::{DetachedSlots, FunctionId, InterpreterState, Locals, Reg, Value, VbcModule};
+    use crate::interpreter::dispatch_table::handlers::text_storage;
+    use crate::value::Capabilities;
+
+    let mut state = InterpreterState::new(VbcModule::new("split_issue".into()).into());
+    let (caller, root, binding) = (FunctionId(0), Reg(1), Reg(2));
+    state.call_stack.push_frame(caller, 3, 0, Reg(0)).unwrap();
+    state.registers.push_frame(3);
+    let value = text_storage::split_checked(
+        &mut state,
+        Value::from_small_string("a//z").unwrap(),
+        Value::from_small_string("/").unwrap(),
+    )
+    .unwrap();
+    state.set_reg(root, value);
+    // Supply only the static slot proof. Exercise the actual split producer,
+    // the allocation ledger, then a later immutable inspection of the grant.
+    let mut slots = DetachedSlots::from_table(0b110, root).unwrap();
+    slots.requires_entry = true;
+    let issue = |s: &InterpreterState| Locals::split_grant(s, caller, root, value, slots, binding, 7);
+    let grant = issue(&state).unwrap();
+    assert_eq!(grant.count, 3);
+    let inspect = |s: &InterpreterState| grant.checked_buffer(s, value, 3);
+    let backing = inspect(&state).unwrap();
+    let data = backing.data_ptr().addr();
+    let owner = state
+        .heap
+        .get_object(value.as_ptr::<u8>().wrapping_add(super::OBJECT_HEADER_SIZE))
+        .unwrap();
+    let owner_addr = owner.as_ptr().addr();
+    let unchanged = state.heap.stats().total_frees;
+    for mut object in [owner, backing] {
+        // SAFETY: this test exclusively owns both live headers. No borrowed
+        // header crosses either change, and neither allocation is released.
+        unsafe { object.header_mut() }.incref();
+        assert!(issue(&state).is_none() && inspect(&state).is_none());
+        // SAFETY: restore the sole reference after the immutable inspections.
+        assert!(!unsafe { object.header_mut() }.decref());
+        assert!(issue(&state).is_some() && inspect(&state).is_some());
+    }
+    state.cbgr_mutable_ptrs.insert(data + size_of::<Value>());
+    assert!(issue(&state).is_none() && inspect(&state).is_none());
+    state.cbgr_mutable_ptrs.remove(&(data + size_of::<Value>()));
+    state
+        .heap
+        .project_object_field(owner_addr, 0, Capabilities::READ_ONLY)
+        .unwrap();
+    assert!(issue(&state).is_none() && inspect(&state).is_none());
+    assert_eq!(state.heap.stats().total_frees, unchanged);
+}
+
+#[test]
 fn last_reader_only_shared_views_and_no_physical_exports() {
     use crate::{
         TypeId, Value,
