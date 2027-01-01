@@ -3192,9 +3192,9 @@ pub(in super::super) fn handle_map_contains(
 /// * Containers copy their SPINE — the header slots plus a fresh
 ///   backing array (T0499). Copying only the header would leave two
 ///   lists writing into one store.
-/// * `Text` and other immutable values return themselves. Sharing
-///   what cannot be written is unobservable, and a copy would be
-///   pure allocation.
+/// * A heap `Text` copy owns its descriptor and initialized bytes.
+///   Either owner can be retired by `DropTyped`. Small strings already
+///   carry their bytes in the value.
 /// * A pointer that is not a tracked heap object — a raw buffer from
 ///   `alloc`, a CBGR cell — returns itself. Its bytes are not an
 ///   `ObjectHeader`, so reading one there would fabricate an object
@@ -3325,9 +3325,11 @@ pub(crate) fn value_copy(
         return Ok(value);
     }
 
-    // Immutable values: sharing them is unobservable.
+    // Use the same checked storage, copy budget and allocation journal as CloneTyped.
     if type_id == TypeId::TEXT {
-        return Ok(value);
+        return super::copy_typed::copy_declared(
+            state, value, &crate::TypeRef::Concrete(TypeId::TEXT),
+        );
     }
 
     let slot_size = std::mem::size_of::<Value>();

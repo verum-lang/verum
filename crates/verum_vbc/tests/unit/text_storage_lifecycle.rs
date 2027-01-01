@@ -231,6 +231,67 @@ fn assert_storage(vm: &Interpreter, owner: Value, expected: &[u8], capacity: usi
 }
 
 #[test]
+fn text_clones_retain_independent_owners_across_typed_drops() {
+    use crate::{
+        FunctionDescriptor, FunctionId, Instruction as I, Reg, TypeRef, bytecode::encode_instruction,
+    };
+
+    let text = TypeRef::Concrete(TypeId::TEXT);
+    for op in [
+        I::Clone { dst: Reg(2), src: Reg(1) },
+        I::CloneTyped { dst: Reg(2), src: Reg(1), type_ref: text.clone() },
+    ] {
+        let mut module = VbcModule::new("text_copy".into());
+        let mut entry = FunctionDescriptor::new(module.intern_string("rotate"));
+        entry.id = FunctionId(0);
+        entry.register_count = 3;
+        entry.return_type = text.clone();
+        for instruction in [
+            op,
+            I::DropTyped { src: Reg(0), type_ref: text.clone() },
+            I::Ret { value: Reg(2) },
+        ] {
+            encode_instruction(&instruction, &mut module.bytecode);
+        }
+        entry.bytecode_length = module.bytecode.len() as u32;
+        let id = module.add_function(entry);
+        module.header.function_table_count = 1;
+        let mut vm = Interpreter::new(module.into());
+        let baseline = (vm.state.heap.object_count(), vm.state.heap.allocated());
+        let bytes = "independent\0文本".as_bytes();
+        let tiny = Value::from_small_string("x").unwrap();
+        let mut previous = tiny;
+        let mut current = owned(&mut vm, bytes, 64);
+        let mut stable_bytes = None;
+        for round in 0..32 {
+            // Keep the source and its copy live together until the next call.
+            let copy = vm.execute_function_with_args(id, &[previous, current]).unwrap();
+            assert_ne!(copy.to_bits(), current.to_bits());
+            let source = TextStorage::checked(&vm.state, current).unwrap();
+            let result = TextStorage::checked(&vm.state, copy).unwrap();
+            assert_ne!(result.data, source.data);
+            assert!(result.object.header().flags.contains(heap::ObjectFlags::TEXT_INLINE));
+            assert_storage(&vm, current, bytes, if round == 0 { 64 } else { bytes.len() });
+            assert_storage(&vm, copy, bytes, bytes.len());
+            assert_eq!(vm.state.heap.object_count(), baseline.0 + 2);
+            // The initial CBGR buffer retires on the second call.
+            if round > 0 {
+                assert!(vm.state.cbgr_bridge_extents.is_empty());
+                let live = vm.state.heap.allocated();
+                assert_eq!(*stable_bytes.get_or_insert(live), live);
+            }
+            (previous, current) = (current, copy);
+        }
+        for owner in [previous, current] {
+            let immediate = vm.execute_function_with_args(id, &[owner, tiny]).unwrap();
+            assert_eq!(immediate.to_bits(), tiny.to_bits());
+        }
+        assert_eq!((vm.state.heap.object_count(), vm.state.heap.allocated()), baseline);
+        assert!(vm.state.cbgr_bridge_extents.is_empty());
+    }
+}
+
+#[test]
 fn direct_concat_preserves_bytes_and_owns_its_result() {
     for (left, right) in [
         ("", ""),
