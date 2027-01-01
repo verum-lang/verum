@@ -45,6 +45,7 @@ pub mod paid_embedding_slots;
 pub mod paid_embedding_transfer;
 pub mod paid_exposure;
 pub mod paid_lifecycle;
+pub mod paid_orientation_agreement;
 pub mod paid_prefix;
 pub mod paid_prior;
 pub mod paid_provenance;
