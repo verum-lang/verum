@@ -478,6 +478,79 @@ pub(crate) fn decode_map_probe(
     Ok((registers, slot_size, hash_offset))
 }
 
+/// Decode `MemSubOpcode::MapProbeKey` (0x3D, VBC 2.167):
+/// `[dst, entries, cap, start_probed, target_hash, key, slot_size: u8, hash_offset: u8, key_offset: u8, key_type: TypeRef]`.
+pub(crate) fn decode_map_probe_key(
+    bytes: &[u8],
+    mut cursor: usize,
+    mut visit: impl FnMut(Reg),
+) -> Result<([Reg; 6], usize, usize, usize, crate::types::TypeRef), MapProbeError> {
+    let mut registers = [Reg(0); 6];
+    for register in &mut registers {
+        let start = cursor;
+        *register = canonical_register(bytes, &mut cursor, "MapProbeKey")
+            .map_err(|error| MapProbeError::Register { start, error })?;
+        visit(*register);
+    }
+    if bytes.len().saturating_sub(cursor) < 4 {
+        return Err(MapProbeError::Immediates { start: cursor });
+    }
+    let slot_size = usize::from(bytes[cursor]);
+    let hash_offset = usize::from(bytes[cursor + 1]);
+    let key_offset = usize::from(bytes[cursor + 2]);
+    cursor += 3;
+    if slot_size < 16
+        || slot_size % 8 != 0
+        || hash_offset % 8 != 0
+        || hash_offset + 8 > slot_size
+        || key_offset % 8 != 0
+        || key_offset + 8 > slot_size
+        || hash_offset == key_offset
+    {
+        return Err(MapProbeError::Layout(format!(
+            "MapProbeKey invalid slot layout: slot_size={slot_size} hash_offset={hash_offset} key_offset={key_offset}"
+        ).into()));
+    }
+    let ty_start = cursor;
+    let key_type = crate::bytecode::decode_type_ref(bytes, &mut cursor)
+        .map_err(|error| MapProbeError::Register { start: ty_start, error })?;
+    if cursor != bytes.len() {
+        return Err(MapProbeError::Immediates { start: cursor });
+    }
+    Ok((registers, slot_size, hash_offset, key_offset, key_type))
+}
+
+/// Decode `MemSubOpcode::MapReadValue` (0x3E) or `MapReplaceValue` (0x3F) (VBC 2.167):
+/// `[reg_0..reg_N, slot_size: u8, value_offset: u8]`.
+pub(crate) fn decode_map_slot_value<const N: usize>(
+    bytes: &[u8],
+    mut cursor: usize,
+    op_name: &'static str,
+    mut visit: impl FnMut(Reg),
+) -> Result<([Reg; N], usize, usize), MapProbeError> {
+    let mut registers = [Reg(0); N];
+    for register in &mut registers {
+        let start = cursor;
+        *register = canonical_register(bytes, &mut cursor, op_name)
+            .map_err(|error| MapProbeError::Register { start, error })?;
+        visit(*register);
+    }
+    let &[slot_size, value_offset] = &bytes[cursor..] else {
+        return Err(MapProbeError::Immediates { start: cursor });
+    };
+    let (slot_size, value_offset) = (usize::from(slot_size), usize::from(value_offset));
+    if slot_size < 8
+        || slot_size % 8 != 0
+        || value_offset % 8 != 0
+        || value_offset + 8 > slot_size
+    {
+        return Err(MapProbeError::Layout(format!(
+            "{op_name} invalid slot layout: slot_size={slot_size} value_offset={value_offset}"
+        ).into()));
+    }
+    Ok((registers, slot_size, value_offset))
+}
+
 /// Decode the canonical destination and source of an arithmetic conversion.
 /// The caller supplies just the operand envelope and owns its immediate suffix.
 pub fn decode_conversion_registers(bytes: &[u8]) -> VbcResult<(Reg, Reg, &[u8])> {

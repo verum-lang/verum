@@ -493,12 +493,18 @@ implement<K: Hash + Eq, V> Map<K, V> {
     public fn get(&self, key: K) -> Maybe<V> {
         let raw_hash: Int = key.hash_value() & Int.MAX;
         let hash: Int = if raw_hash == EMPTY { 1 } else { raw_hash };
-        match self.find_index(&key, hash) {
-            Maybe.Some(index) => {
-                let slot = unsafe { &*((self.entries as *const Slot<K, V>).offset(index)) };
-                Maybe.Some(slot.value)
-            }
-            Maybe.None => Maybe.None,
+        let probed: Int = @intrinsic("map_storage_probe_key", self, 0, hash, &key);
+        let index: Int = if probed >= 0 {
+            probed
+        } else if probed == -1 {
+            -1
+        } else {
+            self.find_index_from(&key, hash, -(probed + 2))
+        };
+        if index >= 0 {
+            Maybe.Some(unsafe { @intrinsic("map_storage_read_value", self, index) })
+        } else {
+            Maybe.None
         }
     }
 
@@ -606,7 +612,15 @@ implement<K: Hash + Eq, V> Map<K, V> {
     public fn insert(@noescape &mut self, key: K, value: V) -> Maybe<V> {
         let raw_hash: Int = key.hash_value() & Int.MAX;
         let hash: Int = if raw_hash == EMPTY { 1 } else { raw_hash };
-        if let Maybe.Some(index) = self.find_index(&key, hash) {
+        let probed: Int = @intrinsic("map_storage_probe_key", self, 0, hash, &key);
+        let index: Int = if probed >= 0 {
+            probed
+        } else if probed == -1 {
+            -1
+        } else {
+            self.find_index_from(&key, hash, -(probed + 2))
+        };
+        if index >= 0 {
             return Maybe.Some(unsafe { @intrinsic("map_storage_replace_value", self, index, value) });
         }
         self.ensure_capacity();
@@ -1739,6 +1753,21 @@ implement<K: Hash + Eq, V> Map<K, V> {
         Result.Ok(())
     }
 
+    fn find_index_from(&self, @noescape key: &K, hash: Int, start_probed: Int) -> Int {
+        if self.cap == 0 { return -1; }
+        let mask: Int = self.cap - 1;
+        let start: Int = hash & mask;
+        let mut probed: Int = start_probed;
+        loop {
+            let hit: Int = @intrinsic("map_storage_probe_hash", self, probed, hash);
+            if hit < 0 { return -1; }
+            let index: Int = (start + hit) & mask;
+            let slot = unsafe { &*((self.entries as *const Slot<K, V>).offset(index)) };
+            if slot.key.eq(key) { return index; }
+            probed = hit + 1;
+        }
+    }
+
     // A tombstone does not end a collision chain. Reusing one can also
     // shorten a live entry's probe distance, so only an empty slot ends lookup.
     fn find_index(&self, @noescape key: &K, hash: Int) -> Maybe<Int> {
@@ -1752,7 +1781,7 @@ implement<K: Hash + Eq, V> Map<K, V> {
             let hit: Int = @intrinsic("map_storage_probe_hash", self, probed, hash);
             if hit < 0 { return Maybe.None; }
             let index: Int = (start + hit) & mask;
-            let slot = unsafe { &*((self.entries as *const Slot<K, V>).offset(index)) };
+            let slot = unsafe { &*self.slot_address(index) };
             if slot.key.eq(key) { return Maybe.Some(index); }
             probed = hit + 1;
         }
@@ -1795,7 +1824,15 @@ implement<K: Hash + Eq, V> Map<K, V> {
     }
 
     fn insert_internal(@noescape &mut self, key: K, value: V, hash: Int) -> Maybe<V> {
-        if let Maybe.Some(index) = self.find_index(&key, hash) {
+        let probed: Int = @intrinsic("map_storage_probe_key", self, 0, hash, &key);
+        let index: Int = if probed >= 0 {
+            probed
+        } else if probed == -1 {
+            -1
+        } else {
+            self.find_index_from(&key, hash, -(probed + 2))
+        };
+        if index >= 0 {
             return Maybe.Some(unsafe { @intrinsic("map_storage_replace_value", self, index, value) });
         }
         self.ensure_capacity();

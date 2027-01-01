@@ -5347,6 +5347,16 @@ pub enum MemSubOpcode {
     /// Checked bulk scalar fill of an empty Value-slot List
     /// (list, value, count) -> Unit (T6610).
     ListFill = 0x3C,
+    /// Checked Map probe with direct built-in key equality (Text/Int/Bool/Char)
+    /// and fallback candidate probe distance `-(probed + 2)` for user `Eq`
+    /// (dst, entries, cap, start_probed, target_hash, key, slot_size: u8, hash_offset: u8, key_offset: u8, key_type: TypeRef) -> Int (T6999).
+    MapProbeKey = 0x3D,
+    /// Checked direct read of a trivial Value word from a canonical Map bucket
+    /// (dst, entries, cap, index, slot_size: u8, value_offset: u8) -> V (T6999).
+    MapReadValue = 0x3E,
+    /// Checked direct in-place exchange of a canonical Map bucket's value field
+    /// (dst, entries, cap, index, new_value, slot_size: u8, value_offset: u8) -> V (T6999).
+    MapReplaceValue = 0x3F,
     // -- Static-mut cells (0x40-0x4F), carried over from
     //    SystemSubOpcode 0x52 / 0x6A.
     /// Address of a static-mut cell (dst, static-id operands).
@@ -5429,6 +5439,9 @@ impl MemSubOpcode {
             0x3A => Some(Self::ListStorageTransfer),
             0x3B => Some(Self::MapProbeHash),
             0x3C => Some(Self::ListFill),
+            0x3D => Some(Self::MapProbeKey),
+            0x3E => Some(Self::MapReadValue),
+            0x3F => Some(Self::MapReplaceValue),
             0x40 => Some(Self::StaticMutAddr),
             0x41 => Some(Self::StaticMutAddrSized),
             _ => None,
@@ -14700,6 +14713,10 @@ impl Instruction {
                         let ([dst, ..], _, _) = crate::encoding::decode_map_probe(operands, 0, |_| {}).ok()?;
                         (dst, crate::types::TypeId::INT)
                     }
+                    MemSubOpcode::MapProbeKey => {
+                        let ([dst, ..], _, _, _, _) = crate::encoding::decode_map_probe_key(operands, 0, |_| {}).ok()?;
+                        (dst, crate::types::TypeId::INT)
+                    }
                     _ => return None,
                 }
             }
@@ -18445,6 +18462,9 @@ mod tests {
         assert_eq!(MemSubOpcode::from_byte(0x3A), Some(MemSubOpcode::ListStorageTransfer));
         assert_eq!(MemSubOpcode::from_byte(0x3B), Some(MemSubOpcode::MapProbeHash));
         assert_eq!(MemSubOpcode::from_byte(0x3C), Some(MemSubOpcode::ListFill));
+        assert_eq!(MemSubOpcode::from_byte(0x3D), Some(MemSubOpcode::MapProbeKey));
+        assert_eq!(MemSubOpcode::from_byte(0x3E), Some(MemSubOpcode::MapReadValue));
+        assert_eq!(MemSubOpcode::from_byte(0x3F), Some(MemSubOpcode::MapReplaceValue));
         assert_wire_layout(
             MemSubOpcode::from_byte,
             MemSubOpcode::to_byte,

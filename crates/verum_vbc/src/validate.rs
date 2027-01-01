@@ -1904,6 +1904,90 @@ impl<'a> Validator<'a> {
                         }
                         return;
                     }
+                    Some(MemSubOpcode::MapProbeKey) => {
+                        if self.module.header.version_minor < crate::format::MAP_DIRECT_OPS_VERSION {
+                            self.errors.push(VbcError::InvalidInstructionEncoding {
+                                offset: instr_start,
+                                reason: format!(
+                                    "MapProbeKey requires VBC minor {} or newer",
+                                    crate::format::MAP_DIRECT_OPS_VERSION
+                                ),
+                            });
+                        }
+                        use crate::encoding::{MapProbeError, decode_map_probe_key};
+                        if let Err(error) = decode_map_probe_key(operands, 0, |reg| {
+                            self.check_reg(reg, max_reg, &func_name);
+                        }) {
+                            self.errors.push(match error {
+                                MapProbeError::Register { error, .. } => error,
+                                MapProbeError::Immediates { .. } => VbcError::InvalidInstructionEncoding {
+                                    offset: instr_start,
+                                    reason: "MapProbeKey requires 6 registers, [slot_size, hash_offset, key_offset], and a TypeRef".into(),
+                                },
+                                MapProbeError::Layout(reason) => VbcError::InvalidInstructionEncoding {
+                                    offset: instr_start,
+                                    reason: reason.into_string(),
+                                },
+                            });
+                        }
+                        return;
+                    }
+                    Some(MemSubOpcode::MapReadValue) => {
+                        if self.module.header.version_minor < crate::format::MAP_DIRECT_OPS_VERSION {
+                            self.errors.push(VbcError::InvalidInstructionEncoding {
+                                offset: instr_start,
+                                reason: format!(
+                                    "MapReadValue requires VBC minor {} or newer",
+                                    crate::format::MAP_DIRECT_OPS_VERSION
+                                ),
+                            });
+                        }
+                        use crate::encoding::{MapProbeError, decode_map_slot_value};
+                        if let Err(error) = decode_map_slot_value::<4>(operands, 0, "MapReadValue", |reg| {
+                            self.check_reg(reg, max_reg, &func_name);
+                        }) {
+                            self.errors.push(match error {
+                                MapProbeError::Register { error, .. } => error,
+                                MapProbeError::Immediates { .. } => VbcError::InvalidInstructionEncoding {
+                                    offset: instr_start,
+                                    reason: "MapReadValue requires 4 registers and [slot_size, value_offset] immediates".into(),
+                                },
+                                MapProbeError::Layout(reason) => VbcError::InvalidInstructionEncoding {
+                                    offset: instr_start,
+                                    reason: reason.into_string(),
+                                },
+                            });
+                        }
+                        return;
+                    }
+                    Some(MemSubOpcode::MapReplaceValue) => {
+                        if self.module.header.version_minor < crate::format::MAP_DIRECT_OPS_VERSION {
+                            self.errors.push(VbcError::InvalidInstructionEncoding {
+                                offset: instr_start,
+                                reason: format!(
+                                    "MapReplaceValue requires VBC minor {} or newer",
+                                    crate::format::MAP_DIRECT_OPS_VERSION
+                                ),
+                            });
+                        }
+                        use crate::encoding::{MapProbeError, decode_map_slot_value};
+                        if let Err(error) = decode_map_slot_value::<5>(operands, 0, "MapReplaceValue", |reg| {
+                            self.check_reg(reg, max_reg, &func_name);
+                        }) {
+                            self.errors.push(match error {
+                                MapProbeError::Register { error, .. } => error,
+                                MapProbeError::Immediates { .. } => VbcError::InvalidInstructionEncoding {
+                                    offset: instr_start,
+                                    reason: "MapReplaceValue requires 5 registers and [slot_size, value_offset] immediates".into(),
+                                },
+                                MapProbeError::Layout(reason) => VbcError::InvalidInstructionEncoding {
+                                    offset: instr_start,
+                                    reason: reason.into_string(),
+                                },
+                            });
+                        }
+                        return;
+                    }
                     Some(_) => None,
                     None => {
                         self.errors.push(VbcError::InvalidInstructionEncoding {

@@ -260,12 +260,16 @@ pub const VERSION_MAJOR: u16 = 2;
 /// VBC 2.164 adds checked Text split and FxHash operations (`TextExtended`, T6610).
 /// VBC 2.165 adds checked Text equality and lexicographic comparison (`TextExtended`, T6610).
 /// VBC 2.166 adds checked scalar List bulk-fill (`MemExtended.ListFill`, T6610).
-pub const VERSION_MINOR: u16 = 166;
+/// VBC 2.167 adds direct Map probe-with-key (`MapProbeKey`), trivial-value read
+/// (`MapReadValue`), and direct slot value replacement (`MapReplaceValue`) (T6999).
+pub const VERSION_MINOR: u16 = 167;
 
 pub(crate) const fn is_current_version(major: u16, minor: u16) -> bool {
     major == VERSION_MAJOR && minor == VERSION_MINOR
 }
 
+/// First version with MemExtended.MapProbeKey / MapReadValue / MapReplaceValue (T6999).
+pub const MAP_DIRECT_OPS_VERSION: u16 = 167;
 /// First version with MemExtended.ListFill (T6610).
 pub const LIST_FILL_VERSION: u16 = 166;
 /// First version with TextExtended.Eq and TextExtended.Cmp (T6610).

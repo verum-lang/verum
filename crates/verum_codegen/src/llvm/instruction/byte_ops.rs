@@ -1210,6 +1210,303 @@ pub(super) fn lower_map_probe_hash<'ctx>(
     Ok(())
 }
 
+/// Lower `MemSubOpcode::MapProbeKey` (0x3D, VBC 2.167):
+/// `[dst, entries, cap, start_probed, target_hash, key_ref, slot_size: u8, hash_offset: u8, key_offset: u8, key_type: TypeRef]`.
+///
+/// Validates operands and table invariants, probes via the zero-libc
+/// `@__verum_internal_map_probe_hash` helper, and maps hits `p >= 0` to
+/// `-(p + 2)` so monomorphized LLVM callers inline `slot.key.eq(key)` natively.
+pub(super) fn lower_map_probe_key<'ctx>(
+    ctx: &mut FunctionContext<'_, 'ctx>,
+    operands: &[u8],
+) -> Result<()> {
+    let mut cursor = 0usize;
+    let mut regs = [Reg(0); 6];
+    for reg in &mut regs {
+        let start = cursor;
+        let r = verum_vbc::encoding::decode_reg(operands, &mut cursor).map_err(|_| {
+            LlvmLoweringError::unsupported("invalid map_storage_probe_key register encoding")
+        })?;
+        if r.0 > Reg::MAX || cursor - start != verum_vbc::encoding::reg_size(r) {
+            return Err(LlvmLoweringError::unsupported(
+                "non-canonical map_storage_probe_key register encoding",
+            ));
+        }
+        if let Some(count) = ctx.body_register_count
+            && r.0 >= count
+        {
+            return Err(LlvmLoweringError::InvalidRegister(r.0));
+        }
+        *reg = r;
+    }
+    if operands.len().saturating_sub(cursor) < 4 {
+        return Err(LlvmLoweringError::unsupported(
+            "invalid map_storage_probe_key immediate length",
+        ));
+    }
+    let slot_size = operands[cursor] as u64;
+    let hash_offset = operands[cursor + 1] as u64;
+    let key_offset = operands[cursor + 2] as u64;
+    cursor += 3;
+    if slot_size < 16
+        || slot_size % 8 != 0
+        || hash_offset % 8 != 0
+        || hash_offset + 8 > slot_size
+        || key_offset % 8 != 0
+        || key_offset + 8 > slot_size
+        || hash_offset == key_offset
+    {
+        return Err(LlvmLoweringError::unsupported(format!(
+            "invalid map_storage_probe_key layout: slot_size={slot_size} hash_offset={hash_offset} key_offset={key_offset}"
+        )));
+    }
+    verum_vbc::bytecode::decode_type_ref(operands, &mut cursor).map_err(|_| {
+        LlvmLoweringError::unsupported("invalid map_storage_probe_key TypeRef operand")
+    })?;
+    if cursor != operands.len() {
+        return Err(LlvmLoweringError::unsupported(
+            "trailing map_storage_probe_key operands",
+        ));
+    }
+
+    let [dst_reg, entries_reg, cap_reg, start_probed_reg, target_hash_reg, _key_reg] = regs;
+    let entries = as_ptr(ctx, ctx.get_register(entries_reg.0)?, "mpk_entries")?;
+    let cap = as_i64(ctx, ctx.get_register(cap_reg.0)?, "mpk_cap")?;
+    let start_probed = as_i64(ctx, ctx.get_register(start_probed_reg.0)?, "mpk_start")?;
+    let target_hash = as_i64(ctx, ctx.get_register(target_hash_reg.0)?, "mpk_hash")?;
+
+    let helper = get_or_define_map_probe_hash_helper(ctx)?;
+    let llvm = ctx.llvm_context();
+    let i64_ty = ctx.types().i64_type();
+    let zero = i64_ty.const_zero();
+    let one = i64_ty.const_int(1, false);
+    let two = i64_ty.const_int(2, false);
+    let neg1 = i64_ty.const_int((-1i64) as u64, true);
+    let max_cap = i64_ty.const_int((MAX_ALLOCATION_SIZE as u64) / slot_size, false);
+    let slot_size_val = i64_ty.const_int(slot_size, false);
+    let hash_offset_val = i64_ty.const_int(hash_offset, false);
+
+    let hash_ok = ctx.builder().build_int_compare(IntPredicate::SGT, target_hash, zero, "mpk_hash_ok").or_llvm_err()?;
+    let cap_nonneg = ctx.builder().build_int_compare(IntPredicate::SGE, cap, zero, "mpk_cap_ge0").or_llvm_err()?;
+    let start_ge0 = ctx.builder().build_int_compare(IntPredicate::SGE, start_probed, zero, "mpk_start_ge0").or_llvm_err()?;
+    let start_le_cap = ctx.builder().build_int_compare(IntPredicate::SLE, start_probed, cap, "mpk_start_le_cap").or_llvm_err()?;
+    let ok0 = ctx.builder().build_and(hash_ok, cap_nonneg, "mpk_ok0").or_llvm_err()?;
+    let ok1 = ctx.builder().build_and(start_ge0, start_le_cap, "mpk_ok1").or_llvm_err()?;
+    let common_ok = ctx.builder().build_and(ok0, ok1, "mpk_common_ok").or_llvm_err()?;
+
+    let function = ctx.function();
+    let denied = llvm.append_basic_block(function, "mpk_denied");
+    let check_empty = llvm.append_basic_block(function, "mpk_check_empty");
+    let check_table = llvm.append_basic_block(function, "mpk_check_table");
+    let probe_bb = llvm.append_basic_block(function, "mpk_probe");
+    let done_bb = llvm.append_basic_block(function, "mpk_done");
+
+    ctx.builder().build_conditional_branch(common_ok, check_empty, denied).or_llvm_err()?;
+
+    ctx.builder().position_at_end(denied);
+    control_hint::trap(ctx, false)?;
+
+    ctx.builder().position_at_end(check_empty);
+    let is_empty = ctx.builder().build_int_compare(IntPredicate::EQ, cap, zero, "mpk_empty").or_llvm_err()?;
+    ctx.builder().build_conditional_branch(is_empty, done_bb, check_table).or_llvm_err()?;
+
+    ctx.builder().position_at_end(check_table);
+    let cap_m1 = ctx.builder().build_int_sub(cap, one, "mpk_cap_m1").or_llvm_err()?;
+    let cap_and = ctx.builder().build_and(cap, cap_m1, "mpk_cap_and").or_llvm_err()?;
+    let is_pow2 = ctx.builder().build_int_compare(IntPredicate::EQ, cap_and, zero, "mpk_pow2").or_llvm_err()?;
+    let cap_bounded = ctx.builder().build_int_compare(IntPredicate::SLE, cap, max_cap, "mpk_cap_bounded").or_llvm_err()?;
+    let entries_int = ctx.builder().build_ptr_to_int(entries, i64_ty, "mpk_entries_i").or_llvm_err()?;
+    let nonnull = ctx.builder().build_int_compare(IntPredicate::NE, entries_int, zero, "mpk_nonnull").or_llvm_err()?;
+    let t0 = ctx.builder().build_and(is_pow2, cap_bounded, "mpk_t0").or_llvm_err()?;
+    let table_ok = ctx.builder().build_and(t0, nonnull, "mpk_table_ok").or_llvm_err()?;
+    ctx.builder().build_conditional_branch(table_ok, probe_bb, denied).or_llvm_err()?;
+
+    ctx.builder().position_at_end(probe_bb);
+    let probed = ctx
+        .builder()
+        .build_call(
+            helper,
+            &[
+                entries.into(),
+                cap.into(),
+                start_probed.into(),
+                target_hash.into(),
+                slot_size_val.into(),
+                hash_offset_val.into(),
+            ],
+            "mpk_probed",
+        )
+        .or_llvm_err()?
+        .try_as_basic_value()
+        .basic()
+        .or_internal("map probe helper returned void")?
+        .into_int_value();
+    let is_miss = ctx.builder().build_int_compare(IntPredicate::SLT, probed, zero, "mpk_miss").or_llvm_err()?;
+    let plus2 = ctx.builder().build_int_add(probed, two, "mpk_p2").or_llvm_err()?;
+    let encoded_hit = ctx.builder().build_int_sub(zero, plus2, "mpk_neg_p2").or_llvm_err()?;
+    let mapped = ctx
+        .builder()
+        .build_select(is_miss, neg1, encoded_hit, "mpk_mapped")
+        .or_llvm_err()?
+        .into_int_value();
+    ctx.builder().build_unconditional_branch(done_bb).or_llvm_err()?;
+
+    ctx.builder().position_at_end(done_bb);
+    let res_phi = ctx.builder().build_phi(i64_ty, "mpk_out").or_llvm_err()?;
+    res_phi.add_incoming(&[(&neg1, check_empty), (&mapped, probe_bb)]);
+    ctx.set_register(dst_reg.0, res_phi.as_basic_value());
+    Ok(())
+}
+
+/// Lower `MemSubOpcode::MapReadValue` (0x3E, VBC 2.167):
+/// `[dst, entries, cap, index, slot_size: u8, value_offset: u8]`.
+pub(super) fn lower_map_read_value<'ctx>(
+    ctx: &mut FunctionContext<'_, 'ctx>,
+    operands: &[u8],
+) -> Result<()> {
+    if operands.len() < 6 {
+        return Err(LlvmLoweringError::unsupported(
+            "invalid map_storage_read_value operand length",
+        ));
+    }
+    let reg_bytes = &operands[..operands.len() - 2];
+    let slot_size = operands[operands.len() - 2] as u64;
+    let value_offset = operands[operands.len() - 1] as u64;
+    if slot_size < 8 || slot_size % 8 != 0 || value_offset % 8 != 0 || value_offset + 8 > slot_size {
+        return Err(LlvmLoweringError::unsupported(format!(
+            "invalid map_storage_read_value layout: slot_size={slot_size} value_offset={value_offset}"
+        )));
+    }
+    let [dst_reg, entries_reg, cap_reg, index_reg] =
+        decode_canonical_regs::<4>(ctx, reg_bytes, "map_storage_read_value")?;
+
+    let entries = as_ptr(ctx, ctx.get_register(entries_reg.0)?, "mrv_entries")?;
+    let cap = as_i64(ctx, ctx.get_register(cap_reg.0)?, "mrv_cap")?;
+    let index = as_i64(ctx, ctx.get_register(index_reg.0)?, "mrv_index")?;
+
+    let llvm = ctx.llvm_context();
+    let i64_ty = ctx.types().i64_type();
+    let i8_ty = llvm.i8_type();
+    let zero = i64_ty.const_zero();
+    let max_cap = i64_ty.const_int((MAX_ALLOCATION_SIZE as u64) / slot_size, false);
+    let slot_size_val = i64_ty.const_int(slot_size, false);
+    let value_offset_val = i64_ty.const_int(value_offset, false);
+
+    let cap_pos = ctx.builder().build_int_compare(IntPredicate::SGT, cap, zero, "mrv_cap_pos").or_llvm_err()?;
+    let cap_ok = ctx.builder().build_int_compare(IntPredicate::SLE, cap, max_cap, "mrv_cap_ok").or_llvm_err()?;
+    let idx_ge0 = ctx.builder().build_int_compare(IntPredicate::SGE, index, zero, "mrv_idx_ge0").or_llvm_err()?;
+    let idx_lt = ctx.builder().build_int_compare(IntPredicate::SLT, index, cap, "mrv_idx_lt").or_llvm_err()?;
+    let entries_i = ctx.builder().build_ptr_to_int(entries, i64_ty, "mrv_entries_i").or_llvm_err()?;
+    let nonnull = ctx.builder().build_int_compare(IntPredicate::NE, entries_i, zero, "mrv_nonnull").or_llvm_err()?;
+    let ok0 = ctx.builder().build_and(cap_pos, cap_ok, "mrv_ok0").or_llvm_err()?;
+    let ok1 = ctx.builder().build_and(idx_ge0, idx_lt, "mrv_ok1").or_llvm_err()?;
+    let ok2 = ctx.builder().build_and(ok0, ok1, "mrv_ok2").or_llvm_err()?;
+    let all_ok = ctx.builder().build_and(ok2, nonnull, "mrv_ok").or_llvm_err()?;
+
+    let function = ctx.function();
+    let denied = llvm.append_basic_block(function, "mrv_denied");
+    let load_bb = llvm.append_basic_block(function, "mrv_load");
+    ctx.builder().build_conditional_branch(all_ok, load_bb, denied).or_llvm_err()?;
+
+    ctx.builder().position_at_end(denied);
+    control_hint::trap(ctx, false)?;
+
+    ctx.builder().position_at_end(load_bb);
+    let slot_off = ctx.builder().build_int_mul(index, slot_size_val, "mrv_slot_off").or_llvm_err()?;
+    let byte_off = ctx.builder().build_int_add(slot_off, value_offset_val, "mrv_byte_off").or_llvm_err()?;
+    // SAFETY: bounds `0 <= index < cap`, `entries != null`, and `value_offset + 8 <= slot_size` checked above.
+    let val_ptr = unsafe {
+        ctx.builder()
+            .build_in_bounds_gep(i8_ty, entries, &[byte_off], "mrv_val_ptr")
+            .or_llvm_err()?
+    };
+    let loaded = ctx.builder().build_load(i64_ty, val_ptr, "mrv_val").or_llvm_err()?;
+    loaded
+        .as_instruction_value()
+        .or_internal("missing map read load")?
+        .set_alignment(1)
+        .map_err(|e| LlvmLoweringError::internal(e.to_string()))?;
+    ctx.set_register(dst_reg.0, loaded);
+    Ok(())
+}
+
+/// Lower `MemSubOpcode::MapReplaceValue` (0x3F, VBC 2.167):
+/// `[dst, entries, cap, index, new_value, slot_size: u8, value_offset: u8]`.
+pub(super) fn lower_map_replace_value<'ctx>(
+    ctx: &mut FunctionContext<'_, 'ctx>,
+    operands: &[u8],
+) -> Result<()> {
+    if operands.len() < 7 {
+        return Err(LlvmLoweringError::unsupported(
+            "invalid map_storage_replace_value operand length",
+        ));
+    }
+    let reg_bytes = &operands[..operands.len() - 2];
+    let slot_size = operands[operands.len() - 2] as u64;
+    let value_offset = operands[operands.len() - 1] as u64;
+    if slot_size < 8 || slot_size % 8 != 0 || value_offset % 8 != 0 || value_offset + 8 > slot_size {
+        return Err(LlvmLoweringError::unsupported(format!(
+            "invalid map_storage_replace_value layout: slot_size={slot_size} value_offset={value_offset}"
+        )));
+    }
+    let [dst_reg, entries_reg, cap_reg, index_reg, new_val_reg] =
+        decode_canonical_regs::<5>(ctx, reg_bytes, "map_storage_replace_value")?;
+
+    let entries = as_ptr(ctx, ctx.get_register(entries_reg.0)?, "mrp_entries")?;
+    let cap = as_i64(ctx, ctx.get_register(cap_reg.0)?, "mrp_cap")?;
+    let index = as_i64(ctx, ctx.get_register(index_reg.0)?, "mrp_index")?;
+    let new_val = as_i64(ctx, ctx.get_register(new_val_reg.0)?, "mrp_new")?;
+
+    let llvm = ctx.llvm_context();
+    let i64_ty = ctx.types().i64_type();
+    let i8_ty = llvm.i8_type();
+    let zero = i64_ty.const_zero();
+    let max_cap = i64_ty.const_int((MAX_ALLOCATION_SIZE as u64) / slot_size, false);
+    let slot_size_val = i64_ty.const_int(slot_size, false);
+    let value_offset_val = i64_ty.const_int(value_offset, false);
+
+    let cap_pos = ctx.builder().build_int_compare(IntPredicate::SGT, cap, zero, "mrp_cap_pos").or_llvm_err()?;
+    let cap_ok = ctx.builder().build_int_compare(IntPredicate::SLE, cap, max_cap, "mrp_cap_ok").or_llvm_err()?;
+    let idx_ge0 = ctx.builder().build_int_compare(IntPredicate::SGE, index, zero, "mrp_idx_ge0").or_llvm_err()?;
+    let idx_lt = ctx.builder().build_int_compare(IntPredicate::SLT, index, cap, "mrp_idx_lt").or_llvm_err()?;
+    let entries_i = ctx.builder().build_ptr_to_int(entries, i64_ty, "mrp_entries_i").or_llvm_err()?;
+    let nonnull = ctx.builder().build_int_compare(IntPredicate::NE, entries_i, zero, "mrp_nonnull").or_llvm_err()?;
+    let ok0 = ctx.builder().build_and(cap_pos, cap_ok, "mrp_ok0").or_llvm_err()?;
+    let ok1 = ctx.builder().build_and(idx_ge0, idx_lt, "mrp_ok1").or_llvm_err()?;
+    let ok2 = ctx.builder().build_and(ok0, ok1, "mrp_ok2").or_llvm_err()?;
+    let all_ok = ctx.builder().build_and(ok2, nonnull, "mrp_ok").or_llvm_err()?;
+
+    let function = ctx.function();
+    let denied = llvm.append_basic_block(function, "mrp_denied");
+    let swap_bb = llvm.append_basic_block(function, "mrp_swap");
+    ctx.builder().build_conditional_branch(all_ok, swap_bb, denied).or_llvm_err()?;
+
+    ctx.builder().position_at_end(denied);
+    control_hint::trap(ctx, false)?;
+
+    ctx.builder().position_at_end(swap_bb);
+    let slot_off = ctx.builder().build_int_mul(index, slot_size_val, "mrp_slot_off").or_llvm_err()?;
+    let byte_off = ctx.builder().build_int_add(slot_off, value_offset_val, "mrp_byte_off").or_llvm_err()?;
+    // SAFETY: bounds `0 <= index < cap`, `entries != null`, and `value_offset + 8 <= slot_size` checked above.
+    let val_ptr = unsafe {
+        ctx.builder()
+            .build_in_bounds_gep(i8_ty, entries, &[byte_off], "mrp_val_ptr")
+            .or_llvm_err()?
+    };
+    let old_val = ctx.builder().build_load(i64_ty, val_ptr, "mrp_old").or_llvm_err()?;
+    old_val
+        .as_instruction_value()
+        .or_internal("missing map replace load")?
+        .set_alignment(1)
+        .map_err(|e| LlvmLoweringError::internal(e.to_string()))?;
+    let store = ctx.builder().build_store(val_ptr, new_val).or_llvm_err()?;
+    store
+        .set_alignment(1)
+        .map_err(|e| LlvmLoweringError::internal(e.to_string()))?;
+    ctx.set_register(dst_reg.0, old_val);
+    Ok(())
+}
+
 /// Lower `MemSubOpcode::ListFill` (0x3C, VBC 2.166):
 /// `[list_reg, val_reg, count_reg]` — bulk-fill a freshly constructed empty
 /// scalar List with `count` copies of `val`, preserving exact ListPush layout,

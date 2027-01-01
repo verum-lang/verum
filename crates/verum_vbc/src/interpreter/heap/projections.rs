@@ -24,9 +24,83 @@ pub(super) struct ProjectionTable {
     /// Removed in `revoke_projections(owner)` before the backing allocation is freed.
     exposed_value_arrays: AddrTable<usize, (usize, usize)>,
 }
+#[derive(Debug)]
+enum SlotGrantMap {
+    Inline(smallvec::SmallVec<[(HeapSlotRef, smallvec::SmallVec<[(Capabilities, u64); 2]>); 4]>),
+    Spilled(Map<HeapSlotRef, smallvec::SmallVec<[(Capabilities, u64); 2]>>),
+}
+
+impl Default for SlotGrantMap {
+    #[inline]
+    fn default() -> Self {
+        Self::Inline(smallvec::SmallVec::new())
+    }
+}
+
+impl SlotGrantMap {
+    const SPILL_THRESHOLD: usize = 8;
+
+    #[inline]
+    fn get_mut(&mut self, key: &HeapSlotRef) -> Option<&mut smallvec::SmallVec<[(Capabilities, u64); 2]>> {
+        match self {
+            Self::Inline(entries) => entries.iter_mut().find(|(k, _)| k == key).map(|(_, v)| v),
+            Self::Spilled(map) => map.get_mut(key),
+        }
+    }
+
+    #[inline]
+    fn entry_or_default(&mut self, key: HeapSlotRef) -> &mut smallvec::SmallVec<[(Capabilities, u64); 2]> {
+        match self {
+            Self::Inline(entries) => {
+                if let Some(pos) = entries.iter().position(|(k, _)| *k == key) {
+                    return &mut entries[pos].1;
+                }
+                if entries.len() < Self::SPILL_THRESHOLD {
+                    entries.push((key, smallvec::SmallVec::new()));
+                    let last = entries.len() - 1;
+                    return &mut entries[last].1;
+                }
+                let drained = std::mem::take(entries);
+                let mut map = Map::with_capacity(drained.len() + 1);
+                for (k, v) in drained {
+                    map.insert(k, v);
+                }
+                *self = Self::Spilled(map);
+                let Self::Spilled(map) = self else { unreachable!() };
+                map.entry(key).or_default()
+            }
+            Self::Spilled(map) => map.entry(key).or_default(),
+        }
+    }
+
+    #[inline]
+    fn all_entries(&self, mut f: impl FnMut(&HeapSlotRef, &smallvec::SmallVec<[(Capabilities, u64); 2]>) -> bool) -> bool {
+        match self {
+            Self::Inline(entries) => entries.iter().all(|(k, v)| f(k, v)),
+            Self::Spilled(map) => map.iter().all(|(k, v)| f(k, v)),
+        }
+    }
+
+    #[inline]
+    fn for_each_owned(self, mut f: impl FnMut(HeapSlotRef, smallvec::SmallVec<[(Capabilities, u64); 2]>)) {
+        match self {
+            Self::Inline(entries) => {
+                for (k, v) in entries {
+                    f(k, v);
+                }
+            }
+            Self::Spilled(map) => {
+                for (k, v) in map {
+                    f(k, v);
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct OwnerProjections {
-    slots: Map<HeapSlotRef, smallvec::SmallVec<[(Capabilities, u64); 2]>>,
+    slots: SlotGrantMap,
     exclusive: bool,
 }
 
@@ -222,7 +296,7 @@ impl Heap {
     pub(in crate::interpreter) fn only_shared_sequence_views(&self, owner: usize, backing: usize) -> bool {
         !self.projections.exposed_value_arrays.contains_key(&owner)
             && self.projections.owners.get(&owner).is_none_or(|issued| {
-                !issued.exclusive && issued.slots.iter().all(|(place, grants)| {
+                !issued.exclusive && issued.slots.all_entries(|place, grants| {
                     place.container.is_some_and(|c| c.owner == owner && c.backing_field == 2
                         && c.backing_value.is_regular_ptr() && c.backing_value.as_ptr::<u8>().addr() == backing)
                         && matches!(place.storage, SlotStorage::Object { backing: b, backing_field: None, .. } if b == backing)
@@ -632,7 +706,7 @@ impl Heap {
             .owners
             .get_or_insert_default(target.owner);
         owner_slots.exclusive |= target.caps.has(Capabilities::WRITE);
-        let grants = owner_slots.slots.entry(target.place()).or_default();
+        let grants = owner_slots.slots.entry_or_default(target.place());
         let id = if let Some((_, id)) = grants.iter().find(|(caps, _)| *caps == target.caps) {
             *id
         } else {
@@ -706,20 +780,20 @@ impl Heap {
         if !self.projections.owners.is_empty()
             && let Some(slots) = self.projections.owners.remove(&owner)
         {
-            for (target, grants) in slots.slots {
+            slots.slots.for_each_owned(|target, grants| {
                 for (_, id) in grants {
                     self.projections.slots.remove(&id);
                 }
-                if self.projections.exposed_fields.is_empty() { continue; }
+                if self.projections.exposed_fields.is_empty() { return; }
                 let base = match target.storage {
                     SlotStorage::Object { backing_field: None, backing, .. } if backing == owner => {
                         owner + OBJECT_HEADER_SIZE
                     }
                     SlotStorage::Raw { .. } => owner,
-                    _ => continue,
+                    _ => return,
                 };
                 self.projections.exposed_fields.remove(&(base + target.offset));
-            }
+            });
         }
     }
 

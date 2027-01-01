@@ -1512,6 +1512,10 @@ pub enum InlineSequenceId {
     MapStorageClearControl,
     /// Checked hash-table probe returning next candidate probe distance or -1 (T6610).
     MapStorageProbeHash,
+    /// Checked hash-table probe with built-in key equality returning bucket index, -1, or -(probed + 2) (T6999).
+    MapStorageProbeKey,
+    /// Checked read of a trivial value word from an occupied canonical Map bucket (T6999).
+    MapStorageReadValue,
     /// Replace only the value field of an occupied Map bucket in place and return the prior value (T6610).
     MapStorageReplaceValue,
     /// Move element ranges within one owner, preserving overlapping regions.
@@ -2336,6 +2340,8 @@ impl Intrinsic {
                 | InlineSequenceId::DequeStorageWrite | InlineSequenceId::MapStorageInit
                 | InlineSequenceId::MapStorageTake | InlineSequenceId::MapStorageClearControl
                 | InlineSequenceId::MapStorageProbeHash
+                | InlineSequenceId::MapStorageProbeKey
+                | InlineSequenceId::MapStorageReadValue
                 | InlineSequenceId::MapStorageReplaceValue,
             )
             // Clone setup copies the source encoding and allocates an empty buffer.
@@ -4030,6 +4036,33 @@ static ALL_INTRINSICS: &[Intrinsic] = &[
         strategy: CodegenStrategy::InlineSequence(InlineSequenceId::MapStorageProbeHash),
         mlir_op: None,
         doc: "Checked linear-probe hash scan over canonical Map storage returning next candidate probe distance or -1",
+    },
+    Intrinsic {
+        name: "map_storage_probe_key",
+        category: IntrinsicCategory::Memory,
+        hints: &[
+            IntrinsicHint::Generic,
+            IntrinsicHint::Inline,
+        ],
+        param_count: 4,
+        return_count: 1,
+        strategy: CodegenStrategy::InlineSequence(InlineSequenceId::MapStorageProbeKey),
+        mlir_op: None,
+        doc: "Checked linear-probe scan with built-in key equality returning bucket index >= 0, -1 on miss, or -(probed + 2) for user Eq",
+    },
+    Intrinsic {
+        name: "map_storage_read_value",
+        category: IntrinsicCategory::Memory,
+        hints: &[
+            IntrinsicHint::Unsafe,
+            IntrinsicHint::Generic,
+            IntrinsicHint::Inline,
+        ],
+        param_count: 2,
+        return_count: 1,
+        strategy: CodegenStrategy::InlineSequence(InlineSequenceId::MapStorageReadValue),
+        mlir_op: None,
+        doc: "Read a trivial bitwise-copyable value word directly from an occupied canonical Map bucket",
     },
     Intrinsic {
         name: "map_storage_replace_value",

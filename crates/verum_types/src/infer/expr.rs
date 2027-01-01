@@ -12828,6 +12828,18 @@ impl TypeChecker {
             }
             if matches!(
                 operation.intrinsic.strategy,
+                CodegenStrategy::InlineSequence(InlineSequenceId::MapStorageProbeKey)
+            ) {
+                return self.check_map_probe_key(operation.intrinsic, args, expr);
+            }
+            if matches!(
+                operation.intrinsic.strategy,
+                CodegenStrategy::InlineSequence(InlineSequenceId::MapStorageReadValue)
+            ) {
+                return self.check_map_read_value(operation.intrinsic, args, expr);
+            }
+            if matches!(
+                operation.intrinsic.strategy,
                 CodegenStrategy::InlineSequence(InlineSequenceId::MapStorageReplaceValue)
             ) {
                 return self.check_map_replace_value(operation.intrinsic, args, expr);
