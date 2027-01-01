@@ -7,6 +7,7 @@ use super::cbgr_helpers::{decode_cbgr_ref, is_cbgr_ref, resolve_receiver};
 use super::memory_collections::shared_cell_inner_value;
 use crate::types::TypeId;
 use crate::value::Value;
+use std::borrow::Cow;
 
 // ============================================================================
 // Value Comparison Helpers
@@ -216,8 +217,19 @@ pub(super) fn is_string_id(v: &Value, state: &InterpreterState) -> bool {
 /// Resolve a Value to its string content, handling all three representations:
 /// small string, heap string, or string table ID.
 pub(super) fn resolve_string_value(v: &Value, state: &InterpreterState) -> String {
+    with_resolved_string(v, state, |text| text.into_owned())
+}
+
+/// Preserve the structural renderer, including module IDs, lossy byte views
+/// and the identity spelling of malformed Text. The callback cannot retain
+/// a reference to inline bytes or a temporary fallback spelling.
+fn with_resolved_string<T>(
+    v: &Value,
+    state: &InterpreterState,
+    read: impl FnOnce(Cow<'_, str>) -> T,
+) -> T {
     if v.is_small_string() {
-        return v.as_small_string().as_str().to_string();
+        return read(Cow::Borrowed(v.as_small_string().as_str()));
     }
     // BYTE_SLICE byte view (ARCH-P5) — same classification as the
     // `is_heap_string` BYTE_SLICE branch above, so cross-
@@ -227,12 +239,12 @@ pub(super) fn resolve_string_value(v: &Value, state: &InterpreterState) -> Strin
     if let Some((p, len)) = heap::value_as_byte_slice(v) {
         let len = len as usize;
         if len == 0 {
-            return String::new();
+            return read(Cow::Borrowed(""));
         }
         // SAFETY: BYTE_SLICE producer contract — `len` readable bytes
         // at `p` (never-null).
         let bytes = unsafe { std::slice::from_raw_parts(p, len) };
-        return String::from_utf8_lossy(bytes).to_string();
+        return read(String::from_utf8_lossy(bytes));
     }
     if v.is_ptr() && !v.is_nil() && !v.is_boxed_int() {
         let ptr = v.as_ptr::<u8>();
@@ -249,11 +261,11 @@ pub(super) fn resolve_string_value(v: &Value, state: &InterpreterState) -> Strin
                     // guarantee the record payload contract.
                     if let Some((b_ptr, b_len)) = heap::text_record_payload(ptr) {
                         if b_ptr.is_null() || b_len == 0 {
-                            return String::new();
+                            return read(Cow::Borrowed(""));
                         }
                         let bytes = std::slice::from_raw_parts(b_ptr, b_len);
                         if let Ok(s) = std::str::from_utf8(bytes) {
-                            return s.to_string();
+                            return read(Cow::Borrowed(s));
                         }
                     }
                 }
@@ -263,10 +275,10 @@ pub(super) fn resolve_string_value(v: &Value, state: &InterpreterState) -> Strin
     if v.is_int() && !v.is_bool() {
         let idx = v.as_i64();
         if let Some(s) = state.module.get_string(crate::types::StringId(idx as u32)) {
-            return s.to_string();
+            return read(Cow::Borrowed(s));
         }
     }
-    format!("<value:{}>", v.to_bits())
+    read(Cow::Owned(format!("<value:{}>", v.to_bits())))
 }
 
 /// Check if a type_id represents an array-like type (flat value array, List, or Array).
@@ -674,9 +686,11 @@ fn deep_value_eq_depth(va: &Value, vb: &Value, state: &InterpreterState, depth: 
         if let Some(equal) = super::text_storage::structural_text_eq(state, *va, *vb)? {
             return Ok(equal);
         }
-        let str_a = resolve_string_value(va, state);
-        let str_b = resolve_string_value(vb, state);
-        return Ok(str_a == str_b);
+        // The direct pair check above also validates any canonical peer
+        // before the compatibility renderer sees a mixed pair.
+        return Ok(with_resolved_string(va, state, |a| {
+            with_resolved_string(vb, state, |b| a.as_ref() == b.as_ref())
+        }));
     }
 
     // Pure integer comparison (only when neither is a string ID)

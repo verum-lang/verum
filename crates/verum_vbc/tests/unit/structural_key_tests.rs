@@ -70,6 +70,39 @@ fn run(source: &str) -> i64 {
 }
 
 #[test]
+fn structural_comparison_preserves_mixed_text_rendering() {
+    let mut module = VbcModule::default();
+    let name = Value::from_i64(i64::from(module.intern_string("猫").0));
+    let mut state = InterpreterState::new(Arc::new(module));
+    let text = Value::from_ptr(state.heap.alloc_text("猫".as_bytes()).unwrap().as_ptr());
+    let view = Value::from_ptr(state.heap.alloc_byte_literal("猫".as_bytes()).unwrap().as_ptr());
+    let inline = Value::from_small_string("猫").unwrap();
+    let broken = Value::from_ptr(state.heap.alloc_text(b"\xff").unwrap().as_ptr());
+    let bytes = Value::from_ptr(state.heap.alloc_byte_literal(b"\xff").unwrap().as_ptr());
+    let replacement = Value::from_small_string("\u{fffd}").unwrap();
+    let spelling = format!("<value:{}>", broken.to_bits());
+    let fallback = Value::from_ptr(state.heap.alloc_text(spelling.as_bytes()).unwrap().as_ptr());
+    for (left, right, equal) in [
+        (name, inline, true),
+        (name, text, true),
+        (name, view, true),
+        (view, text, true),
+        (view, inline, true),
+        (name, replacement, false),
+        (bytes, replacement, true),
+        (broken, replacement, false),
+        (broken, fallback, true),
+        (bytes, broken, false),
+    ] {
+        assert_eq!(deep_value_eq(&left, &right, &state).unwrap(), equal);
+        assert_eq!(deep_value_eq(&right, &left, &state).unwrap(), equal);
+    }
+    assert_eq!(super::string_helpers::resolve_string_value(&name, &state), "猫");
+    assert_eq!(super::string_helpers::resolve_string_value(&bytes, &state), "\u{fffd}");
+    assert_eq!(super::string_helpers::resolve_string_value(&broken, &state), spelling);
+}
+
+#[test]
 fn separately_allocated_record_keys_find_the_existing_entry() {
     assert_eq!(
         run(&format!(
@@ -289,6 +322,53 @@ fn record_text_fields_are_equal_across_inline_and_heap_storage() {
     assert_eq!(value_hash(first, &state), value_hash(equal, &state));
     assert!(value_eq(first, equal, &state));
     assert!(value_eq(equal, first, &state));
+}
+
+#[test]
+fn text_key_hash_and_equality_preserve_every_initialized_byte() {
+    let mut state = InterpreterState::new(Arc::new(VbcModule::default()));
+    // Raw carriers exercise the byte contract beyond from_small_string's
+    // valid, NUL-free UTF-8 inputs. No spelling ends in padding.
+    let spellings: [&[u8]; 10] = [
+        b"",
+        b"a",
+        b"a\0b",
+        b"a\0c",
+        b"\0x",
+        b"\xff",
+        b"\xfe",
+        b"\xc3",
+        "é".as_bytes(),
+        "猫猫".as_bytes(),
+    ];
+    let groups = spellings.map(|bytes| {
+        let mut word = [0; 8];
+        word[..bytes.len()].copy_from_slice(bytes);
+        let inline = Value::from_bits(
+            crate::value::nanbox::NAN_SMALL_STRING_HEADER | u64::from_le_bytes(word),
+        );
+        let record = Value::from_ptr(state.heap.alloc_text(bytes).unwrap().as_ptr());
+        let view = Value::from_ptr(state.heap.alloc_byte_literal(bytes).unwrap().as_ptr());
+        [inline, record, view]
+    });
+    for (i, bytes) in spellings.iter().enumerate() {
+        let expected = std::iter::once(0xffu8)
+            .chain(bytes.iter().copied())
+            .fold(0xcbf29ce484222325u64, |hash, byte| {
+                (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+            }) as usize;
+        for left in groups[i] {
+            assert_eq!(value_hash(left, &state), expected, "hash for {bytes:?}");
+            for (j, group) in groups.iter().enumerate() {
+                for &right in group {
+                    assert_eq!(value_eq(left, right, &state), i == j, "keys {i}, {j}");
+                }
+            }
+        }
+    }
+    let trailing = Value::from_ptr(state.heap.alloc_text(b"a\0").unwrap().as_ptr());
+    assert!(!value_eq(groups[1][0], trailing, &state));
+    assert!(!value_eq(trailing, groups[1][0], &state));
 }
 
 #[test]

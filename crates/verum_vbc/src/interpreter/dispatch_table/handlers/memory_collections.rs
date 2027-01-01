@@ -2764,6 +2764,21 @@ fn value_hash_depth(v: Value, state: &InterpreterState, depth: usize) -> usize {
         return v.to_bits() as usize;
     }
 
+    // All key carriers use the same FNV discriminator and exact bytes.
+    // Rendering would validate inline UTF-8 and change malformed raw values.
+    #[inline]
+    fn hash_text(bytes: impl IntoIterator<Item = u8>) -> usize {
+        let mut hash = (FNV_OFFSET ^ 0xff).wrapping_mul(FNV_PRIME);
+        for byte in bytes {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(FNV_PRIME);
+        }
+        hash as usize
+    }
+
+    if v.is_small_string() {
+        return hash_text(v.as_small_string().as_bytes().iter().copied());
+    }
+
     // **Variant fast-path** (closes `Set<Maybe<T>>` / `Set<Result<T>>`
     // / `Map<Maybe<T>, _>` dedup-and-lookup class).  Pre-fix the bit-
     // pattern fall-through hashed two distinct `Some(1)` allocations
@@ -2806,50 +2821,12 @@ fn value_hash_depth(v: Value, state: &InterpreterState, depth: usize) -> usize {
         return hash as usize;
     }
 
-    // For heap strings, hash the actual string bytes, not the pointer.
-    // A heap Text is the canonical `{ptr, len, cap}` record (ARCH-P5
-    // final leg); a BYTE_SLICE byte view carries `{ptr, len}` raw
-    // slots.  Both classify as `is_heap_string`, so resolve the byte
-    // range through the matching typed reader.
     if key_is_heap_text(v, state) {
-        let ptr = v.as_ptr::<u8>();
-        let (bytes_ptr, len): (*const u8, usize) =
-            if let Some((p, l)) = heap::value_as_byte_slice(&v) {
-                (p as *const u8, l as usize)
-            } else {
-                // SAFETY: `is_heap_string` established a TEXT header;
-                // producers guarantee the record payload contract.
-                match unsafe { heap::text_record_payload(ptr) } {
-                    Some((p, l)) => (p, l),
-                    None => (std::ptr::null(), 0),
-                }
-            };
-        let mut hash = FNV_OFFSET;
-        // Mix in a string discriminator so strings don't collide with ints
-        hash ^= 0xFF;
-        hash = hash.wrapping_mul(FNV_PRIME);
-        if !bytes_ptr.is_null() {
-            for i in 0..len {
-                let byte = unsafe { *bytes_ptr.add(i) };
-                hash ^= byte as u64;
-                hash = hash.wrapping_mul(FNV_PRIME);
-            }
-        }
-        return hash as usize;
-    }
-
-    // For small strings, hash the content bytes (not the tag bits)
-    if v.is_small_string() {
-        let ss = v.as_small_string();
-        let s = ss.as_str();
-        let mut hash = FNV_OFFSET;
-        hash ^= 0xFF;
-        hash = hash.wrapping_mul(FNV_PRIME);
-        for byte in s.as_bytes() {
-            hash ^= *byte as u64;
-            hash = hash.wrapping_mul(FNV_PRIME);
-        }
-        return hash as usize;
+        let (ptr, len) = text_value_bytes_and_len(&v);
+        let len = if ptr.is_null() { 0 } else { len };
+        // SAFETY: the tracked Text or byte view supplies len initialized
+        // bytes. A null backing address is never read.
+        return hash_text((0..len).map(|i| unsafe { *ptr.add(i) }));
     }
 
     // Boxed ints (|v| >= 2^47) store a global-table INDEX in their bits, not the
@@ -2929,8 +2906,15 @@ fn value_eq_depth(a: Value, b: Value, state: &InterpreterState, depth: usize) ->
 
     // Text storage is not its identity: short Text can also be heap-backed,
     // for example when supplied by a runtime byte producer.
-    let a_is_text = a.is_small_string() || key_is_heap_text(a, state);
-    let b_is_text = b.is_small_string() || key_is_heap_text(b, state);
+    let a_inline = a.is_small_string();
+    let b_inline = b.is_small_string();
+    if a_inline && b_inline {
+        // Identical bits already returned true. Only trailing zero padding
+        // is discarded, so distinct payloads always have distinct bytes.
+        return false;
+    }
+    let a_is_text = a_inline || key_is_heap_text(a, state);
+    let b_is_text = b_inline || key_is_heap_text(b, state);
     if a_is_text && b_is_text {
         return text_content_eq(&a, &b);
     }
@@ -2992,7 +2976,7 @@ fn text_content_eq(a: &Value, b: &Value) -> bool {
     let inline_a = a.is_small_string().then(|| a.as_small_string());
     let inline_b = b.is_small_string().then(|| b.as_small_string());
     let a_bytes = if let Some(inline) = &inline_a {
-        inline.as_str().as_bytes()
+        inline.as_bytes()
     } else {
         let (ptr, len) = text_value_bytes_and_len(a);
         if len == 0 {
@@ -3006,7 +2990,7 @@ fn text_content_eq(a: &Value, b: &Value) -> bool {
         }
     };
     let b_bytes = if let Some(inline) = &inline_b {
-        inline.as_str().as_bytes()
+        inline.as_bytes()
     } else {
         let (ptr, len) = text_value_bytes_and_len(b);
         if len == 0 {
