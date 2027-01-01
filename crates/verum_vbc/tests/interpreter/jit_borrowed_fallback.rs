@@ -1826,6 +1826,7 @@ fn a_warm_successor_can_extend_a_group_once_within_the_reader_bound() {
             run(&mut vm, x);
         }
         let owner = row(&mut vm, ROW, 6);
+        let direct = row(&mut vm, ROW, -2);
         let s = &mut vm.state;
         let regs = s.module.get_function(ROOT).unwrap().register_count;
         let base = s.call_stack.push_frame(ROOT, regs, 0, Reg(0)).unwrap();
@@ -1865,6 +1866,28 @@ fn a_warm_successor_can_extend_a_group_once_within_the_reader_bound() {
             assert!(s.get_reg(Reg(r)).is_unit());
         }
         assert_eq!(transfers(s), before);
+
+        // Enter C directly with a different receiver and a new sealed
+        // owner in D's destination. The edge is taken but D is unpaid.
+        s.set_reg(Reg(0), direct);
+        s.set_pc(c);
+        let count = s.global_instruction_count;
+        let refs = s.stats.cbgr_stats.tier0_refs;
+        s.in_test_dispatch(|s| {
+            s.with_sealed_test_list(Reg(8), |s| {
+                s.global_instruction_count += 1; // dispatch charges Ref C
+                assert!(execute(s, ROOT, c).unwrap());
+                assert_eq!((s.pc(), s.global_instruction_count - count), (d, 7));
+                assert_eq!(s.get_reg(Reg(5)).try_as_i64(), Some(-2));
+                assert_eq!(s.get_reg(Reg(10)).bits(), Value::from_bool(true).bits());
+                assert_eq!(transfers(s), before);
+                // A fresh dispatch attempt must independently refuse D.
+                s.global_instruction_count += 1;
+                assert!(!execute(s, ROOT, d).unwrap());
+                assert_eq!((s.pc(), s.global_instruction_count - count), (d, 8));
+                assert_eq!(s.stats.cbgr_stats.tier0_refs - refs, 1);
+            })
+        });
         s.call_stack.pop_frame().unwrap();
         s.registers.pop_frame(base);
     }
@@ -2916,19 +2939,15 @@ fn sixteen_readers_leave_the_last_edge_and_seventeenth_ref_to_dispatch() {
     }
 }
 
-#[test]
-fn grouped_readers_continue_from_the_second_result_or_stop_at_the_unpaid_boundary() {
-    use super::tests::TEMP;
-    use crate::jit::borrowed_run::execute;
-    use std::sync::atomic::Ordering;
-
-    if !host_supports_native_jit() {
-        return;
-    }
+fn grouped_guard_image(input: Reg) -> (verum_common::List<u8>, [u32; 18]) {
     // Remove only the first guard. A = x and B = x+1 now form one group.
-    // On B != 0, C reads the same record and computes 12/(x-1).
+    // A nonzero selected operand admits C on the same record.
     let mut ops = three_reader_ops(LEAF, EXTRA_READER);
     drop(ops.drain(5..9));
+    let I::CmpI { a, .. } = &mut ops[10] else {
+        unreachable!("expected the remaining scalar guard")
+    };
+    *a = input;
     let increment = [
         I::GetF {
             dst: Reg(1),
@@ -2942,7 +2961,77 @@ fn grouped_readers_continue_from_the_second_result_or_stop_at_the_unpaid_boundar
         },
         I::Ret { value: Reg(1) },
     ];
-    let (bytes, pcs) = encode_extra_reader::<18>(division_module(&ops), LEAF, 2, &increment);
+    encode_extra_reader(division_module(&ops), LEAF, 2, &increment)
+}
+
+#[test]
+fn grouped_guard_reads_the_surviving_first_copy_or_the_rebound_temporary() {
+    use super::tests::TEMP;
+    use crate::{interpreter::dispatch_loop_table, jit::borrowed_run::execute};
+
+    if !host_supports_native_jit() {
+        return;
+    }
+    // The only wire change is the left operand of CmpI. R4 retains A.
+    // TEMP held A, then a loan, then B. The false arm always returns B.
+    for (input, cases) in [
+        (Reg(4), [(-1, 17, -6), (0, 9, 1)]),
+        (TEMP, [(-1, 9, 0), (0, 17, -12)]),
+    ] {
+        let (bytes, pcs) = grouped_guard_image(input);
+        let mut vm = machine(&bytes, JitPolicy::AllowNative);
+        for x in [3, 4, 5] {
+            let owner = row(&mut vm, ROW, x);
+            let got = vm.execute_function_with_args(ROOT, &[owner]).unwrap();
+            assert_eq!(got.try_as_i64(), Some(12 / (x - 1)));
+        }
+        let width = vm.state.module.get_function(ROOT).unwrap().register_count;
+        for (x, stop, result) in cases {
+            let owner = row(&mut vm, ROW, x);
+            let s = &mut vm.state;
+            s.call_stack.push_frame(ROOT, width, 0, Reg(0)).unwrap();
+            s.registers.push_frame(width);
+            s.call_stack
+                .current_mut()
+                .unwrap()
+                .parameter_convention_checked = true;
+            s.set_reg(Reg(0), owner);
+            let taken = stop == 17;
+            // Both incoming slots predict the wrong branch if read too early.
+            for r in [Reg(4), TEMP] {
+                s.set_reg(r, Value::from_i64(if taken { 0 } else { 1 }));
+            }
+            s.set_reg(Reg(8), Value::unit());
+            s.set_pc(pcs[1]);
+            let refs = s.stats.cbgr_stats.tier0_refs;
+            let count = s.global_instruction_count;
+            assert!(s.in_test_dispatch(|s| execute(s, ROOT, pcs[1]).unwrap()));
+            assert_eq!(s.pc(), pcs[stop], "input={input:?} x={x}");
+            assert_eq!(
+                s.global_instruction_count - count,
+                if taken { 14 } else { 7 }
+            );
+            assert_eq!(s.get_reg(Reg(4)).try_as_i64(), Some(x));
+            assert_eq!(s.get_reg(Reg(5)).try_as_i64(), Some(x + 1));
+            assert_eq!(s.get_reg(TEMP).try_as_i64(), Some(result));
+            assert_eq!(s.get_reg(Reg(8)).try_as_i64(), taken.then_some(result));
+            assert_eq!(dispatch_loop_table(s).unwrap().try_as_i64(), Some(result));
+            assert_eq!(s.stats.cbgr_stats.tier0_refs - refs, 2 + u64::from(taken));
+            assert!(s.call_stack.is_empty());
+        }
+    }
+}
+
+#[test]
+fn grouped_readers_continue_from_the_second_result_or_stop_at_the_unpaid_boundary() {
+    use super::tests::TEMP;
+    use crate::jit::borrowed_run::execute;
+    use std::sync::atomic::Ordering;
+
+    if !host_supports_native_jit() {
+        return;
+    }
+    let (bytes, pcs) = grouped_guard_image(Reg(5));
     let mut vm = machine(&bytes, JitPolicy::AllowNative);
     for x in [-1, -1, -1, 3, 4, 5] {
         let owner = row(&mut vm, ROW, x);

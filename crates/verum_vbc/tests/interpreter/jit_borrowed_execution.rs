@@ -748,14 +748,14 @@ fn hot_readers_rebase_the_loan_and_recheck_nested_frame_room() {
 const MAKE: FunctionId = FunctionId(3);
 const ARRAY: Reg = Reg(8);
 
-fn array_image(source: Reg, gap: bool) -> List<u8> {
+fn array_image(source: Reg, gap: bool, before: &[I], after: &[I]) -> List<u8> {
     use crate::instruction::CompareOp;
     use verum_common::Heap;
     let ty = TypeRef::Array {
         element: Heap::new(TypeRef::Concrete(TypeId::FLOAT)),
         length: 1,
     };
-    let mut tail = List::new();
+    let mut tail = List::from_iter(before.iter().cloned());
     if gap {
         tail.push(I::Nop);
     }
@@ -791,6 +791,7 @@ fn array_image(source: Reg, gap: bool) -> List<u8> {
             type_ref: ty.clone(),
         },
     ]);
+    tail.extend(after.iter().cloned());
     image_with_tail(Reg(0), false, tail.as_slice(), |m| {
         let mut make = m.get_function(READ).unwrap().clone();
         make.name = m.intern_string("make");
@@ -866,7 +867,7 @@ fn array_call_starts_once_after_a_complete_matching_loan() {
         (Reg(0), true, false),
         (Reg(1), false, false),
     ] {
-        let bytes = array_image(source, gap);
+        let bytes = array_image(source, gap, &[], &[]);
         let (mut vm, mut rows) = machine(&bytes, JitPolicy::AllowNative);
         if source == Reg(1) {
             rows.swap(0, 1);
@@ -974,7 +975,7 @@ fn physical_array_store_fault_preserves_the_loan_and_parent_pc() {
     if !host_supports_native_jit() {
         return;
     }
-    let bytes = array_image(Reg(0), false);
+    let bytes = array_image(Reg(0), false, &[], &[]);
     let mut trace = None;
     for mode in [JitPolicy::Disabled, JitPolicy::AllowNative] {
         let (mut vm, mut rows) = machine(&bytes, mode);
@@ -1009,5 +1010,134 @@ fn physical_array_store_fault_preserves_the_loan_and_parent_pc() {
             assert_eq!(&active, expected);
         }
         trace = Some(active);
+    }
+}
+
+#[test]
+fn prepared_array_call_resumes_once_then_reborrows_the_rebound_receiver() {
+    use crate::{
+        bytecode::decode_instruction, interpreter::dispatch_loop_table, jit::borrowed_run::execute,
+    };
+    if !host_supports_native_jit() {
+        return;
+    }
+    // Extend the two-reader group. The ordinary array method observes
+    // the first row, then the last reader must observe the second row.
+    let read = |dst| {
+        [
+            I::Ref {
+                dst: TEMP,
+                src: Reg(0),
+            },
+            I::Mov {
+                dst: ARG,
+                src: TEMP,
+            },
+            I::Call {
+                dst: TEMP,
+                func_id: READ.0,
+                args: RegRange::new(ARG, 1),
+            },
+            I::Mov { dst, src: TEMP },
+        ]
+    };
+    let mut before = List::new();
+    for reg in 10..14 {
+        before.extend(read(Reg(reg)));
+    }
+    let mut after = List::from_iter([I::Mov {
+        dst: Reg(0),
+        src: Reg(1),
+    }]);
+    after.extend(read(Reg(14)));
+    after.push(I::BinaryF {
+        op: BinaryFloatOp::Add,
+        dst: Reg(7),
+        a: Reg(7),
+        b: Reg(14),
+    });
+    let bytes = array_image(Reg(0), false, &before, &after);
+    let (mut vm, rows) = machine(&bytes, JitPolicy::AllowNative);
+    for _ in 0..3 {
+        let result = vm.execute_function_with_args(ROOT, &rows).unwrap();
+        assert_eq!(result.try_as_f64(), Some(1.25)); // 3 * 2.25 - 5.5
+    }
+    let f = vm.state.module.get_function(ROOT).unwrap();
+    let width = f.register_count;
+    let start = f.bytecode_offset as usize;
+    let wire = &vm.state.module.bytecode[start..start + f.bytecode_length as usize];
+    let mut cursor = 0;
+    let pcs: [u32; 41] = std::array::from_fn(|_| {
+        let pc = cursor as u32;
+        decode_instruction(wire, &mut cursor).unwrap();
+        pc
+    });
+    assert_eq!(cursor, wire.len());
+    let cache = vm.state.baseline_jit().unwrap();
+    let plan = cache
+        .borrowed_sequence(&vm.state.module, ROOT, pcs[1])
+        .unwrap();
+    assert!(plan.prepares_call);
+    assert_eq!(plan.len(), 26); // six calls and only the next Ref + Mov
+    assert_eq!(plan.resume_pc(plan.len()), Some(pcs[27]));
+    assert!(cache.borrowed_group(ROOT, pcs[33]).is_some());
+
+    for (second, expected) in [(rows[1], 1.25), (rows[0], 9.0), (rows[1], 1.25)] {
+        let groups = hits(&vm);
+        let s = &mut vm.state;
+        let base = s.call_stack.push_frame(ROOT, width, 0, Reg(0)).unwrap();
+        s.registers.push_frame(width);
+        s.call_stack
+            .current_mut()
+            .unwrap()
+            .parameter_convention_checked = true;
+        s.set_reg(Reg(0), rows[0]);
+        s.set_reg(Reg(1), second);
+        s.set_reg(ARRAY, Value::unit());
+        s.set_pc(pcs[1]);
+        let count = s.global_instruction_count;
+        let refs = s.stats.cbgr_stats.tier0_refs;
+        let allocated = s.heap.stats().total_allocs;
+        assert!(s.in_test_dispatch(|s| execute(s, ROOT, pcs[1]).unwrap()));
+        assert_eq!((s.pc(), s.global_instruction_count), (pcs[27], count + 25));
+        assert_eq!(s.stats.cbgr_stats.tier0_refs, refs + 7);
+        let loan = s.get_reg(ARG);
+        assert!(loan.is_cbgr_regref() && !loan.cbgr_regref_is_mut());
+        assert_eq!(loan.cbgr_regref_abs(), base);
+        assert_eq!(
+            loan.cbgr_regref_generation(),
+            s.registers.get_generation(base)
+        );
+        assert_eq!(s.get_reg(TEMP), loan);
+        assert_eq!(s.get_reg(Reg(4)).try_as_f64(), Some(2.25));
+        assert_eq!(s.get_reg(Reg(5)).try_as_f64(), Some(-2.25));
+
+        // Charge exactly the ordinary Call. The next attempted step
+        // must be the first instruction of MAKE, before any allocation.
+        let limit = s.global_instruction_count + 1;
+        s.config.max_instructions = limit;
+        s.config.count_instructions = true;
+        assert!(matches!(dispatch_loop_table(s),
+            Err(InterpreterError::InstructionLimitExceeded { count, limit: cap })
+            if cap == limit && count == limit + 1
+        ));
+        let frame = s.call_stack.current().unwrap();
+        assert_eq!((frame.function, frame.pc), (MAKE, 0));
+        assert_eq!(s.call_stack.parent().unwrap().pc, pcs[28]);
+        assert_eq!(s.get_reg(Reg(0)), loan);
+        assert_eq!(s.stats.cbgr_stats.tier0_refs, refs + 7);
+        assert_eq!(s.heap.stats().total_allocs, allocated);
+        let exits = s.baseline_jit().unwrap().live_frame_exits().returned;
+        s.config.count_instructions = false;
+        s.config.max_instructions = 0;
+        assert_eq!(dispatch_loop_table(s).unwrap().try_as_f64(), Some(expected));
+        assert_eq!(s.stats.cbgr_stats.tier0_refs, refs + 8);
+        assert_eq!(s.heap.stats().total_allocs, allocated + 2);
+        assert_eq!(
+            s.baseline_jit().unwrap().live_frame_exits().returned,
+            exits + 1
+        );
+        assert!(s.call_stack.is_empty());
+        assert_eq!(hits(&vm), (groups.0 + 1, groups.1 + 6));
     }
 }
