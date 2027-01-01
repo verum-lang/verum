@@ -205,6 +205,66 @@ fn a_second_register_hop_does_not_prove_a_stable_group_receiver() {
 }
 
 #[test]
+fn longer_second_reader_can_shift_the_first_without_reordering_calls() {
+    let mut vm = Interpreter::new(VbcModule::new("reader_order".into()).into());
+    vm.state
+        .call_stack
+        .push_frame(FunctionId(0), 1, 0, Reg(0))
+        .unwrap();
+    vm.state.registers.push_frame(1);
+    let owner = row(&mut vm, 2); // lengths 2, 1 and 3 distinguish the fields
+    vm.state.set_reg(Reg(0), owner);
+    let reference = handlers::borrowed_receiver(&vm.state, Reg(0))
+        .unwrap()
+        .reference;
+    let all = [
+        ROOT,
+        field(1, 0, None),
+        field(2, 1, None),
+        field(3, 2, None),
+    ];
+    let mut separate = [JitArrayView::default(); 4];
+    assert!(handlers::jit_views::resolve_live_view_table_with_receiver(
+        &vm.state,
+        vm.state.reg_base(),
+        Some(reference),
+        0,
+        &all,
+        &mut separate,
+    ));
+
+    // The second reader uses fields 0 and 1. Only field 0 permits the
+    // shorter reader to share its prefix. Field 1 is copied, field 2 checked.
+    for (idx, start) in [(0, 0), (1, 3), (2, 3)] {
+        let first = [ROOT, field(1, idx, None)];
+        let mut calls = readers(2);
+        let plan = ViewPlan::pack(&[&first, &all[..3]], calls.as_mut_slice()).unwrap();
+        assert_eq!((calls[0].entry_ptr, calls[1].entry_ptr), (1, 2));
+        assert_eq!((calls[0].view_start, calls[1].view_start), (start, 0));
+        assert_eq!(plan.slots, if start == 0 { 3 } else { 5 });
+        if idx == 1 {
+            assert_eq!(plan.copies.as_slice(), &[(2, 4)]);
+        } else {
+            assert!(plan.copies.is_empty());
+        }
+
+        let mut packed = [JitArrayView::default(); 5];
+        assert!(plan.resolve(&vm.state, reference, &mut packed[..plan.slots]));
+        let base = usize::from(calls[0].view_start);
+        for (slot, source) in [
+            (base, 0),
+            (base + 1, usize::from(idx) + 1),
+            (0, 0),
+            (1, 1),
+            (2, 2),
+        ] {
+            let (actual, expected) = (packed[slot], separate[source]);
+            assert_eq!((actual.data, actual.len), (expected.data, expected.len));
+        }
+    }
+}
+
+#[test]
 fn mixed_windows_validate_each_projection_once_per_live_receiver() {
     let ab = [ROOT, field(1, 0, None), field(2, 1, None)];
     let ba = [ROOT, field(1, 1, None), field(2, 0, None)];

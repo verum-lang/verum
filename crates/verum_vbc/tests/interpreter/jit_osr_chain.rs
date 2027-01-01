@@ -2117,3 +2117,253 @@ fn counted_construction_splits_chains_and_rebinds_the_view_at_the_exact_pc() {
         }
     }
 }
+
+#[test]
+fn two_fresh_receivers_resume_between_stores_after_an_osr_exit() {
+    use crate::interpreter::dispatch_loop_table;
+    const INPUT: Reg = Reg(1);
+    const T: Reg = Reg(3);
+    const BUILD: Reg = Reg(4);
+    const A: Reg = Reg(5);
+    const B: Reg = Reg(6);
+
+    let mut m = VbcModule::new("two_receivers".into());
+    let mut f = FunctionDescriptor::new(m.intern_string("split"));
+    f.id = ENTRY;
+    f.register_count = 7;
+    f.return_type = TypeRef::Concrete(TypeId::LIST);
+    for (name, id) in [("limit", TypeId::INT), ("input", TypeId::LIST)] {
+        f.params.push(ParamDescriptor {
+            name: m.intern_string(name),
+            type_ref: TypeRef::Concrete(id),
+            ..Default::default()
+        });
+    }
+    let inc = |r| I::UnaryI {
+        op: UnaryIntOp::Inc,
+        dst: r,
+        src: r,
+    };
+    let mut code = List::from_iter([
+        I::LoadI {
+            dst: INDEX,
+            value: 0,
+        },
+        I::JmpCmp {
+            op: CompareOp::Ge,
+            a: INDEX,
+            b: LIMIT,
+            offset: 6,
+        },
+        I::GetE {
+            dst: T,
+            arr: INPUT,
+            idx: INDEX,
+        },
+        inc(T),
+        I::SetE {
+            arr: INPUT,
+            idx: INDEX,
+            value: T,
+        },
+        inc(INDEX),
+        I::Jmp { offset: -5 },
+    ]);
+    // Reuse the builder register. Both published owners must survive.
+    for (dst, value) in [(A, 71), (B, 87)] {
+        code.extend([
+            I::NewList {
+                dst: BUILD,
+                capacity_hint: 2,
+            },
+            I::LoadI { dst: T, value },
+            I::ListPush {
+                list: BUILD,
+                val: T,
+            },
+            I::ListPush {
+                list: BUILD,
+                val: T,
+            },
+            I::DropTyped {
+                src: T,
+                type_ref: TypeRef::Concrete(TypeId::INT),
+            },
+            I::Mov { dst, src: BUILD },
+        ]);
+    }
+    code.extend([
+        I::LoadI {
+            dst: INDEX,
+            value: 0,
+        },
+        I::JmpCmp {
+            op: CompareOp::Ge,
+            a: INDEX,
+            b: LIMIT,
+            offset: 8,
+        },
+        I::GetE {
+            dst: T,
+            arr: INPUT,
+            idx: INDEX,
+        },
+        inc(T),
+        I::SetE {
+            arr: A,
+            idx: INDEX,
+            value: T,
+        },
+        inc(T),
+        I::SetE {
+            arr: B,
+            idx: INDEX,
+            value: T,
+        },
+        inc(INDEX),
+        I::Jmp { offset: -7 },
+        I::NewList {
+            dst: T,
+            capacity_hint: 2,
+        },
+        I::ListPush { list: T, val: A },
+        I::ListPush { list: T, val: B },
+        I::Ret { value: T },
+    ]);
+    f.bytecode_length = encode_instructions_with_fixup(&code, &mut m.bytecode) as u32;
+    m.add_function(f);
+    m.header.function_table_count = 1;
+    m.typed_facts = TypedExecutionFacts::derive_for_module(&m);
+    let mut cursor = 0;
+    let mut pc = List::new();
+    while cursor < m.bytecode.len() {
+        pc.push(cursor as u32);
+        crate::bytecode::decode_instruction(&m.bytecode, &mut cursor).unwrap();
+    }
+    let mut pending = None;
+    assert!(
+        verify::verify_resolved_region(&m, ENTRY, &m.typed_facts, true, &mut pending, &mut |_| {
+            CalleeResolution::Unavailable
+        },)
+        .is_err()
+    );
+    let loops = pending
+        .unwrap()
+        .verify(&m, &mut List::new(), &mut |_| CalleeResolution::Unavailable);
+    assert_eq!(loops.len(), 2);
+    for (lp, start, stop, expected) in [
+        (&loops[0], 1, 7, &[(INPUT, true)][..]),
+        (
+            &loops[1],
+            20,
+            28,
+            &[(INPUT, false), (A, true), (B, true)][..],
+        ),
+    ] {
+        assert_eq!(lp.entry_pc, pc[start]);
+        assert_eq!(lp.exit_pcs.as_slice(), &[pc[stop]]);
+        let views = List::from_iter(
+            lp.region
+                .view_params
+                .iter()
+                .map(|v| (Reg(v.param_idx), v.writable)),
+        );
+        assert_eq!(views.as_slice(), expected);
+    }
+
+    let module = Arc::new(m);
+    let run = |jit_policy| {
+        let mut vm = InterpreterImage::from_linked(module.clone())
+            .unwrap()
+            .instantiate(InterpreterConfig {
+                jit_policy,
+                max_instructions: 0,
+                count_instructions: false,
+                timeout_ms: 0,
+                ..Default::default()
+            })
+            .unwrap();
+        let two = Value::from_i64(2);
+        let old = vm.alloc_list(&[1, 2].map(Value::from_i64)).unwrap();
+        let prior = vm.execute_function_with_args(ENTRY, &[two, old]).unwrap();
+        if host_supports_native_jit() && jit_policy == JitPolicy::AllowNative {
+            assert_eq!(
+                vm.state.baseline_jit().unwrap().live_frame_exits().returned,
+                2
+            );
+        }
+        let input = vm.alloc_list(&[3, 19].map(Value::from_i64)).unwrap();
+        let base = vm.state.global_instruction_count;
+        let mut observations = List::new();
+        let mut owners = None;
+        let values = |vm: &Interpreter, list| {
+            let cells = vm.state.list_elements(list).unwrap();
+            assert_eq!(cells.len(), 2);
+            [0, 1].map(|i| cells[i].try_as_i64().unwrap())
+        };
+        // 1 + 2*6 + 1 head steps, two six-op constructions, one reset.
+        // On each stop the dispatch counter includes one unpaid attempt.
+        let stops = [
+            (25, 18, [71, 71], [87, 87]), // before publishing B
+            (27, 20, [71, 71], [87, 87]), // tail header
+            (30, 23, [71, 71], [87, 87]), // before A[0]
+            (31, 24, [5, 71], [87, 87]),
+            (32, 25, [5, 71], [87, 87]), // before B[0]
+            (33, 26, [5, 71], [6, 87]),
+            (40, 25, [5, 21], [6, 87]), // before B[1]
+        ];
+        for (i, (paid, at, a, b)) in stops.into_iter().enumerate() {
+            let limit = base + paid + i as u64;
+            vm.state.config.max_instructions = limit;
+            let result = if i == 0 {
+                vm.execute_function_with_args(ENTRY, &[two, input])
+            } else {
+                dispatch_loop_table(&mut vm.state)
+            };
+            assert!(
+                matches!(result, Err(InterpreterError::InstructionLimitExceeded { count, limit: cap })
+                if cap == limit && count == limit + 1)
+            );
+            let s = &vm.state;
+            assert_eq!(s.global_instruction_count, limit + 1);
+            assert_eq!(s.call_stack.depth(), 1);
+            let frame = s.call_stack.current().unwrap();
+            assert_eq!((frame.function, frame.pc), (ENTRY, pc[at]));
+            assert_eq!(s.get_reg(INPUT).to_bits(), input.to_bits());
+            assert_eq!(values(&vm, input), [4, 20]);
+            assert_eq!(values(&vm, s.get_reg(A)), a);
+            assert_eq!(values(&vm, s.get_reg(BUILD)), b);
+            let live = [A, BUILD].map(|r| s.get_reg(r).to_bits());
+            assert_ne!(live[0], live[1]);
+            assert_eq!(*owners.get_or_insert(live), live);
+            assert_eq!(s.get_reg(B).to_bits() == live[1], paid > 25);
+            let versions = [INPUT, BUILD, A, B].map(|r| {
+                s.registers
+                    .get_generation_epoch(frame.reg_base + u32::from(r.0))
+            });
+            observations.push((
+                versions,
+                s.heap.stats().total_allocs,
+                s.heap.stats().total_frees,
+            ));
+        }
+        // Two eight-step trips, final branch and four return ops.
+        let end = base + 27 + 2 * 8 + 1 + 4 + stops.len() as u64;
+        vm.state.config.max_instructions = end;
+        let pair = dispatch_loop_table(&mut vm.state).unwrap();
+        assert_eq!(vm.state.global_instruction_count, end);
+        assert!(vm.state.call_stack.is_empty());
+        for (out, a, b) in [(prior, [3, 4], [4, 5]), (pair, [5, 21], [6, 22])] {
+            let entries = vm.state.list_elements(out).unwrap();
+            assert_eq!(entries.len(), 2);
+            let ids = [0, 1].map(|i| entries[i].to_bits());
+            assert_eq!(Some(ids) == owners, out.to_bits() == pair.to_bits());
+            assert_eq!(values(&vm, entries[0]), a);
+            assert_eq!(values(&vm, entries[1]), b);
+        }
+        assert_eq!(values(&vm, old), [2, 3]);
+        assert_eq!(values(&vm, input), [4, 20]);
+        observations
+    };
+    assert_eq!(run(JitPolicy::Disabled), run(JitPolicy::AllowNative));
+}
