@@ -248,14 +248,33 @@ impl<'a> Split<'a> {
     /// Replay a complete inventory even after a counterexample. A Boolean bit
     /// outside 0/1, an extra arm, or missing evidence cannot grant clearance.
     pub fn replay(&self, submitted: &[Submission<'_>]) -> std::result::Result<Outcome, Rejection> {
-        if submitted.len() != self.targets.len() {
+        if submitted.len() > self.targets.len() {
             return Err(Rejection {
-                ordinal: submitted.len().min(self.targets.len()),
+                ordinal: self.targets.len(),
                 query: None,
-                error: if submitted.len() < self.targets.len() {
+                error: Failure::Trailing,
+            });
+        }
+        if submitted.len() < self.targets.len() {
+            // Attribute a gap only for a strict ordered subsequence of the
+            // approved selectors. Otherwise report the first divergence.
+            let ordinal = self
+                .targets
+                .iter()
+                .zip(submitted)
+                .position(|(target, packet)| target.selector != packet.selector)
+                .unwrap_or(submitted.len());
+            let mut rest = self.targets.iter().skip(ordinal);
+            let ordered = submitted[ordinal..]
+                .iter()
+                .all(|packet| rest.any(|target| target.selector == packet.selector));
+            return Err(Rejection {
+                ordinal,
+                query: None,
+                error: if ordered {
                     Failure::Missing
                 } else {
-                    Failure::Trailing
+                    Failure::TraceMismatch
                 },
             });
         }
@@ -299,11 +318,16 @@ impl<'a> Split<'a> {
                 continue;
             }
             let [_, yes, no] = target.queries();
-            if packet.arms.len() < 2 {
-                return Err(reject(Some([yes, no][packet.arms.len()]), Failure::Missing));
-            }
-            if packet.arms.len() > 2 {
-                return Err(reject(None, Failure::Trailing));
+            match packet.arms {
+                [] => return Err(reject(Some(yes), Failure::Missing)),
+                [only] => {
+                    // A lone Else packet fails the Then binding. Attribute
+                    // a missing Else only after confirming the prefix.
+                    check(yes, only)?;
+                    return Err(reject(Some(no), Failure::Missing));
+                }
+                [_, _] => {}
+                _ => return Err(reject(None, Failure::Trailing)),
             }
             for (i, query) in [yes, no].into_iter().enumerate() {
                 if check(query, packet.arms[i])? == Conclusion::Unsat {

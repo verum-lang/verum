@@ -400,3 +400,76 @@ fn no_result_alias_in_antecedent_and_no_other_body_in_split() {
         Err(Failure::Unsupported)
     ));
 }
+
+#[test]
+fn equal_formulas_do_not_move_a_missing_selector_or_arm() {
+    let source = r#"@verify(formal)
+fn choose(enabled: Bool, x: Int) -> Int
+    ensures result >= 0 && result >= 0
+    ensures result >= 0
+{ if enabled { x } else { x } }
+"#;
+    let file = FilePlan::prepare(source, Only(&["choose"])).unwrap();
+    let s = bind(&file, Scope::All);
+    let keys: Box<[_]> = s.obligations().map(|(key, _)| key).collect();
+    assert_eq!(keys.len(), 3);
+    assert_ne!(keys[0].id, keys[1].id);
+    let packets: [[Packet; 3]; 3] = std::array::from_fn(|i| {
+        [
+            issue(&s, i, Domain, &[Model(&[1, -1])]),
+            issue(&s, i, Violation(Then), &[Model(&[1, -1])]),
+            issue(&s, i, Violation(Else), &[Model(&[0, -1])]),
+        ]
+    });
+    let arms: [[&[u8]; 2]; 3] = std::array::from_fn(|i| [&*packets[i][1], &*packets[i][2]]);
+    let rows: [Submission<'_>; 3] = std::array::from_fn(|i| Submission {
+        selector: keys[i],
+        domain: &packets[i][0],
+        arms: &arms[i],
+    });
+    assert_eq!(
+        s.replay(&rows),
+        Ok(Outcome::Counterexample {
+            slot: 0,
+            component: 0,
+            arm: Then,
+            point_result: None,
+        })
+    );
+    let [a, b, c] = rows;
+    let refuse = |items: &[Submission<'_>], ordinal, query, error| {
+        assert_eq!(
+            s.replay(items),
+            Err(Rejection {
+                ordinal,
+                query,
+                error
+            })
+        );
+    };
+    refuse(&[b, c], 0, None, Failure::Missing);
+    refuse(&[a, c], 1, None, Failure::Missing);
+    refuse(&[a, b], 2, None, Failure::Missing);
+    refuse(&[b, a], 0, None, Failure::TraceMismatch);
+    refuse(&[a, a], 1, None, Failure::TraceMismatch);
+    let mut wrong = b;
+    wrong.selector.id = a.selector.id;
+    refuse(&[a, wrong], 1, None, Failure::TraceMismatch);
+
+    // The first checked counterexample cannot cover a later gap. Keep the
+    // expected address and distinguish an invalid prefix from a missing tail.
+    let last = |tail: &[&[u8]], arm, error| {
+        refuse(
+            &[a, b, Submission { arms: tail, ..c }],
+            2,
+            Some(Violation(arm)),
+            error,
+        );
+    };
+    let mismatch = Failure::Packet(Wire::WrongInputOrEncoding);
+    last(&[], Then, Failure::Missing);
+    last(&c.arms[..1], Else, Failure::Missing);
+    last(&c.arms[1..], Then, mismatch);
+    last(&b.arms[..1], Then, mismatch);
+    last(b.arms, Then, mismatch);
+}
