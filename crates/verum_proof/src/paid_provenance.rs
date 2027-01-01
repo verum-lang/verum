@@ -12,6 +12,7 @@ use serde::Deserialize;
 
 pub mod alignment;
 pub mod orientation;
+pub mod renaming;
 
 pub const PROFILE: &str = "verum-paid-contact-provenance/1";
 const WIDTH: usize = 128;
