@@ -39,7 +39,10 @@ parser = argparse.ArgumentParser()
 for key in ("support", "joint", "helper", "two"):
     parser.add_argument(key, type=Path)
 parser.add_argument("--pins", nargs=4, metavar=("SUPPORT_SHA", "JOINT_SHA", "HELPER_SHA", "TWO_BPIN"))
+parser.add_argument("--save", type=Path, help="write handoff test registrations to a fresh directory")
 args = parser.parse_args()
+if args.save:
+    args.save.mkdir(exist_ok=False)
 support, joint, helper = [p.resolve(strict=True) for p in (args.support, args.joint, args.helper)]
 tools = [sha256(p.read_bytes()).hexdigest() for p in (support, joint, helper)]
 if args.pins:
@@ -169,6 +172,19 @@ def exercise(name, directory, budget, omit):
         registry_blake3=rp, lessons_blake3=lp, pair=0, program=0, entries=1,
         steps=10, slots=[2], embedding=embedding, projected=projected, inserted=[2,3],
         pivot=dict(slot=0, positions=[2,4], mask_ranks=[selected,2+selected], spans=[[9,12],[17,20]])))
+    if args.save:
+        out = args.save/name
+        out.mkdir()
+        for key in ("registry","lessons","plan","scope","anchor","sources"):
+            (out/(key+".json")).write_bytes((directory/(key+".json")).read_bytes())
+        approval = wire(dict(profile="verum-ascii-support-with-facts/1", closed=True,
+                             support_sha256=tools[0], joint_sha256=tools[1],
+                             support_checker=S["checker"], joint_checker=J["checker"],
+                             RPIN=rp, LPIN=lp, PPIN=pp, SPIN=sp, HPIN=hp, APIN=ap,
+                             DPIN=dp, FPIN=fp, BPIN=bp))
+        (out/"approval.json").write_bytes(approval)
+        (out/"approval.sha256").write_text(sha256(approval).hexdigest()+"\n", encoding="ascii")
+        (out/"evidence.jsonl").write_bytes(wire(evidence)+wire(packet))
     return f, s
 
 
