@@ -524,22 +524,22 @@ impl Body {
         } else {
             return;
         }
-        // Installing an interior window can join two already-linked runs.
-        // Propagate sizes only to entries that could reach this edge within
-        // the dispatch bound. Older overestimates are safe. No address, loan
-        // or live field is cached here.
-        for end in (i.saturating_sub(MAX_READERS - 1) + 1..=i).rev() {
-            let [prev, next] = &mut self.groups.as_mut_slice()[end - 1..=end] else {
-                break;
-            };
-            let (Some(Ready::Native { group: left, .. }), Some(Ready::Native { group: right, .. })) =
-                (prev.ready.as_deref_mut(), next.ready.as_deref())
-            else {
-                break;
-            };
-            if !left.reserve_successor(right) {
-                break;
+        // Recompute descendant capacity in reverse wire order. A fused head
+        // jumps over its own children, which need no standalone entry. Its
+        // exclusive end names the first possible successor. At most one
+        // bounded backward pass is needed, even for overlapping heads.
+        for start in (i.saturating_sub(MAX_READERS - 1)..i).rev() {
+            let target = usize::from(self.groups[start].linked);
+            if target <= start || target > i {
+                continue;
             }
+            let (prefix, suffix) = self.groups.as_mut_slice().split_at_mut(target);
+            let (Some(Ready::Native { group: left, .. }), Some(Ready::Native { group: right, .. })) =
+                (prefix[start].ready.as_deref_mut(), suffix[0].ready.as_deref())
+            else {
+                continue;
+            };
+            left.reserve_successor(target as u16, right);
         }
     }
 

@@ -1754,7 +1754,7 @@ fn three_reader_ops(first: crate::FunctionId, second: crate::FunctionId) -> veru
 }
 
 #[test]
-fn a_warm_successor_can_extend_a_group_once_within_the_reader_bound() {
+fn a_group_enters_the_warm_unary_chain_within_the_reader_bound() {
     use super::tests::group;
     use crate::{
         instruction::CompareOp,
@@ -1767,7 +1767,9 @@ fn a_warm_successor_can_extend_a_group_once_within_the_reader_bound() {
     }
     fn check<const N: usize>(width: usize) {
         // First install C alone. Install the group before D can widen C's
-        // chain. A direct arrival at C must still be able to transfer to D.
+        // chain. D needs register 95, above both the group and C. The
+        // group must inherit this late extension even if its final child
+        // never acquired a standalone entry.
         let mut ops = three_reader_ops(LEAF, EXTRA_READER);
         ops[13] = I::LoadI {
             dst: Reg(9),
@@ -1868,29 +1870,67 @@ fn a_warm_successor_can_extend_a_group_once_within_the_reader_bound() {
         assert!(before > 0);
         let count = s.global_instruction_count;
         let refs = s.stats.cbgr_stats.tier0_refs;
+        let exits = s.baseline_jit().unwrap().live_frame_exits().returned;
         assert!(s.in_test_dispatch(|s| execute(s, ROOT, first).unwrap()));
-        let extra = u64::from(width < MAX_READERS);
-        assert_eq!(s.pc(), pcs[if extra == 1 { N - 9 } else { N - 17 }]);
+        let extra = (MAX_READERS - width).min(2) as u64;
+        let end = N - 17 + 8 * extra as usize;
+        assert_eq!(s.pc(), pcs[end]);
         assert_eq!(
             s.global_instruction_count - count,
             4 * width as u64 - 1 + 7 * extra
         );
         assert_eq!(s.stats.cbgr_stats.tier0_refs - refs, width as u64 + extra);
         assert_eq!(s.get_reg(Reg(4)).try_as_i64(), Some(6));
-        assert_eq!(s.get_reg(Reg(5)).try_as_i64(), (extra == 1).then_some(6));
-        for r in [8, 9, 10] {
-            assert!(s.get_reg(Reg(r)).is_unit());
+        assert_eq!(s.get_reg(Reg(5)).try_as_i64(), (extra >= 1).then_some(6));
+        assert_eq!(s.baseline_jit().unwrap().live_frame_exits().returned - exits, 1 + extra);
+        assert_eq!(transfers(s), before + u64::from(extra == 2));
+        if extra == 2 {
+            assert_eq!(s.get_reg(Reg(8)).try_as_i64(), Some(6));
+            assert_eq!(s.get_reg(Reg(9)).try_as_i64(), Some(-1));
+            assert_eq!(s.get_reg(Reg(10)).bits(), Value::from_bool(true).bits());
+        } else {
+            for r in [8, 9, 10] {
+                assert!(s.get_reg(Reg(r)).is_unit());
+            }
         }
-        assert_eq!(transfers(s), before);
+        let before = transfers(s);
+        let normal = s.global_instruction_count;
+        let cost = 4 * width as u64 - 1 + 14;
+        if extra == 2 {
+            // Both edges commit, but D would hit the exact-counter boundary
+            // on admission. Never execute D, publish its value or pay its Ref.
+            let charged = u64::MAX - crate::jit::NATIVE_FUEL - cost;
+            s.global_instruction_count = charged;
+            s.set_pc(first);
+            s.set_reg(Reg(8), Value::unit());
+            let refs = s.stats.cbgr_stats.tier0_refs;
+            assert!(s.in_test_dispatch(|s| execute(s, ROOT, first).unwrap()));
+            assert_eq!((s.pc(), s.global_instruction_count - charged), (d, cost - 4));
+            assert!(s.get_reg(Reg(8)).is_unit());
+            assert_eq!(s.stats.cbgr_stats.tier0_refs - refs, width as u64 + 1);
+            assert_eq!(transfers(s), before);
+            s.global_instruction_count = normal;
+        }
 
-        // Enter C directly with a different receiver and a new sealed
-        // owner in D's destination. The edge is taken but D is unpaid.
-        s.set_reg(Reg(0), direct);
-        s.set_pc(c);
-        let count = s.global_instruction_count;
-        let refs = s.stats.cbgr_stats.tier0_refs;
         s.in_test_dispatch(|s| {
             s.with_sealed_test_list(Reg(8), |s| {
+                // A sealed destination in D must also stop the fused entry at
+                // D's unpaid Ref, even with an unrestricted counter.
+                if extra == 2 {
+                    s.set_pc(first);
+                    let refs = s.stats.cbgr_stats.tier0_refs;
+                    assert!(execute(s, ROOT, first).unwrap());
+                    assert_eq!((s.pc(), s.global_instruction_count - normal), (d, cost - 4));
+                    assert_eq!(s.stats.cbgr_stats.tier0_refs - refs, width as u64 + 1);
+                    assert_eq!(transfers(s), before);
+                }
+
+                // Enter C directly with a different receiver and the same
+                // sealed owner in D's destination. D is still unpaid.
+                s.set_reg(Reg(0), direct);
+                s.set_pc(c);
+                let count = s.global_instruction_count;
+                let refs = s.stats.cbgr_stats.tier0_refs;
                 s.global_instruction_count += 1; // dispatch charges Ref C
                 assert!(execute(s, ROOT, c).unwrap());
                 assert_eq!((s.pc(), s.global_instruction_count - count), (d, 7));
@@ -1907,6 +1947,8 @@ fn a_warm_successor_can_extend_a_group_once_within_the_reader_bound() {
         s.call_stack.pop_frame().unwrap();
         s.registers.pop_frame(base);
     }
+    check::<30>(2);
+    check::<{ 22 + 4 * (MAX_READERS - 2) }>(MAX_READERS - 2);
     check::<{ 22 + 4 * (MAX_READERS - 1) }>(MAX_READERS - 1);
     check::<{ 22 + 4 * MAX_READERS }>(MAX_READERS);
 }
