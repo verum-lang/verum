@@ -1142,17 +1142,19 @@ impl Value {
     #[inline]
     pub fn from_small_string(s: &str) -> Option<Self> {
         let bytes = s.as_bytes();
-        if bytes.len() > 6 || bytes.contains(&0) {
+        if bytes.len() > 6 {
             return None;
         }
-
-        let mut payload: u64 = 0;
-        // Store bytes first (bits 0-47)
-        for (i, &byte) in bytes.iter().enumerate() {
-            payload |= (byte as u64) << (i * 8);
+        // Pack and reject NUL in one traversal. Starting at the end puts
+        // the first UTF-8 byte in the low octet on every host.
+        let mut payload = 0u64;
+        for &byte in bytes.iter().rev() {
+            if byte == 0 {
+                return None;
+            }
+            payload = (payload << 8) | u64::from(byte);
         }
-
-        Some(Value(NAN_BITS | (TAG_SMALL_STRING << TAG_SHIFT) | payload))
+        Some(Value(nanbox::NAN_SMALL_STRING_HEADER | payload))
     }
 
     /// Creates a type reference value.

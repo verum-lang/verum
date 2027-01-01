@@ -937,6 +937,60 @@ fn unbound_text_vm(method: &str, arity: u8) -> (Interpreter, crate::FunctionId) 
 }
 
 #[test]
+fn split_and_trim_preserve_inline_utf8_and_own_every_nul_bearing_field() {
+    use crate::{TypeRef, value::nanbox::NAN_SMALL_STRING_HEADER};
+
+    let (mut vm, id) = unbound_text_vm("split", 1);
+    let list = TypeRef::Instantiated {
+        base: TypeId::LIST,
+        args: vec![TypeRef::Concrete(TypeId::TEXT)],
+    };
+    let drop_list = crate::drop_plan::build(&vm.state.module, &list).unwrap();
+    let baseline = vm.state.heap.object_count();
+    let samples = [
+        "", "a", "ab", "abc", "abcd", "abcde", "abcdef", "é", "界", "😀", "a😀",
+        "β😀", "abcdefg", " \tβ😀\u{00a0}", " \0 ", "a\0b", "\0b", "a\0", "",
+    ];
+    let check = |vm: &Interpreter, word: Value, expected: &str| {
+        let raw = expected.as_bytes();
+        let inline = raw.len() <= 6 && !raw.contains(&0);
+        assert_eq!(word.is_small_string(), inline);
+        if inline {
+            let mut bytes = [0; 8];
+            bytes[..raw.len()].copy_from_slice(raw);
+            assert_eq!(word.to_bits(), NAN_SMALL_STRING_HEADER | u64::from_le_bytes(bytes));
+        }
+        assert_eq!(CheckedTextBytes::resolve(&vm.state, word).unwrap().as_slice(), raw);
+    };
+    for sep in ["/", "↔"] {
+        let input = samples.join(sep);
+        let source = owned(&mut vm, input.as_bytes(), input.len());
+        let delimiter = Value::from_small_string(sep).unwrap();
+        let result = vm.execute_function_with_args(id, &[source, delimiter]).unwrap();
+        TextStorage::checked(&vm.state, source).unwrap().destroy(&mut vm.state).unwrap();
+        let fields = vm.state.list_elements(result).unwrap();
+        assert_eq!(fields.len(), samples.len());
+        let mut trimmed = samples.map(|_| Value::unit());
+        for ((&src, slot), expected) in fields.iter().zip(&mut trimmed).zip(samples) {
+            check(&vm, src, expected);
+            *slot = trim_checked(&mut vm.state, src, Value::from_i64(0)).unwrap();
+            if !slot.is_small_string() {
+                assert_ne!(src.to_bits(), slot.to_bits());
+            }
+        }
+        super::super::cbgr::execute_typed_drop(&mut vm.state, result, &drop_list).unwrap();
+        for (word, expected) in trimmed.into_iter().zip(samples) {
+            check(&vm, word, expected.trim());
+            if !word.is_small_string() {
+                TextStorage::checked(&vm.state, word).unwrap().destroy(&mut vm.state).unwrap();
+            }
+        }
+        assert_eq!(vm.state.heap.object_count(), baseline);
+        assert!(vm.state.cbgr_bridge_extents.is_empty());
+    }
+}
+
+#[test]
 fn unbound_split_has_independent_fields_and_preserves_the_checked_byte_domain() {
     use crate::TypeRef;
 
