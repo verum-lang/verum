@@ -134,7 +134,7 @@ impl VbcCodegen {
             let Some(owner_id) = owner.base_type_id() else {
                 return Ok(None);
             };
-            let resolved_key = self.registered_owner_receiver_method(owner_id, method);
+            let resolved_key = self.registered_owner_receiver_method(owner_id, method, arity);
             if let Some(key) = resolved_key {
                 if let Some(application) = self.applied_receiver_method(&key, &owner, call, false)? {
                     return Ok(Some(DeclaredReceiverMethod::Application(application)));
@@ -155,18 +155,37 @@ impl VbcCodegen {
         Ok(None)
     }
 
-    /// Resolve a receiver method key for `owner_id`, probing every primitive
-    /// carrier sharing a built-in `TypeId` (e.g. `Byte` / `UInt8`, or local
-    /// `core.text.format.Int` shadowing `core.base.primitives.Int`) before
-    /// falling back to the canonical scalar spelling.
+    /// Resolve a receiver method key for a declaration with no source spelling.
+    /// An explicit scalar binding or cast is selected by `scalar_operand_method`.
     pub(super) fn registered_owner_receiver_method(
         &self,
         owner_id: crate::types::TypeId,
         method: &str,
+        arity: usize,
     ) -> Option<String> {
         let descriptor = self.type_by_id(owner_id)?;
         let name = self.type_declaration_identity(descriptor)?;
-        self.registered_receiver_method(&name, method).or_else(|| {
+        let direct = self.registered_receiver_method(&name, method);
+        // A primitive descriptor can belong to the module that registered the
+        // first protocol implementation. Its inherent method can live elsewhere.
+        // Prefer the canonical declaration over an unrelated spelling sharing
+        // the ID, but never promote a short import without its exact linkage.
+        if owner_id.is_numeric() && descriptor.kind == crate::types::TypeKind::Primitive
+            && let Some(scalar) = owner_id.well_known_name()
+            && (direct.is_none() || name.as_str().rsplit('.').next() != Some(scalar))
+            && let Some(key) = self.registered_receiver_method(scalar, method)
+            && let Some(info) = self.ctx.lookup_qualified_function(&key)
+            && info.param_count == arity && info.param_names.first().is_some_and(|name| name == "self")
+            && let Some(decl) = self.declared_callable_descriptors.get(&info.id)
+            && decl.parent_type == Some(owner_id) && decl.has_source_body
+            && let Some(origin) = decl.origin_module.and_then(|id| self.ctx.strings.get(id.0 as usize))
+            && let Some(linkage) = self.declared_callable_name(info.id)
+            && verum_common::qualified_name::is_qualified_module_name(origin, &key, &linkage)
+            && self.ctx.lookup_qualified_function(&linkage).is_some_and(|exact| exact.id == info.id)
+        {
+            return Some(linkage.into_string());
+        }
+        direct.or_else(|| {
             if !owner_id.is_builtin() {
                 return None;
             }

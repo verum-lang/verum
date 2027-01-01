@@ -624,6 +624,107 @@ fn qualified_call_retains_the_provider_borrow_without_importing_its_siblings() {
 }
 
 #[test]
+fn mounted_numeric_results_keep_the_canonical_method_across_impl_owners() {
+    use verum_vbc::{Instruction, Value, bytecode::decode_instructions, instruction::UnaryFloatOp};
+
+    let f = Fixture::new();
+    f.write("core/mod.vr", "module core;");
+    f.write("core/prelude/mod.vr", "module core.prelude;");
+    // The protocol module claims Float's shared descriptor first. Its spelling
+    // survives, but neither inherent method below belongs to this module.
+    f.write("core/base/protocols.vr", r#"
+        module core.base.protocols;
+        public type Marker is protocol {};
+        implement Marker for Float {}
+    "#);
+    f.write("core/base/primitives.vr", r#"
+        module core.base.primitives;
+        mount core.base.protocols.Marker;
+        implement Float {
+            public fn abs(self) -> Float { @intrinsic("fabs", self) }
+            public fn label(self) -> Int { 17 }
+            public fn stamp() -> Int { 61 }
+            public fn weighted(self, n: Int) -> Int { n }
+        }
+        implement Float64 {
+            public fn abs(self) -> Float64 { if self < 0.0 { -self } else { self } }
+            public fn label(self) -> Int { 43 }
+            public fn spare(self) -> Int { 47 }
+            public fn stamp(self) -> Int { 53 }
+            public fn weighted(self) -> Int { 59 }
+        }
+    "#);
+    let source = r#"
+        module core.entry;
+        mount core.base.primitives;
+        public fn computed(x: Float) -> Float { (x - 0.0).abs() }
+        public fn explicit_alias(x: Float64) -> Float64 { x.abs() }
+        public fn labels(x: Float) -> Int { (x + x).label() * 100 + (x as Float64).label() }
+        public type Wide is Float64;
+        public fn named_alias(x: Wide) -> Int { x.label() }
+        // No canonical method for spare, and Float.stamp has no self.
+        public fn aliases(x: Float) -> Int { (x + x).spare() * 100 + (x + x).stamp() }
+        public fn arities(x: Float) -> Int { (x + x).weighted() * 100 + (x + x).weighted(19) }
+    "#;
+    f.write("core/entry.vr", source);
+    let mut cg = VbcCodegen::with_config(CodegenConfig::new("core.entry").with_strict_codegen());
+    let linked = cg.compile_mounted_program(
+        &Parser::new(source).parse_module().unwrap(),
+        f.0.join("core/entry.vr").to_str().unwrap(),
+        f.0.join("core").to_str().unwrap(),
+        |_, _| Ok(()), |_, _, _| Ok(()),
+    ).unwrap();
+    let bytes = verum_vbc::serialize::serialize_module(&linked).unwrap();
+    for module in [linked, verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap()] {
+        let computed = module.find_function_by_name("core.entry.computed").unwrap();
+        let explicit = module.find_function_by_name("core.entry.explicit_alias").unwrap();
+        let labels = module.find_function_by_name("core.entry.labels").unwrap();
+        let named = module.find_function_by_name("core.entry.named_alias").unwrap();
+        let aliases = module.find_function_by_name("core.entry.aliases").unwrap();
+        let arities = module.find_function_by_name("core.entry.arities").unwrap();
+        let emits_abs = |id| {
+            let f = module.get_function(id).unwrap();
+            let start = f.bytecode_offset as usize;
+            let end = start + f.bytecode_length as usize;
+            decode_instructions(&module.bytecode[start..end]).unwrap().iter()
+                .any(|op| matches!(op, Instruction::UnaryF { op: UnaryFloatOp::Abs, .. }))
+        };
+        assert!(emits_abs(computed));
+        assert!(!emits_abs(explicit));
+        let mut vm = Interpreter::try_new_validated(Arc::new(module)).unwrap();
+        let arg = [Value::from_f64(-0.0)];
+        assert_eq!(vm.execute_function_with_args(computed, &arg).unwrap().as_f64().to_bits(), 0);
+        assert_eq!(vm.execute_function_with_args(explicit, &arg).unwrap().as_f64().to_bits(), (-0.0f64).to_bits());
+        assert_eq!(vm.execute_function_with_args(labels, &arg).unwrap().try_as_i64(), Some(1743));
+        assert_eq!(vm.execute_function_with_args(named, &arg).unwrap().try_as_i64(), Some(43));
+        assert_eq!(vm.execute_function_with_args(aliases, &arg).unwrap().try_as_i64(), Some(4753));
+        assert_eq!(vm.execute_function_with_args(arities, &arg).unwrap().try_as_i64(), Some(5919));
+    }
+}
+
+#[test]
+fn a_record_with_the_canonical_numeric_name_cannot_capture_the_alias_method() {
+    let source = r#"
+        implement Byte { public fn stamp(self) -> Int { 17 } }
+        module records {
+            public type UInt8 is { value: Int };
+            implement UInt8 { public fn stamp(self) -> Int { 91 } }
+            public fn sample() -> Int { let x = UInt8 { value: 1 }; x.stamp() }
+        }
+        public fn probe(x: Byte) -> Int { (x + x).stamp() * 100 + records.sample() }
+    "#;
+    let module = VbcCodegen::with_config(CodegenConfig::new("owner").with_strict_codegen())
+        .compile_module(&Parser::new(source).parse_module().unwrap()).unwrap();
+    let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
+    for image in [module, verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap()] {
+        let id = image.find_function_by_name("owner.probe").unwrap();
+        let mut vm = Interpreter::try_new_validated(Arc::new(image)).unwrap();
+        assert_eq!(vm.execute_function_with_args(id, &[verum_vbc::Value::from_i64(3)])
+            .unwrap().try_as_i64(), Some(1791));
+    }
+}
+
+#[test]
 fn linked_qualified_call_retains_a_transitive_borrow_without_a_new_bare_binding() {
     use verum_vbc::types::{CbgrTier, Mutability, TypeId, TypeRef};
     let f = Fixture::new();

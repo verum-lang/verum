@@ -4055,7 +4055,7 @@ impl VbcCodegen {
                 // and falls through to raw pointer arithmetic.
                 let base_ty = VbcCodegen::strip_generic_args(&type_name);
                 let qualified = declared_owner_id
-                    .and_then(|id| self.registered_owner_receiver_method(id, method))
+                    .and_then(|id| self.registered_owner_receiver_method(id, method, 2))
                     .or_else(|| self.registered_receiver_method(&type_name, method))
                     .unwrap_or_else(|| format!("{base_ty}.{method}"));
                 // SIBLING-IMPL selection by the RIGHT operand's type
@@ -4212,7 +4212,7 @@ impl VbcCodegen {
                     // never "Maybe<Int>.cmp").
                     let base_ty = VbcCodegen::strip_generic_args(&type_name);
                     let family_cmp = declared_owner_id
-                        .and_then(|id| self.registered_owner_receiver_method(id, "cmp"))
+                        .and_then(|id| self.registered_owner_receiver_method(id, "cmp", 2))
                         .or_else(|| self.registered_receiver_method(&type_name, "cmp"))
                         .unwrap_or_else(|| format!("{base_ty}.cmp"));
                     let declared_cmp = if let Some(receiver) = left_declaration.as_ref() {
@@ -17879,7 +17879,7 @@ impl VbcCodegen {
                     .is_some_and(|expanded| crate::receiver_methods::pointee(&expanded) == &owner))
         {
             owner.base_type_id()
-                .and_then(|id| self.registered_owner_receiver_method(id, method.name.as_str()))
+                .and_then(|id| self.registered_owner_receiver_method(id, method.name.as_str(), args.len() + 1))
                 .map(|name| (name, owner))
         } else { None };
         let (effective_method_name, receiver_result_declaration) = typed_receiver
@@ -34298,7 +34298,7 @@ impl VbcCodegen {
                 .and_then(|ty| crate::receiver_methods::pointee(&ty).base_type_id())
         };
         if let Some(owner_id) = declared_owner(left).or_else(|| declared_owner(right)) {
-            if let Some(eq_name) = self.registered_owner_receiver_method(owner_id, "eq")
+            if let Some(eq_name) = self.registered_owner_receiver_method(owner_id, "eq", 2)
                 && let Some(callable) = self.ctx.lookup_function(&eq_name)
             {
                 let canonical = self
