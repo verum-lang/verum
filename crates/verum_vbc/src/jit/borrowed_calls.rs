@@ -46,6 +46,7 @@ pub(crate) struct Sequence<'a> {
     pub caller: FunctionId,
     pub receiver: Reg,
     pub required: ViewKind,
+    pub(super) prepares_call: bool,
     steps: &'a [Wire],
     slots: &'a [JitSlot],
 }
@@ -133,17 +134,17 @@ enum Ready {
 pub(super) enum BorrowedRoute {
     Prepare,
     Link,
-    Native,
+    // Index in this caller's immutable table, valid for this probe only.
+    Native(u16),
 }
 
 impl Ready {
     #[inline]
-    fn route(&self, present: impl FnOnce(u16) -> bool) -> Option<BorrowedRoute> {
+    fn can_link(&self, present: impl FnOnce(u16) -> bool) -> bool {
         match self {
-            Self::Native(_) => Some(BorrowedRoute::Native),
-            Self::Fresh => Some(BorrowedRoute::Link),
-            Self::Waiting(operand) => present(*operand).then_some(BorrowedRoute::Link),
-            Self::Unaddressable => None,
+            Self::Fresh => true,
+            Self::Waiting(operand) => present(*operand),
+            Self::Native(_) | Self::Unaddressable => false,
         }
     }
 }
@@ -153,7 +154,9 @@ struct Group {
     type_id: TypeId,
     fields: u16,
     callee: FunctionId,
-    // Exclusive step interval [begin, end) of this single Ref and Call.
+    // Exclusive interval of one reader, including any preparation for
+    // an adjacent ordinary call. Never includes that call or its result.
+    prepares_call: bool,
     begin: u16,
     end: u16,
     // Group indices. The next child to link and the first incompatible
@@ -301,7 +304,25 @@ impl Body {
                     else {
                         continue;
                     };
-                    if root.writable || !is_scalar_rep(cf.return_rep) {
+                    if root.writable {
+                        continue;
+                    }
+                    if !is_scalar_rep(cf.return_rep) {
+                        // Only the existing Flow has proved the reference and
+                        // its moves. Keep that prefix on physical fallthrough
+                        // from the same reader. A gap or a changed root leaves
+                        // the next Ref to dispatch. No callee effects move.
+                        let first = usize::from(chain.begin);
+                        if let Some(previous) = plan.groups.last_mut()
+                            && previous.end == chain.begin
+                            && previous.receiver == chain.receiver
+                            && previous.required() == root.kind
+                            && plan.steps[first.checked_sub(1)?].next_pc == plan.steps[first].pc
+                        {
+                            complete = plan.steps.len();
+                            previous.end = u16::try_from(complete).ok()?;
+                            previous.prepares_call = true;
+                        }
                         continue;
                     }
                     let index = plan.groups.len() as u16;
@@ -312,6 +333,7 @@ impl Body {
                         type_id,
                         fields: field_count,
                         callee,
+                        prepares_call: false,
                         begin: chain.begin,
                         end: 0,
                         linked: index,
@@ -419,6 +441,7 @@ impl Body {
             caller,
             receiver: head.receiver,
             required: head.required(),
+            prepares_call: last.prepares_call,
             steps: &self.steps.as_slice()[usize::from(head.begin)..usize::from(last.end)],
             slots,
         })
@@ -463,7 +486,10 @@ impl JitCache {
         let &start = body.by_pc.get(&pc)?;
         let head = &body.groups[usize::from(start)];
         if let Some(ready) = head.ready.as_deref() {
-            return ready.route(present);
+            return match ready {
+                Ready::Native(_) => Some(BorrowedRoute::Native(start)),
+                _ => ready.can_link(present).then_some(BorrowedRoute::Link),
+            };
         }
         if head.linked >= head.limit || (head.limit == start + 1 && !head.unary) {
             return None;
@@ -526,8 +552,7 @@ impl JitCache {
         present: impl FnOnce(u16) -> bool,
     ) -> bool {
         self.ready_borrowed_plan(caller, pc)
-            .and_then(|ready| ready.route(present))
-            == Some(BorrowedRoute::Link)
+            .is_some_and(|ready| ready.can_link(present))
     }
 
     fn update_borrowed_plan(&mut self, caller: FunctionId, pc: u32, next: Ready) {
@@ -550,6 +575,26 @@ impl JitCache {
             None => Ready::Unaddressable,
         };
         self.update_borrowed_plan(caller, pc, next);
+    }
+
+    // The probe already resolved by_pc. Recheck the indexed group's
+    // exact Ref boundary on the same image without hashing the PC again.
+    #[inline]
+    pub(super) fn borrowed_group_at(
+        &self,
+        caller: FunctionId,
+        pc: u32,
+        index: u16,
+    ) -> Option<&super::borrowed_run::Group> {
+        let body = self.borrowed_plans.get(&caller)?.as_deref()?;
+        let head = body.groups.get(usize::from(index))?;
+        if body.steps.get(usize::from(head.begin))?.pc != pc {
+            return None;
+        }
+        match head.ready.as_deref()? {
+            Ready::Native(group) => Some(group),
+            _ => None,
+        }
     }
 
     pub(super) fn borrowed_group(

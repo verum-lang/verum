@@ -170,6 +170,8 @@ pub(super) struct Group {
     room: usize,
     segments: u64,
     loops: bool,
+    // Includes a possible outgoing loan. That call has no native result.
+    loans: u8,
     views: ViewPlan,
     results: List<ValueRep>,
     // 0 = shared loan, 1.. = one-based result in native order.
@@ -207,6 +209,7 @@ impl JitCache {
             room: 0,
             segments: 0,
             loops: false,
+            loans: 0,
             views: ViewPlan::default(),
             results: List::new(),
             writes: List::new(),
@@ -271,9 +274,10 @@ impl JitCache {
             };
             bindings[usize::from(dst.0)] = Some(binding);
         }
-        if refs != readers.len() || readers.is_empty() {
+        if refs != readers.len() + usize::from(sequence.prepares_call) || readers.is_empty() {
             return None;
         }
+        group.loans = u8::try_from(refs).ok()?;
         group.views = ViewPlan::pack(&layouts[..readers.len()], readers.as_mut_slice())?;
         for (i, binding) in bindings.iter().enumerate() {
             if let Some(id) = binding {
@@ -320,10 +324,14 @@ impl JitCache {
         {
             return Ok(false);
         }
-        if route != BorrowedRoute::Native && self.link_readers(state, caller, pc).is_none() {
-            return Ok(false);
-        }
-        let Some(group) = self.borrowed_group(caller, pc) else {
+        let selected = match route {
+            BorrowedRoute::Native(index) => self.borrowed_group_at(caller, pc, index),
+            BorrowedRoute::Prepare | BorrowedRoute::Link => {
+                self.link_readers(state, caller, pc)
+                    .and_then(|()| self.borrowed_group(caller, pc))
+            }
+        };
+        let Some(group) = selected else {
             return Ok(false);
         };
         let count = group.results.len() as u64;
@@ -428,7 +436,7 @@ impl Group {
         }
         state.cbgr_deref_source = None;
         let refs = &mut state.stats.cbgr_stats.tier0_refs;
-        *refs = refs.wrapping_add(self.results.len() as u64);
+        *refs = refs.wrapping_add(u64::from(self.loans));
         state.global_instruction_count = charged + exit.consumed(NATIVE_FUEL);
         state.call_stack.set_pc(self.resume);
         Ok(true)

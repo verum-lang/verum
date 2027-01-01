@@ -24,6 +24,24 @@ fn image(second_owner: Reg) -> List<u8> {
 }
 
 fn image_with(second_owner: Reg, rebind: bool, extend: impl FnOnce(&mut VbcModule)) -> List<u8> {
+    image_with_tail(
+        second_owner,
+        rebind,
+        &[I::GetF {
+            dst: Reg(7),
+            obj: ARG,
+            field_idx: 0,
+        }],
+        extend,
+    )
+}
+
+fn image_with_tail(
+    second_owner: Reg,
+    rebind: bool,
+    tail: &[I],
+    extend: impl FnOnce(&mut VbcModule),
+) -> List<u8> {
     let mut m = VbcModule::new("borrowed_execution".into());
     let mut row = TypeDescriptor {
         id: ROW,
@@ -61,12 +79,8 @@ fn image_with(second_owner: Reg, rebind: bool, extend: impl FnOnce(&mut VbcModul
         ]);
     }
     // Both results and the last surviving reference must be materialized.
+    root.extend(tail.iter().cloned());
     root.extend([
-        I::GetF {
-            dst: Reg(7),
-            obj: ARG,
-            field_idx: 0,
-        },
         I::BinaryF {
             op: BinaryFloatOp::Sub,
             dst: Reg(6),
@@ -324,8 +338,21 @@ fn separated_readers_rebind_without_emitting_or_counting_a_group() {
             *compiled.get_or_insert(cache.arena_code_bytes()),
             cache.arena_code_bytes()
         );
-        for &pc in &refs {
-            assert_eq!(cache.borrowed_group(ROOT, pc).is_some(), round > 1);
+        for (i, &pc) in refs.iter().enumerate() {
+            use crate::jit::borrowed_calls::BorrowedRoute;
+
+            let installed = cache.borrowed_group(ROOT, pc);
+            assert_eq!(installed.is_some(), round > 1);
+            if let Some(expected) = installed {
+                let route = cache.borrowed_route(&vm.state.module, ROOT, pc, |_| unreachable!());
+                let Some(BorrowedRoute::Native(index)) = route else {
+                    panic!("expected an installed reader at {pc}");
+                };
+                let indexed = cache.borrowed_group_at(ROOT, pc, index).unwrap();
+                assert!(std::ptr::eq(indexed, expected));
+                assert!(cache.borrowed_group_at(ROOT, refs[1 - i], index).is_none());
+                assert!(cache.borrowed_group_at(ROOT, pc, u16::MAX).is_none());
+            }
         }
         #[cfg(all(feature = "heap_census", feature = "dispatch_samples"))]
         {
@@ -558,4 +585,273 @@ fn hot_readers_rebase_the_loan_and_recheck_nested_frame_room() {
         traces.push(vm.state.call_stack.stack_trace());
     }
     assert_eq!(traces[0], traces[1]);
+}
+
+// A non-scalar successor owns its ordinary frame, including every fault.
+// Only the already verified loan moves can join the preceding reader group.
+const MAKE: FunctionId = FunctionId(3);
+const ARRAY: Reg = Reg(8);
+
+fn array_image(source: Reg, gap: bool) -> List<u8> {
+    use crate::instruction::CompareOp;
+    use verum_common::Heap;
+    let ty = TypeRef::Array {
+        element: Heap::new(TypeRef::Concrete(TypeId::FLOAT)),
+        length: 1,
+    };
+    let mut tail = List::new();
+    if gap {
+        tail.push(I::Nop);
+    }
+    tail.extend([
+        I::Ref {
+            dst: TEMP,
+            src: source,
+        },
+        I::Mov {
+            dst: ARG,
+            src: TEMP,
+        },
+        I::Call {
+            dst: TEMP,
+            func_id: MAKE.0,
+            args: RegRange::new(ARG, 1),
+        },
+        I::Mov {
+            dst: ARRAY,
+            src: TEMP,
+        },
+        I::LoadI {
+            dst: Reg(9),
+            value: 0,
+        },
+        I::GetE {
+            dst: Reg(7),
+            arr: ARRAY,
+            idx: Reg(9),
+        },
+        I::DropTyped {
+            src: ARRAY,
+            type_ref: ty.clone(),
+        },
+    ]);
+    image_with_tail(Reg(0), false, tail.as_slice(), |m| {
+        let mut make = m.get_function(READ).unwrap().clone();
+        make.name = m.intern_string("make");
+        make.id = MAKE;
+        make.register_count = 7;
+        make.return_type = ty;
+        make.bytecode_offset = m.bytecode.len() as u32;
+        make.bytecode_length = encode_instructions_with_fixup(
+            &[
+                I::NewList {
+                    dst: Reg(1),
+                    capacity_hint: 1,
+                },
+                I::GetF {
+                    dst: Reg(2),
+                    obj: Reg(0),
+                    field_idx: 0,
+                },
+                I::ListPush {
+                    list: Reg(1),
+                    val: Reg(2),
+                },
+                I::Mov {
+                    dst: Reg(3),
+                    src: Reg(1),
+                },
+                I::LoadI {
+                    dst: Reg(4),
+                    value: 0,
+                },
+                I::LoadF {
+                    dst: Reg(5),
+                    value: 0.0,
+                },
+                I::CmpF {
+                    op: CompareOp::Lt,
+                    dst: Reg(6),
+                    a: Reg(2),
+                    b: Reg(5),
+                },
+                I::JmpNot {
+                    cond: Reg(6),
+                    offset: 2,
+                },
+                I::LoadI {
+                    dst: Reg(4),
+                    value: 1,
+                },
+                I::SetE {
+                    arr: Reg(3),
+                    idx: Reg(4),
+                    value: Reg(2),
+                },
+                I::Mov {
+                    dst: Reg(5),
+                    src: Reg(3),
+                },
+                I::Ret { value: Reg(5) },
+            ],
+            &mut m.bytecode,
+        ) as u32;
+        m.add_function(make);
+    })
+}
+
+#[test]
+fn array_call_starts_once_after_a_complete_matching_loan() {
+    if !host_supports_native_jit() {
+        return;
+    }
+    for (source, gap, forward) in [
+        (Reg(0), false, true),
+        (Reg(0), true, false),
+        (Reg(1), false, false),
+    ] {
+        let bytes = array_image(source, gap);
+        let (mut vm, mut rows) = machine(&bytes, JitPolicy::AllowNative);
+        if source == Reg(1) {
+            rows.swap(0, 1);
+        }
+        for round in 0..3 {
+            let hits_before = hits(&vm);
+            let refs = vm.state.stats.cbgr_stats.tier0_refs;
+            let alloc = vm.state.heap.stats().total_allocs;
+            let frees = vm.state.heap.stats().total_frees;
+            let got = vm.execute_function_with_args(ROOT, &rows).unwrap();
+            assert_eq!(
+                got.try_as_f64(),
+                Some(if source == Reg(0) { 6.75 } else { -8.75 })
+            );
+            assert_eq!(vm.state.stats.cbgr_stats.tier0_refs - refs, 3);
+            assert_eq!(vm.state.heap.stats().total_allocs - alloc, 2);
+            if round > 0 {
+                assert_eq!(hits(&vm), (hits_before.0 + 1, hits_before.1 + 2));
+                assert_eq!(vm.state.heap.stats().total_frees - frees, 2);
+            }
+        }
+        let s = &mut vm.state;
+        let f = s.module.get_function(ROOT).unwrap();
+        let width = f.register_count;
+        let mut p = 0;
+        let mut pcs = List::new();
+        let wire = &s.module.bytecode[f.bytecode_offset as usize..];
+        for _ in 0..12 {
+            pcs.push(p as u32);
+            crate::bytecode::decode_instruction(wire, &mut p).unwrap();
+        }
+        // One Nop, two four-op readers, then either another Nop or a loan.
+        let entry = pcs[1];
+        let stop = if forward { pcs[11] } else { pcs[9] };
+        s.call_stack.push_frame(ROOT, width, 0, Reg(0)).unwrap();
+        s.registers.push_frame(width);
+        s.call_stack
+            .current_mut()
+            .unwrap()
+            .parameter_convention_checked = true;
+        s.set_reg(Reg(0), rows[0]);
+        s.set_reg(Reg(1), rows[1]);
+        s.set_reg(ARRAY, Value::from_i64(31));
+        s.set_pc(entry);
+        let refs = s.stats.cbgr_stats.tier0_refs;
+        let allocated = s.heap.stats().total_allocs;
+        let charged = s.global_instruction_count;
+        s.config.max_instructions = charged + 1;
+        assert!(!crate::jit::borrowed_run::execute(s, ROOT, entry).unwrap());
+        assert_eq!(
+            (
+                s.pc(),
+                s.global_instruction_count,
+                s.stats.cbgr_stats.tier0_refs
+            ),
+            (entry, charged, refs)
+        );
+        s.config.max_instructions = 0;
+        // The opening Ref is already charged. Include the outgoing loan
+        // at the exact-metering boundary, but never charge its Call.
+        let rest = if forward { 9 } else { 7 };
+        let edge = u64::MAX - crate::jit::NATIVE_FUEL - rest;
+        s.global_instruction_count = edge;
+        assert!(!crate::jit::borrowed_run::execute(s, ROOT, entry).unwrap());
+        assert_eq!(
+            (
+                s.pc(),
+                s.global_instruction_count,
+                s.stats.cbgr_stats.tier0_refs
+            ),
+            (entry, edge, refs)
+        );
+        s.global_instruction_count = charged;
+        assert!(crate::jit::borrowed_run::execute(s, ROOT, entry).unwrap());
+        assert_eq!(s.global_instruction_count, charged + rest);
+        assert_eq!(s.pc(), stop);
+        assert_eq!(s.call_stack.depth(), 1);
+        assert_eq!(s.get_reg(Reg(0)), rows[0]);
+        assert_eq!(s.get_reg(Reg(1)), rows[1]);
+        assert_eq!(s.get_reg(ARRAY), Value::from_i64(31));
+        assert_eq!(s.heap.stats().total_allocs, allocated);
+        assert_eq!(
+            s.stats.cbgr_stats.tier0_refs - refs,
+            if forward { 3 } else { 2 }
+        );
+        let arg = s.get_reg(ARG);
+        assert!(arg.is_cbgr_regref());
+        if forward {
+            assert_eq!(s.get_reg(TEMP), arg);
+            assert_eq!(arg.cbgr_regref_abs(), s.reg_base());
+            assert_eq!(
+                arg.cbgr_regref_generation(),
+                s.registers.get_generation(s.reg_base())
+            );
+        } else {
+            assert!(s.get_reg(TEMP).is_float());
+        }
+        let frame = s.call_stack.pop_frame().unwrap();
+        s.registers.pop_frame(frame.reg_base);
+    }
+}
+
+#[test]
+fn physical_array_store_fault_preserves_the_loan_and_parent_pc() {
+    if !host_supports_native_jit() {
+        return;
+    }
+    let bytes = array_image(Reg(0), false);
+    let mut trace = None;
+    for mode in [JitPolicy::Disabled, JitPolicy::AllowNative] {
+        let (mut vm, mut rows) = machine(&bytes, mode);
+        for _ in 0..2 {
+            vm.execute_function_with_args(ROOT, &rows).unwrap();
+        }
+        rows.swap(0, 1);
+        let refs = vm.state.stats.cbgr_stats.tier0_refs;
+        let alloc = vm.state.heap.stats().total_allocs;
+        assert!(matches!(
+            vm.execute_function_with_args(ROOT, &rows),
+            Err(InterpreterError::IndexOutOfBounds {
+                index: 1,
+                length: 1
+            })
+        ));
+        let s = &vm.state;
+        assert_eq!(s.stats.cbgr_stats.tier0_refs - refs, 3);
+        assert_eq!(s.heap.stats().total_allocs - alloc, 2);
+        assert_eq!(s.call_stack.depth(), 2);
+        assert_eq!(s.call_stack.current().unwrap().function, MAKE);
+        let base = s.call_stack.parent().unwrap().reg_base;
+        let arg = s.registers.get(base, ARG);
+        assert!(arg.is_cbgr_regref());
+        assert_eq!(arg, s.registers.get(base, TEMP));
+        assert_eq!(arg, s.get_reg(Reg(0)));
+        assert_eq!(s.registers.get(base, Reg(0)), rows[0]);
+        assert_eq!(s.registers.get(base, Reg(1)), rows[1]);
+        assert!(s.registers.get(base, ARRAY).is_unit());
+        let active = s.call_stack.stack_trace();
+        if let Some(expected) = &trace {
+            assert_eq!(&active, expected);
+        }
+        trace = Some(active);
+    }
 }
