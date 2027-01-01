@@ -38,6 +38,7 @@ mod jit_borrowed_execution;
 #[path = "../../tests/interpreter/jit_borrowed_aarch64.rs"]
 mod jit_borrowed_aarch64;
 pub mod exec_mem;
+mod liveness;
 #[cfg(feature = "dispatch_samples")]
 mod osr_samples;
 pub mod runtime_bridge;

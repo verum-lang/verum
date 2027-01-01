@@ -3283,296 +3283,285 @@ fn compute_function_liveness(
 ) -> List<RegisterSet> {
     let total = decoded.len();
     let all = RegisterSet::all(n_regs);
-    let mut is_handler = List::from_elem(false, total);
-    for (_, next_pc, instr) in decoded {
+    let mut handlers = List::new();
+    let mut flow = super::liveness::Flow::new(total);
+    let mut live = List::with_capacity(total);
+    for (i, (_, next_pc, instr)) in decoded.iter().enumerate() {
         if let Instruction::TryBegin { handler_offset } = instr {
             let target = i64::from(*next_pc) + i64::from(*handler_offset);
-            if let Ok(tpc) = u32::try_from(target)
-                && let Some(&hidx) = pc_to_full_idx.get(&tpc)
-            {
-                is_handler[hidx] = true;
-            } else {
-                // Unknown handler target: conservatively treat everything live.
+            let Some(&index) = u32::try_from(target).ok().and_then(|pc| pc_to_full_idx.get(&pc)) else {
                 return List::from_elem(all, total);
-            }
-        }
-    }
-
-    let mut live = List::from_elem(RegisterSet::default(), total);
-    // Every instruction can reach every handler under this conservative
-    // model. Rows grow monotonically, so maintain their union incrementally.
-    let mut handler_uses = RegisterSet::default();
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for i in (0..total).rev() {
-            let instr = &decoded[i].2;
-            let mut out = RegisterSet::default();
-
-            // Only successful successors see the destination definition.
-            let is_uncond_term = matches!(
-                instr,
-                Instruction::Jmp { .. }
-                    | Instruction::Ret { .. }
-                    | Instruction::RetV
-                    | Instruction::TailCall { .. }
-                    | Instruction::Throw { .. }
-                    | Instruction::RethrowException
-            );
-            if !is_uncond_term && i + 1 < total {
-                out = live[i + 1];
-            }
-            if let Some(tgt) = full_targets[i] {
-                out.merge(live[tgt]);
-            }
-
-            // Apply instruction def / use transfer conservatively.
-            let mut def: Option<usize> = None;
-            let mut use_all = false;
-            // A method call can read the entire register window. Build
-            // the mask directly so no transfer spills a list of operands.
-            let mut uses = RegisterSet::default();
-            let mut read = |r: usize| {
-                if r < n_regs {
-                    uses.insert(r);
-                }
             };
+            handlers.push(index);
+        }
+        let falls_through = !matches!(
+            instr,
+            Instruction::Jmp { .. }
+                | Instruction::Ret { .. }
+                | Instruction::RetV
+                | Instruction::TailCall { .. }
+                | Instruction::Throw { .. }
+                | Instruction::RethrowException
+        );
+        // Apply instruction def / use transfer conservatively.
+        let mut def: Option<usize> = None;
+        let mut use_all = false;
+        // A method call can read the entire register window. Build
+        // the mask directly so no transfer spills a list of operands.
+        let mut uses = RegisterSet::default();
+        let mut read = |r: usize| {
+            if r < n_regs {
+                uses.insert(r);
+            }
+        };
 
-            if let Some(d) = osr_instr_def(instr) {
-                def = Some(usize::from(d.0));
-                osr_instr_uses(instr, |u| {
-                    read(usize::from(u.0));
-                });
-            } else {
-                match instr {
-                    Instruction::Nop
-                    | Instruction::RetV
-                    | Instruction::Jmp { .. }
-                    | Instruction::TryBegin { .. }
-                    | Instruction::TryEnd
-                    | Instruction::RethrowException
-                    | Instruction::LocalStorage { .. }
-                    | Instruction::SetCallWitness { .. }
-                    | Instruction::BindMethodReceiver { .. }
-                    | Instruction::BindProtocolReceiver { .. }
-                    | Instruction::Spec { .. } => {}
-                    Instruction::DiscardException { dst }
-                    | Instruction::TypeLayout { dst, .. }
-                    | Instruction::TypeResource { dst, .. }
-                    | Instruction::TypeIdentity { dst, .. }
-                    | Instruction::TypeInspect { dst, .. }
-                    | Instruction::ProgramStaticGet { dst, .. }
-                    | Instruction::StaticSlotRef { dst, .. } => {
-                        def = Some(usize::from(dst.0));
-                    }
-                    Instruction::ProgramStaticSet { value, .. } => {
-                        read(usize::from(value.0));
-                    }
-                    Instruction::DerefMut { ref_reg, value } => {
-                        read(usize::from(ref_reg.0));
-                        read(usize::from(value.0));
-                    }
-                    Instruction::Concat { dst, a, b }
-                    | Instruction::CmpG { dst, a, b, .. } => {
-                        def = Some(usize::from(dst.0));
-                        read(usize::from(a.0));
-                        read(usize::from(b.0));
-                    }
-                    Instruction::MathExtended { sub_op, operands } => {
-                        if let Some((_, dst, src)) = decode_pure_unary_math_f64(*sub_op, operands) {
-                            def = Some(usize::from(dst.0));
-                            read(usize::from(src.0));
-                        } else {
-                            use_all = true;
-                        }
-                    }
-                    Instruction::JmpIf { cond, .. } | Instruction::JmpNot { cond, .. } => {
-                        read(usize::from(cond.0));
-                    }
-                    Instruction::JmpCmp { a, b, .. } => {
-                        read(usize::from(a.0));
-                        read(usize::from(b.0));
-                    }
-                    Instruction::SetE { arr, idx, value } => {
-                        read(usize::from(arr.0));
-                        read(usize::from(idx.0));
-                        read(usize::from(value.0));
-                    }
-                    Instruction::DropTyped { src, type_ref } => {
-                        def = Some(usize::from(src.0));
-                        if !is_trivial_scalar_type_ref(type_ref) {
-                            read(usize::from(src.0));
-                        }
-                    }
-                    Instruction::Ret { value } | Instruction::Throw { error: value } => {
-                        read(usize::from(value.0));
-                    }
-                    Instruction::New { dst, .. }
-                    | Instruction::NewList { dst, .. }
-                    | Instruction::NewMap { dst, .. }
-                    | Instruction::MakeVariantTyped { dst, .. } => {
-                        def = Some(usize::from(dst.0));
-                    }
-                    Instruction::GetF { dst, obj, .. } => {
-                        def = Some(usize::from(dst.0));
-                        read(usize::from(obj.0));
-                    }
-                    Instruction::ChkRef { ref_reg } => {
-                        read(usize::from(ref_reg.0));
-                    }
-                    Instruction::Ref { dst, src }
-                    | Instruction::RefMut { dst, src }
-                    | Instruction::RefLocal { dst, src }
-                    | Instruction::RefObj { dst, src }
-                    | Instruction::RefChecked { dst, src, .. }
-                    | Instruction::RefUnsafe { dst, src, .. }
-                    | Instruction::Deref { dst, ref_reg: src } => {
+        if let Some(d) = osr_instr_def(instr) {
+            def = Some(usize::from(d.0));
+            osr_instr_uses(instr, |u| {
+                read(usize::from(u.0));
+            });
+        } else {
+            match instr {
+                Instruction::Nop
+                | Instruction::RetV
+                | Instruction::Jmp { .. }
+                | Instruction::TryBegin { .. }
+                | Instruction::TryEnd
+                | Instruction::RethrowException
+                | Instruction::LocalStorage { .. }
+                | Instruction::SetCallWitness { .. }
+                | Instruction::BindMethodReceiver { .. }
+                | Instruction::BindProtocolReceiver { .. }
+                | Instruction::Spec { .. } => {}
+                Instruction::DiscardException { dst }
+                | Instruction::TypeLayout { dst, .. }
+                | Instruction::TypeResource { dst, .. }
+                | Instruction::TypeIdentity { dst, .. }
+                | Instruction::TypeInspect { dst, .. }
+                | Instruction::ProgramStaticGet { dst, .. }
+                | Instruction::StaticSlotRef { dst, .. } => {
+                    def = Some(usize::from(dst.0));
+                }
+                Instruction::ProgramStaticSet { value, .. } => {
+                    read(usize::from(value.0));
+                }
+                Instruction::DerefMut { ref_reg, value } => {
+                    read(usize::from(ref_reg.0));
+                    read(usize::from(value.0));
+                }
+                Instruction::Concat { dst, a, b }
+                | Instruction::CmpG { dst, a, b, .. } => {
+                    def = Some(usize::from(dst.0));
+                    read(usize::from(a.0));
+                    read(usize::from(b.0));
+                }
+                Instruction::MathExtended { sub_op, operands } => {
+                    if let Some((_, dst, src)) = decode_pure_unary_math_f64(*sub_op, operands) {
                         def = Some(usize::from(dst.0));
                         read(usize::from(src.0));
-                    }
-                    Instruction::SetF { obj, value, .. }
-                    | Instruction::ListPush {
-                        list: obj,
-                        val: value,
-                    }
-                    | Instruction::SetVariantData {
-                        variant: obj,
-                        value,
-                        ..
-                    } => {
-                        read(usize::from(obj.0));
-                        read(usize::from(value.0));
-                    }
-                    Instruction::Call { dst, args, .. } | Instruction::CallG { dst, args, .. } => {
-                        def = Some(usize::from(dst.0));
-                        for k in 0..u16::from(args.count) {
-                            read(usize::from(args.start.0.saturating_add(k)));
-                        }
-                    }
-                    Instruction::CallM {
-                        dst,
-                        receiver,
-                        args,
-                        ..
-                    } => {
-                        def = Some(usize::from(dst.0));
-                        read(usize::from(receiver.0));
-                        for k in 0..u16::from(args.count) {
-                            read(usize::from(args.start.0.saturating_add(k)));
-                        }
-                    }
-                    Instruction::Pack {
-                        dst,
-                        src_start,
-                        count,
-                    } => {
-                        def = Some(usize::from(dst.0));
-                        for k in 0..u16::from(*count) {
-                            read(usize::from(src_start.0.saturating_add(k)));
-                        }
-                    }
-                    Instruction::DebugPrint { value } => {
-                        read(usize::from(value.0));
-                    }
-                    Instruction::Assert { cond, .. } => {
-                        read(usize::from(cond.0));
-                    }
-                    Instruction::Panic { .. } => {}
-                    Instruction::PanicValue { message } => {
-                        read(usize::from(message.0));
-                    }
-                    Instruction::PanicAt {
-                        message,
-                        file,
-                        line,
-                        column,
-                    } => {
-                        read(usize::from(message.0));
-                        read(usize::from(file.0));
-                        read(usize::from(line.0));
-                        read(usize::from(column.0));
-                    }
-                    Instruction::TextExtended { sub_op, operands }
-                        if matches!(
-                            crate::instruction::TextSubOpcode::from_byte(*sub_op),
-                            Some(
-                                crate::instruction::TextSubOpcode::Copy
-                                    | crate::instruction::TextSubOpcode::ReleaseStorage
-                                    | crate::instruction::TextSubOpcode::ParseInt
-                                    | crate::instruction::TextSubOpcode::ParseFloat
-                                    | crate::instruction::TextSubOpcode::IntToText
-                                    | crate::instruction::TextSubOpcode::FloatToText
-                                    | crate::instruction::TextSubOpcode::UIntToText
-                                    | crate::instruction::TextSubOpcode::ByteLen
-                                    | crate::instruction::TextSubOpcode::CharLen
-                                    | crate::instruction::TextSubOpcode::IsEmpty
-                                    | crate::instruction::TextSubOpcode::IsUtf8
-                                    | crate::instruction::TextSubOpcode::AsBytes
-                                    | crate::instruction::TextSubOpcode::Capacity
-                                    | crate::instruction::TextSubOpcode::TryZeroOwned
-                            )
-                        ) =>
-                    {
-                        let mut cursor = 0usize;
-                        if let (Ok(dst), Ok(src)) = (
-                            crate::encoding::decode_reg(operands, &mut cursor),
-                            crate::encoding::decode_reg(operands, &mut cursor),
-                        ) && cursor == operands.len()
-                        {
-                            def = Some(usize::from(dst.0));
-                            read(usize::from(src.0));
-                        } else {
-                            use_all = true;
-                        }
-                    }
-                    Instruction::MemExtended { sub_op, operands }
-                        if *sub_op == crate::instruction::MemSubOpcode::ListFill.to_byte() =>
-                    {
-                        let mut cursor = 0usize;
-                        if let (Ok(list_r), Ok(val_r), Ok(cnt_r)) = (
-                            crate::encoding::decode_reg(operands, &mut cursor),
-                            crate::encoding::decode_reg(operands, &mut cursor),
-                            crate::encoding::decode_reg(operands, &mut cursor),
-                        ) && cursor == operands.len()
-                        {
-                            read(usize::from(list_r.0));
-                            read(usize::from(val_r.0));
-                            read(usize::from(cnt_r.0));
-                        } else {
-                            use_all = true;
-                        }
-                    }
-                    Instruction::DropRef { src } => {
-                        read(usize::from(src.0));
-                    }
-                    _ => {
+                    } else {
                         use_all = true;
                     }
                 }
-            }
-
-            if use_all {
-                out = all;
-            } else {
-                if let Some(d) = def
-                    && d < n_regs
-                {
-                    out.remove(d);
+                Instruction::JmpIf { cond, .. } | Instruction::JmpNot { cond, .. } => {
+                    read(usize::from(cond.0));
                 }
-                // A throwing call can leave before writing its destination.
-                // Merge handler inputs after killing only the successful edge.
-                out.merge(handler_uses);
-                out.merge(uses);
-            }
-            if live[i].merge(out) {
-                changed = true;
-                if is_handler[i] {
-                    handler_uses.merge(live[i]);
+                Instruction::JmpCmp { a, b, .. } => {
+                    read(usize::from(a.0));
+                    read(usize::from(b.0));
+                }
+                Instruction::SetE { arr, idx, value } => {
+                    read(usize::from(arr.0));
+                    read(usize::from(idx.0));
+                    read(usize::from(value.0));
+                }
+                Instruction::DropTyped { src, type_ref } => {
+                    def = Some(usize::from(src.0));
+                    if !is_trivial_scalar_type_ref(type_ref) {
+                        read(usize::from(src.0));
+                    }
+                }
+                Instruction::Ret { value } | Instruction::Throw { error: value } => {
+                    read(usize::from(value.0));
+                }
+                Instruction::New { dst, .. }
+                | Instruction::NewList { dst, .. }
+                | Instruction::NewMap { dst, .. }
+                | Instruction::MakeVariantTyped { dst, .. } => {
+                    def = Some(usize::from(dst.0));
+                }
+                Instruction::GetF { dst, obj, .. } => {
+                    def = Some(usize::from(dst.0));
+                    read(usize::from(obj.0));
+                }
+                Instruction::ChkRef { ref_reg } => {
+                    read(usize::from(ref_reg.0));
+                }
+                Instruction::Ref { dst, src }
+                | Instruction::RefMut { dst, src }
+                | Instruction::RefLocal { dst, src }
+                | Instruction::RefObj { dst, src }
+                | Instruction::RefChecked { dst, src, .. }
+                | Instruction::RefUnsafe { dst, src, .. }
+                | Instruction::Deref { dst, ref_reg: src } => {
+                    def = Some(usize::from(dst.0));
+                    read(usize::from(src.0));
+                }
+                Instruction::SetF { obj, value, .. }
+                | Instruction::ListPush {
+                    list: obj,
+                    val: value,
+                }
+                | Instruction::SetVariantData {
+                    variant: obj,
+                    value,
+                    ..
+                } => {
+                    read(usize::from(obj.0));
+                    read(usize::from(value.0));
+                }
+                Instruction::Call { dst, args, .. } | Instruction::CallG { dst, args, .. } => {
+                    def = Some(usize::from(dst.0));
+                    for k in 0..u16::from(args.count) {
+                        read(usize::from(args.start.0.saturating_add(k)));
+                    }
+                }
+                Instruction::CallM {
+                    dst,
+                    receiver,
+                    args,
+                    ..
+                } => {
+                    def = Some(usize::from(dst.0));
+                    read(usize::from(receiver.0));
+                    for k in 0..u16::from(args.count) {
+                        read(usize::from(args.start.0.saturating_add(k)));
+                    }
+                }
+                Instruction::Pack {
+                    dst,
+                    src_start,
+                    count,
+                } => {
+                    def = Some(usize::from(dst.0));
+                    for k in 0..u16::from(*count) {
+                        read(usize::from(src_start.0.saturating_add(k)));
+                    }
+                }
+                Instruction::DebugPrint { value } => {
+                    read(usize::from(value.0));
+                }
+                Instruction::Assert { cond, .. } => {
+                    read(usize::from(cond.0));
+                }
+                Instruction::Panic { .. } => {}
+                Instruction::PanicValue { message } => {
+                    read(usize::from(message.0));
+                }
+                Instruction::PanicAt {
+                    message,
+                    file,
+                    line,
+                    column,
+                } => {
+                    read(usize::from(message.0));
+                    read(usize::from(file.0));
+                    read(usize::from(line.0));
+                    read(usize::from(column.0));
+                }
+                Instruction::TextExtended { sub_op, operands }
+                    if matches!(
+                        crate::instruction::TextSubOpcode::from_byte(*sub_op),
+                        Some(
+                            crate::instruction::TextSubOpcode::Copy
+                                | crate::instruction::TextSubOpcode::ReleaseStorage
+                                | crate::instruction::TextSubOpcode::ParseInt
+                                | crate::instruction::TextSubOpcode::ParseFloat
+                                | crate::instruction::TextSubOpcode::IntToText
+                                | crate::instruction::TextSubOpcode::FloatToText
+                                | crate::instruction::TextSubOpcode::UIntToText
+                                | crate::instruction::TextSubOpcode::ByteLen
+                                | crate::instruction::TextSubOpcode::CharLen
+                                | crate::instruction::TextSubOpcode::IsEmpty
+                                | crate::instruction::TextSubOpcode::IsUtf8
+                                | crate::instruction::TextSubOpcode::AsBytes
+                                | crate::instruction::TextSubOpcode::Capacity
+                                | crate::instruction::TextSubOpcode::TryZeroOwned
+                        )
+                    ) =>
+                {
+                    let mut cursor = 0usize;
+                    if let (Ok(dst), Ok(src)) = (
+                        crate::encoding::decode_reg(operands, &mut cursor),
+                        crate::encoding::decode_reg(operands, &mut cursor),
+                    ) && cursor == operands.len()
+                    {
+                        def = Some(usize::from(dst.0));
+                        read(usize::from(src.0));
+                    } else {
+                        use_all = true;
+                    }
+                }
+                Instruction::MemExtended { sub_op, operands }
+                    if *sub_op == crate::instruction::MemSubOpcode::ListFill.to_byte() =>
+                {
+                    let mut cursor = 0usize;
+                    if let (Ok(list_r), Ok(val_r), Ok(cnt_r)) = (
+                        crate::encoding::decode_reg(operands, &mut cursor),
+                        crate::encoding::decode_reg(operands, &mut cursor),
+                        crate::encoding::decode_reg(operands, &mut cursor),
+                    ) && cursor == operands.len()
+                    {
+                        read(usize::from(list_r.0));
+                        read(usize::from(val_r.0));
+                        read(usize::from(cnt_r.0));
+                    } else {
+                        use_all = true;
+                    }
+                }
+                Instruction::DropRef { src } => {
+                    read(usize::from(src.0));
+                }
+                _ => {
+                    use_all = true;
                 }
             }
         }
+
+        live.push(if use_all { all } else { uses });
+        flow.set(
+            i,
+            def.filter(|&r| r < n_regs).map(|r| r as u16),
+            falls_through,
+            full_targets[i],
+        );
+    }
+    solve_live_rows(flow, &mut live);
+    // Every instruction can fail before its definition. First solve normal
+    // flow, then union the demand of all handlers into *every* row, including
+    // the handlers themselves. This is already closed: propagation of that
+    // same union through a normal edge can only remove bits. It is minimal
+    // since each handler's normal demand is required at every instruction.
+    if !handlers.is_empty() {
+        let mut exceptional = RegisterSet::default();
+        for &index in &handlers {
+            exceptional.merge(live[index]);
+        }
+        for row in &mut live {
+            row.merge(exceptional);
+        }
     }
     live
+}
+
+fn solve_live_rows(flow: super::liveness::Flow, live: &mut [RegisterSet]) {
+    flow.solve(|pred, at, def| {
+        let mut needed = live[at];
+        if let Some(reg) = def {
+            needed.remove(usize::from(reg));
+        }
+        live[pred].merge(needed)
+    });
 }
 
 /// Only the header row is needed after the native subgraph converges.
@@ -3585,36 +3574,34 @@ fn loop_header_liveness(
     n_regs: usize,
 ) -> RegisterSet {
     let mut live = List::from_elem(RegisterSet::default(), body.len());
-    loop {
-        let mut changed = false;
-        for rel in (0..body.len()).rev() {
-            if !reachable[rel] || deopt[rel] {
-                continue;
-            }
-            let mut needed = RegisterSet::default();
-            for &succ in succs[rel].iter().flatten() {
-                needed.merge(live[succ]);
-            }
-            let instr = &body[rel].2;
-            if let Some(dst) = osr_instr_def(instr)
-                && usize::from(dst.0) < n_regs
-            {
-                needed.remove(usize::from(dst.0));
-            }
-            // A read-modify-write reads the old destination.
-            osr_instr_uses(instr, |u| {
-                let r = usize::from(u.0);
-                if r < n_regs {
-                    needed.insert(r);
-                }
-            });
-            changed |= live[rel].merge(needed);
+    let mut flow = super::liveness::Flow::new(body.len());
+    for (i, (_, _, instr)) in body.iter().enumerate() {
+        if !reachable[i] || deopt[i] {
+            continue;
         }
-        if !changed {
-            return live[0];
-        }
+        let def = osr_instr_def(instr).map(|r| r.0).filter(|&r| usize::from(r) < n_regs);
+        osr_instr_uses(instr, |r| {
+            if usize::from(r.0) < n_regs {
+                live[i].insert(usize::from(r.0));
+            }
+        });
+        let [first, second] = succs[i];
+        let next = Some(i + 1);
+        let (fall, jump) = if first == next {
+            (true, second)
+        } else {
+            debug_assert!(first.is_none() || second.is_none() || second == next);
+            (second == next, first.or(second))
+        };
+        flow.set(i, def, fall, jump);
     }
+    solve_live_rows(flow, &mut live);
+    live[0]
 }
+
+#[cfg(test)]
+#[path = "../../tests/interpreter/jit_flow_contract.rs"]
+mod flow_contract;
 
 fn osr_instr_def(instr: &Instruction) -> Option<Reg> {
     match instr {

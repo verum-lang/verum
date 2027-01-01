@@ -694,10 +694,8 @@ pub(crate) fn compute_region_liveness(region: &VerifiedScalarRegion) -> RegionLi
     let n = region.instructions.len();
     let reg_count = region.register_count.max(1);
     let words = usize::from(reg_count).div_ceil(64).max(1);
-    let mut uses = List::with_capacity(n * words);
-    uses.resize(n * words, 0u64);
-    let mut defs = List::with_capacity(n * words);
-    defs.resize(n * words, 0u64);
+    let mut live_in = List::from_elem(0u64, n * words);
+    let mut flow = super::liveness::Flow::new(n);
     for (i, item) in region.instructions.iter().enumerate() {
         let base = i * words;
         // A failing guard observes the incoming destination as well as every
@@ -708,69 +706,51 @@ pub(crate) fn compute_region_liveness(region: &VerifiedScalarRegion) -> RegionLi
             item.for_each_deopt_resume_index(i, n, |resume| {
                 for (r, kind) in region.instructions[resume].in_slot_kinds.iter().enumerate() {
                     if kind.is_live_value() {
-                        uses[resume * words + r / 64] |= 1u64 << (r & 63);
+                        live_in[resume * words + r / 64] |= 1u64 << (r & 63);
                     }
                 }
             });
         }
+        let mut definition = None;
         instr_uses_defs(
             item,
             reg_count,
             |r| {
                 let w = usize::from(r) / 64;
                 if w < words {
-                    uses[base + w] |= 1u64 << (usize::from(r) & 63);
+                    live_in[base + w] |= 1u64 << (usize::from(r) & 63);
                 }
             },
             |r| {
-                let w = usize::from(r) / 64;
-                if w < words {
-                    defs[base + w] |= 1u64 << (usize::from(r) & 63);
-                }
+                // The native instruction set has at most one destination.
+                // If a future operation has several, never forget a live
+                // value by silently keeping just the last definition.
+                assert!(definition.is_none());
+                definition = Some(r);
             },
         );
+        let branch = item.branch_target.map(|(t, _, _)| t).filter(|&t| t < n);
+        let (fall, jump) = match item.instr {
+            Instruction::Ret { .. } | Instruction::RetV => (false, None),
+            Instruction::Jmp { .. } => (false, branch),
+            Instruction::JmpIf { .. } | Instruction::JmpNot { .. } | Instruction::JmpCmp { .. } => (true, branch),
+            _ => (true, None),
+        };
+        flow.set(i, definition, fall, jump);
     }
-    let mut live_in = List::with_capacity(n * words);
-    live_in.resize(n * words, 0u64);
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for i in (0..n).rev() {
-            let item = &region.instructions[i];
-            let base = i * words;
-            let (s0, s1) = match &item.instr {
-                Instruction::Ret { .. } | Instruction::RetV => (None, None),
-                Instruction::Jmp { .. } => (
-                    item.branch_target.map(|(t, _, _)| t).filter(|&t| t < n),
-                    None,
-                ),
-                Instruction::JmpIf { .. }
-                | Instruction::JmpNot { .. }
-                | Instruction::JmpCmp { .. } => (
-                    item.branch_target.map(|(t, _, _)| t).filter(|&t| t < n),
-                    (i + 1 < n).then_some(i + 1),
-                ),
-                _ => ((i + 1 < n).then_some(i + 1), None),
-            };
-            for w in 0..words {
-                let mut out_w = 0u64;
-                if let Some(t) = s0 {
-                    out_w |= live_in[t * words + w];
-                }
-                if let Some(t) = s1 {
-                    out_w |= live_in[t * words + w];
-                }
-                let in_w = uses[base + w] | (out_w & !defs[base + w]);
-                if in_w != live_in[base + w] {
-                    live_in[base + w] = in_w;
-                    changed = true;
-                }
+    flow.solve(|pred, at, def| {
+        let mut changed = false;
+        for w in 0..words {
+            let mut bits = live_in[at * words + w];
+            if let Some(r) = def && usize::from(r) / 64 == w {
+                bits &= !(1u64 << (r & 63));
             }
+            let dest = &mut live_in[pred * words + w];
+            changed |= bits & !*dest != 0;
+            *dest |= bits;
         }
-        if !region.has_backedge {
-            break;
-        }
-    }
+        changed
+    });
     RegionLiveness {
         words_per_instr: words,
         live_in,
