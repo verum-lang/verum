@@ -209,6 +209,82 @@ fn check_shadow() -> Int { split(23) }
 }
 
 #[test]
+fn split_locals_use_typed_cleanup_before_return_and_preserve_copied_text() {
+    use verum_vbc::types::{TypeId, TypeRef};
+    let module = Arc::new(compile_and_roundtrip(
+        r#"
+        fn count_fields(line: &Text) -> Int {
+            let fields = line.split("/");
+            fields.len()
+        }
+        fn keep_field(line: &Text) -> Text {
+            let fields = line.split("/");
+            let saved: Text = fields[0];
+            saved
+        }
+        fn keep_trimmed(line: &Text) -> Text {
+            let fields = line.split("/");
+            fields[1].trim()
+        }
+    "#,
+    ));
+    let count = find_fn(&module, "count_fields");
+    let f = module.get_function(count).unwrap();
+    let start = f.bytecode_offset as usize;
+    let ops =
+        decode_instructions(&module.bytecode[start..start + f.bytecode_length as usize]).unwrap();
+    // An unwind-only DropTyped is insufficient. This straight-line body
+    // must retire the actual List before leaving the protected region.
+    let owner = ops
+        .iter()
+        .find_map(|op| match op {
+            Instruction::Len { arr, .. } => Some(*arr),
+            _ => None,
+        })
+        .expect("List length");
+    assert!(
+        ops.iter()
+            .take_while(|op| !matches!(op, Instruction::TryEnd))
+            .any(|op| matches!(
+                op, Instruction::DropTyped {
+                    src,
+                    type_ref: TypeRef::Instantiated { base: TypeId::LIST, args },
+                } if *src == owner && args.as_slice() == [TypeRef::Concrete(TypeId::TEXT)]
+            )),
+        "normal exit lost the element type: {ops:?}"
+    );
+
+    let mut vm = Interpreter::try_new_validated(module.clone()).unwrap();
+    let source = "first long field/   second long field  /tail";
+    let line = vm.alloc_string(source).unwrap();
+    let saved = vm
+        .execute_function_with_args(find_fn(&module, "keep_field"), &[line])
+        .unwrap();
+    let trimmed = vm
+        .execute_function_with_args(find_fn(&module, "keep_trimmed"), &[line])
+        .unwrap();
+    assert_eq!(
+        vm.execute_function_with_args(count, &[line])
+            .unwrap()
+            .as_i64(),
+        3
+    );
+    let live = vm.state.heap.object_count();
+    for _ in 0..32 {
+        assert_eq!(
+            vm.execute_function_with_args(count, &[line])
+                .unwrap()
+                .as_i64(),
+            3
+        );
+        assert_eq!(vm.state.heap.object_count(), live);
+        assert_eq!(vm.read_text(line).as_deref(), Some(source));
+        assert_eq!(vm.read_text(saved).as_deref(), Some("first long field"));
+        assert_eq!(vm.read_text(trimmed).as_deref(), Some("second long field"));
+    }
+}
+
+#[test]
 fn vbc_below_2_164_rejects_split_and_fxhash_sub_opcodes() {
     let source = r#"
 @intrinsic("text_split_checked")

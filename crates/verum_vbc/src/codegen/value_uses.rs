@@ -1291,6 +1291,11 @@ impl super::VbcCodegen {
             && (matches!(ty, TypeRef::Reference { .. } | TypeRef::Tuple(_) | TypeRef::Generic(_)
                 | TypeRef::Function { .. } | TypeRef::Rank2Function { .. })
                 || ty.fixed_array_parts().is_some() || ty.runtime_array_element().is_some()
+                // The builtin List carrier may have no nominal descriptor.
+                // Keep the element witness on normal exit just as on unwind.
+                // DropRef cannot recover ownership of its Text elements.
+                || matches!(ty, TypeRef::Instantiated { base: crate::types::TypeId::LIST, args }
+                    if matches!(args.as_slice(), [TypeRef::Concrete(crate::types::TypeId::TEXT)]))
                 || matches!(ty, TypeRef::Concrete(base)
                     if crate::drop_plan::builtin_drop_plan(*base).is_some())
                 || matches!(ty, TypeRef::Concrete(base) | TypeRef::Instantiated { base, .. }
