@@ -1059,7 +1059,21 @@ pub fn expr_to_smtlib_env(
 
 fn literal_to_smtlib(lit: &verum_ast::literal::Literal) -> SmtResult {
     match &lit.kind {
-        LiteralKind::Int(n) => Ok(format!("{}", n.value)),
+        LiteralKind::Int(n) => {
+            // Match the goal-side translator before formatting the axiom.
+            // The high half of an explicit U128 is stored in signed bits.
+            let (upper, value) = crate::translate::integer_order_key(n);
+            if upper {
+                Ok(u128::from_be_bytes(value.to_be_bytes()).to_string())
+            } else if value < 0 && matches!(&n.suffix, Some(verum_ast::literal::IntSuffix::I128)) {
+                // A signed leaf is an application of unary minus in SMT-LIB.
+                // The registry would reject "-1" as an undeclared name.
+                // Do not promote ambiguous legacy leaves to usable axioms.
+                Ok(format!("(- {})", value.unsigned_abs()))
+            } else {
+                Ok(value.to_string())
+            }
+        }
         LiteralKind::Bool(b) => Ok(if *b { "true" } else { "false" }.to_string()),
         LiteralKind::Float(f) => Ok(format!("{}", f.value)),
         _ => Err(SmtTranslateError::UnsupportedExpr {
@@ -1657,51 +1671,53 @@ fn fold_stmts(
     Some(())
 }
 
-/// The value of an expression when it is a CONSTANT, and nothing
-/// otherwise.
+/// The same ordered key as the SMT translator uses. Compare literal
+/// magnitudes over the whole domain. Arithmetic is limited to checked
+/// signed values, so an upper U128 cannot become a negative operand.
 ///
 /// Deliberately total on failure: every arm that is not certain answers
 /// `None`, so an unrolling driven by this stops rather than proceeding
 /// on a guess.
-fn const_eval_int(e: &Expr) -> Option<i128> {
+fn const_eval_int(e: &Expr) -> Option<(bool, i128)> {
     use verum_ast::expr::BinOp;
     use verum_ast::literal::LiteralKind;
+    let signed = |(upper, value): (bool, i128)| (!upper).then_some(value);
     match &e.kind {
         ExprKind::Literal(lit) => match &lit.kind {
-            LiteralKind::Int(i) => Some(i.value as i128),
+            // In source, a leading minus is a unary expression. A legacy
+            // untagged negative leaf cannot justify selecting a loop path.
+            LiteralKind::Int(i) if i.value < 0 && i.suffix.is_none() => None,
+            LiteralKind::Int(i) => Some(crate::translate::integer_order_key(i)),
             _ => None,
         },
         ExprKind::Paren(inner) => const_eval_int(inner),
         ExprKind::Unary {
             op: verum_ast::UnOp::Neg,
             expr: inner,
-        } => const_eval_int(inner).map(|v| -v),
+        } => signed(const_eval_int(inner)?)?
+            .checked_neg()
+            .map(|v| (false, v)),
         ExprKind::Binary { op, left, right } => {
-            let l = const_eval_int(left)?;
-            let r = const_eval_int(right)?;
+            let l = signed(const_eval_int(left)?)?;
+            let r = signed(const_eval_int(right)?)?;
+            // The symbolic bitwise result is sign-extended from BV64.
+            // Low bits commute with &, | and ^. The complete result
+            // agrees iff the i128 result fits signed i64.
+            let bitwise = |result: i128| i64::try_from(result).ok().map(i128::from);
             match op {
                 BinOp::Add => l.checked_add(r),
                 BinOp::Sub => l.checked_sub(r),
                 BinOp::Mul => l.checked_mul(r),
-                BinOp::Div => {
-                    if r == 0 {
-                        None
-                    } else {
-                        l.checked_div(r)
-                    }
-                }
-                BinOp::Rem => {
-                    if r == 0 {
-                        None
-                    } else {
-                        l.checked_rem(r)
-                    }
-                }
-                BinOp::BitAnd => Some(l & r),
-                BinOp::BitOr => Some(l | r),
-                BinOp::BitXor => Some(l ^ r),
+                // Source division truncates towards zero. SMT-LIB requires
+                // a nonnegative remainder. Fold only on their common domain.
+                BinOp::Div if l >= 0 || l.checked_rem(r)? == 0 => l.checked_div(r),
+                BinOp::Rem => l.checked_rem(r).filter(|rem| *rem >= 0),
+                BinOp::BitAnd => bitwise(l & r),
+                BinOp::BitOr => bitwise(l | r),
+                BinOp::BitXor => bitwise(l ^ r),
                 _ => None,
             }
+            .map(|v| (false, v))
         }
         _ => None,
     }
