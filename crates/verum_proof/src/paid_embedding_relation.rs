@@ -35,15 +35,19 @@ struct Site<'a> {
     fresh: bool,
 }
 
-fn sites<'a>(words: &[&'a str], other: &[&str], mask: &[usize]) -> Box<[Site<'a>]> {
+fn sites<'a>(
+    words: &[path::Word<'a>],
+    other: &[path::Word<'_>],
+    mask: &[usize],
+) -> Box<[Site<'a>]> {
     words
         .iter()
         .enumerate()
-        .map(|(i, &word)| Site {
-            word,
+        .map(|(i, word)| Site {
+            word: word.text,
             selected: mask.contains(&i),
-            total: words.iter().filter(|&&w| w == word).count(),
-            fresh: !other.contains(&word),
+            total: words.iter().filter(|w| w.text == word.text).count(),
+            fresh: !other.iter().any(|w| w.text == word.text),
         })
         .collect()
 }
@@ -54,8 +58,18 @@ pub fn derive(
     axes: [path::Sequence<'_>; 2],
     scopes: [scope::Scope<'_>; 2],
 ) -> Result<Relation, Error> {
-    // Bound preliminary indexing before allocation. Only the existing Plan
-    // parser and scope checker can admit these tokens and declarations.
+    bounds(axes, scopes)?;
+    let axes = path::Axis::for_relation(axes).map_err(Error::Plan)?;
+    let cells = matrix(&axes, scopes)?;
+    let root = path::plan_pin(&axes, &cells, true).map_err(Error::Plan)?;
+    Ok(Relation {
+        root,
+        columns: axes[1].words().len(),
+        cells,
+    })
+}
+
+fn bounds(axes: [path::Sequence<'_>; 2], scopes: [scope::Scope<'_>; 2]) -> Result<(), Error> {
     for side in 0..2 {
         if !scopes[side].closed {
             return Err(Error::Plan(path::Failure::Incomplete));
@@ -67,19 +81,21 @@ pub fn derive(
             return Err(Error::Plan(path::Failure::Limit));
         }
     }
-    let [a, b] = axes.map(|axis| {
-        axis.text
-            .trim_ascii_end()
-            .trim_end_matches('?')
-            .split_ascii_whitespace()
-            .take(129)
-            .collect::<Box<[_]>>()
-    });
-    if a.len() > 128 || b.len() > 128 {
-        return Err(Error::Plan(path::Failure::Limit));
+    Ok(())
+}
+
+fn matrix(axes: &[path::Axis<'_>; 2], scopes: [scope::Scope<'_>; 2]) -> Result<Box<[Cell]>, Error> {
+    scope::check_axes(axes, scopes).map_err(Error::Scope)?;
+    let [a, b] = axes.each_ref().map(|axis| axis.words());
+    // The scope checks establish both subtractions are defined.
+    if scopes[0].mask.is_empty()
+        || a.len() >= b.len()
+        || a.len() - scopes[0].mask.len() != b.len() - scopes[1].mask.len()
+    {
+        return Err(Error::Shape);
     }
-    let left = sites(&a, &b, scopes[0].mask);
-    let right = sites(&b, &a, scopes[1].mask);
+    let left = sites(a, b, scopes[0].mask);
+    let right = sites(b, a, scopes[1].mask);
     let cells: Box<[Cell]> = left
         .iter()
         .flat_map(|x| {
@@ -95,26 +111,7 @@ pub fn derive(
             })
         })
         .collect();
-    let plan = path::Plan {
-        left: axes[0],
-        right: axes[1],
-        relation: &cells,
-        closed: true,
-    };
-    let root = plan.pin().map_err(Error::Plan)?;
-    scope::check(plan, root, scopes).map_err(Error::Scope)?;
-    // The scope checks establish both subtractions are defined.
-    if scopes[0].mask.is_empty()
-        || a.len() >= b.len()
-        || a.len() - scopes[0].mask.len() != b.len() - scopes[1].mask.len()
-    {
-        return Err(Error::Shape);
-    }
-    Ok(Relation {
-        root,
-        columns: b.len(),
-        cells,
-    })
+    Ok(cells)
 }
 
 /// Match one typed submission against the independently registered slot.
@@ -124,29 +121,34 @@ pub fn check(
     plan: path::Plan<'_>,
     scopes: [scope::Scope<'_>; 2],
 ) -> Result<(), Error> {
-    let root = plan.pin().map_err(Error::Plan)?;
-    let matrix = derive([plan.left, plan.right], scopes)?;
+    checked_input(slot, plan, scopes).map(|_| ())
+}
+
+pub(crate) fn checked_input<'a>(
+    slot: Slot<'_>,
+    plan: path::Plan<'a>,
+    scopes: [scope::Scope<'_>; 2],
+) -> Result<path::Input<'a>, Error> {
+    let input = plan.input().map_err(Error::Plan)?;
+    bounds([plan.left, plan.right], scopes)?;
+    let expected = matrix(input.axes(), scopes)?;
     for (side, scope) in scopes.iter().enumerate() {
         if slot.masks[side] != scope.mask {
             return Err(Error::Mask(side));
         }
     }
-    if root != slot.root {
+    if input.pin() != slot.root {
         return Err(Error::Plan(path::Failure::Approval));
     }
     // Both complete matrices have the same nonempty axes. Check every
     // coordinate, including cells never visited by either path scan.
-    if let Some(k) = matrix
-        .cells
-        .iter()
-        .zip(plan.relation)
-        .position(|(x, y)| x != y)
-    {
+    if let Some(k) = expected.iter().zip(plan.relation).position(|(x, y)| x != y) {
+        let columns = input.axes()[1].words().len();
         return Err(Error::Pair {
-            left: k / matrix.columns,
-            right: k % matrix.columns,
-            expected: matrix.cells[k],
+            left: k / columns,
+            right: k % columns,
+            expected: expected[k],
         });
     }
-    Ok(())
+    Ok(input)
 }

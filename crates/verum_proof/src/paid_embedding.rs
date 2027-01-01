@@ -97,42 +97,89 @@ pub struct Checked {
     pub steps: usize,
 }
 
-impl Sequence<'_> {
-    fn parse(self) -> Result<Box<[Span]>, Failure> {
-        if self.text.len() > 4096 || self.owner.len() > 1024 {
-            return Err(Failure::Limit);
+#[derive(Clone, Copy)]
+pub(crate) struct Word<'a> {
+    pub text: &'a str,
+    pub span: Span,
+}
+
+/// Private construction keeps every word paired with its original raw axis.
+pub(crate) struct Axis<'a> {
+    sequence: Sequence<'a>,
+    words: Box<[Word<'a>]>,
+}
+
+// Only the capped width is available on a rejected axis. This preserves
+// the distinct diagnostic priorities of direct and relation admission.
+struct Scan<'a> {
+    width: usize,
+    checked: Result<Axis<'a>, Failure>,
+}
+
+impl<'a> Axis<'a> {
+    pub(crate) fn words(&self) -> &[Word<'a>] {
+        &self.words
+    }
+
+    fn scan(sequence: Sequence<'a>) -> Scan<'a> {
+        if sequence.text.len() > 4096 {
+            return Scan {
+                width: 0,
+                checked: Err(Failure::Limit),
+            };
         }
-        let text = self.text.trim_ascii_end();
-        let body = text.strip_suffix('?').unwrap_or(text);
-        if !self.owner.is_ascii()
-            || self.owner.trim_ascii().is_empty()
-            || body.trim_ascii().is_empty()
+        // Count at most one excess word. All trailing '?' are removed for
+        // counting only. More than one marker fails syntax validation.
+        let text = sequence.text.trim_ascii_end();
+        let body = text.trim_end_matches('?');
+        let words: Box<[_]> = body
+            .split_ascii_whitespace()
+            .take(WIDTH + 1)
+            .map(|word| {
+                let start = word.as_ptr().addr() - sequence.text.as_ptr().addr();
+                Word {
+                    text: word,
+                    span: Span {
+                        start,
+                        end: start + word.len(),
+                    },
+                }
+            })
+            .collect();
+        let width = words.len();
+        let owner = sequence.owner;
+        let checked = if owner.len() > 1024 {
+            Err(Failure::Limit)
+        } else if !owner.is_ascii()
+            || owner.trim_ascii().is_empty()
+            || width == 0
+            || text.len() - body.len() > 1
             || !body
                 .bytes()
                 .all(|b| b.is_ascii_alphabetic() || b.is_ascii_whitespace())
         {
-            return Err(Failure::Unsupported);
-        }
-        if body.split_ascii_whitespace().count() > WIDTH {
+            Err(Failure::Unsupported)
+        } else if width > WIDTH {
+            Err(Failure::Limit)
+        } else {
+            Ok(Self { sequence, words })
+        };
+        Scan { width, checked }
+    }
+
+    /// A relation request enforces both physical widths before classifying
+    /// syntax. Direct Plan admission instead checks each axis in order.
+    pub(crate) fn for_relation(axes: [Sequence<'a>; 2]) -> Result<[Self; 2], Failure> {
+        let [a, b] = axes.map(Self::scan);
+        if a.width > WIDTH || b.width > WIDTH {
             return Err(Failure::Limit);
         }
-        // The spans refer to the raw input, including any leading whitespace.
-        Ok(body
-            .split_ascii_whitespace()
-            .map(|word| {
-                let start = word.as_ptr().addr() - body.as_ptr().addr();
-                Span {
-                    start,
-                    end: start + word.len(),
-                }
-            })
-            .collect())
+        Ok([a.checked?, b.checked?])
     }
 }
 
-struct Input<'a> {
-    left: Box<[Span]>,
-    right: Box<[Span]>,
+pub(crate) struct Input<'a> {
+    axes: [Axis<'a>; 2],
     relation: &'a [Cell],
     pin: [u8; 32],
 }
@@ -144,43 +191,59 @@ impl<'a> Plan<'a> {
         Ok(self.input()?.pin)
     }
 
-    fn input(self) -> Result<Input<'a>, Failure> {
+    pub(crate) fn input(self) -> Result<Input<'a>, Failure> {
         if self.relation.len() > WIDTH * WIDTH {
             return Err(Failure::Limit);
         }
-        let left = self.left.parse()?;
-        let right = self.right.parse()?;
-        let size = left.len() * right.len();
-        if !self.closed || self.relation.len() < size {
-            return Err(Failure::Incomplete);
-        }
-        if self.relation.len() != size {
-            return Err(Failure::ExtraCells);
-        }
-        let mut h = blake3::Hasher::new_derive_key(PROFILE);
-        for seq in [self.left, self.right] {
-            for value in [seq.owner, seq.text] {
-                h.update(&(value.len() as u64).to_le_bytes());
-                h.update(value.as_bytes());
-            }
-        }
-        for cell in self.relation {
-            h.update(&[match cell {
-                Cell::Unknown => return Err(Failure::Incomplete),
-                Cell::Forbidden => 0,
-                Cell::Allowed => 1,
-            }]);
-        }
+        let axes = [
+            Axis::scan(self.left).checked?,
+            Axis::scan(self.right).checked?,
+        ];
+        let pin = plan_pin(&axes, self.relation, self.closed)?;
         Ok(Input {
-            left,
-            right,
+            axes,
             relation: self.relation,
-            pin: h.finalize().into(),
+            pin,
         })
     }
 }
 
-impl Input<'_> {
+pub(crate) fn plan_pin(
+    axes: &[Axis<'_>; 2],
+    relation: &[Cell],
+    closed: bool,
+) -> Result<[u8; 32], Failure> {
+    let size = axes[0].words.len() * axes[1].words.len();
+    if !closed || relation.len() < size {
+        return Err(Failure::Incomplete);
+    }
+    if relation.len() != size {
+        return Err(Failure::ExtraCells);
+    }
+    let mut h = blake3::Hasher::new_derive_key(PROFILE);
+    for seq in axes.iter().map(|axis| axis.sequence) {
+        for value in [seq.owner, seq.text] {
+            h.update(&(value.len() as u64).to_le_bytes());
+            h.update(value.as_bytes());
+        }
+    }
+    for cell in relation {
+        h.update(&[match cell {
+            Cell::Unknown => return Err(Failure::Incomplete),
+            Cell::Forbidden => 0,
+            Cell::Allowed => 1,
+        }]);
+    }
+    Ok(h.finalize().into())
+}
+
+impl<'a> Input<'a> {
+    pub(crate) fn axes(&self) -> &[Axis<'a>; 2] {
+        &self.axes
+    }
+    pub(crate) fn pin(&self) -> [u8; 32] {
+        self.pin
+    }
     // By induction the earliest greedy image of i is <= f(i) for any
     // feasible map f: all later positions remain available to the next row.
     // Reverse both orders for the upper bound. Exhaustion proves impossibility.
@@ -198,7 +261,8 @@ impl Input<'_> {
         if path.len() > WIDTH {
             return Err(Failure::Limit);
         }
-        if blocked.is_none() && path.len() < self.left.len() {
+        let [a, b] = &self.axes;
+        if blocked.is_none() && path.len() < a.words.len() {
             return Err(Failure::Incomplete);
         }
         let index = |len: usize, i: usize| match side {
@@ -206,10 +270,10 @@ impl Input<'_> {
             Direction::Latest => len - 1 - i,
         };
         let mut cursor = 0;
-        let n = self.right.len();
-        for step in 0..self.left.len() {
-            let i = index(self.left.len(), step);
-            let left = self.left[i];
+        let n = b.words.len();
+        for step in 0..a.words.len() {
+            let i = index(a.words.len(), step);
+            let left = a.words[i].span;
             let right = loop {
                 if cursor == n {
                     if path.len() == step && blocked == Some(left) {
@@ -221,7 +285,7 @@ impl Input<'_> {
                 let j = index(n, cursor);
                 cursor += 1;
                 if self.relation[i * n + j] == Cell::Allowed {
-                    break self.right[j];
+                    break b.words[j].span;
                 }
             };
             if path.len() <= step {
@@ -231,7 +295,7 @@ impl Input<'_> {
                 return Err(Failure::Mismatch(side));
             }
         }
-        if blocked.is_some() || path.len() != self.left.len() {
+        if blocked.is_some() || path.len() != a.words.len() {
             return Err(Failure::Mismatch(side));
         }
         Ok((path, None))
@@ -247,7 +311,15 @@ pub fn verify(
     evidence: Evidence<'_>,
     budget: usize,
 ) -> Result<Checked, Failure> {
-    let input = plan.input()?;
+    replay(&plan.input()?, approved, evidence, budget)
+}
+
+pub(crate) fn replay(
+    input: &Input<'_>,
+    approved: [u8; 32],
+    evidence: Evidence<'_>,
+    budget: usize,
+) -> Result<Checked, Failure> {
     if input.pin != approved || evidence.pin != approved {
         return Err(Failure::Approval);
     }

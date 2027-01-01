@@ -83,28 +83,7 @@ pub fn verify<'a>(
                 return Err(Conflict(i));
             }
         }
-        if s.id != x.id {
-            return Err(Order(i));
-        }
-        if x.plan_bytes.is_empty() || x.scope_bytes.is_empty() {
-            return Err(Incomplete);
-        }
-        bytes = bytes
-            .checked_sub(x.plan_bytes.len())
-            .and_then(|n| n.checked_sub(x.scope_bytes.len()))
-            .ok_or(Limit)?;
-        if blake3::hash(x.plan_bytes).as_bytes() != &s.ppin {
-            return Err(PlanPin(i));
-        }
-        if blake3::hash(x.scope_bytes).as_bytes() != &s.spin {
-            return Err(ScopePin(i));
-        }
-        // Equal cardinalities and multiplicities do not identify a repeated word.
-        for side in 0..2 {
-            if s.masks[side] != x.scopes[side].mask {
-                return Err(Mask { slot: i, side });
-            }
-        }
+        check_files(i, s, x, &mut bytes)?;
         scope::check(x.plan, s.root, x.scopes).map_err(|e| Scope(i, e))?;
     }
     slots
@@ -117,4 +96,38 @@ pub fn verify<'a>(
             Ok(Checked { slot, result })
         })
         .collect()
+}
+
+// Shared by roster admission and the single-slot extension replay. This
+// checks file bindings only; neither function can use it as proof of a path.
+pub(crate) fn check_files(
+    i: usize,
+    s: &Slot<'_>,
+    x: &Submission<'_>,
+    bytes: &mut usize,
+) -> Result<(), Failure> {
+    use Failure::*;
+    if s.id != x.id {
+        return Err(Order(i));
+    }
+    if x.plan_bytes.is_empty() || x.scope_bytes.is_empty() {
+        return Err(Incomplete);
+    }
+    *bytes = bytes
+        .checked_sub(x.plan_bytes.len())
+        .and_then(|n| n.checked_sub(x.scope_bytes.len()))
+        .ok_or(Limit)?;
+    if blake3::hash(x.plan_bytes).as_bytes() != &s.ppin {
+        return Err(PlanPin(i));
+    }
+    if blake3::hash(x.scope_bytes).as_bytes() != &s.spin {
+        return Err(ScopePin(i));
+    }
+    // Equal cardinalities and multiplicities do not identify a repeated word.
+    for side in 0..2 {
+        if s.masks[side] != x.scopes[side].mask {
+            return Err(Mask { slot: i, side });
+        }
+    }
+    Ok(())
 }

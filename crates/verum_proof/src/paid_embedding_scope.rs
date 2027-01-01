@@ -1,7 +1,7 @@
 //! Preflight of two externally declared inventories, before path replay.
 //! The caller owns the exact masks and counts. Plan::pin binds the raw texts
 //! and relation only. No contact rule or cross-sequence matching is inferred.
-use crate::paid_embedding::{Failure, Plan};
+use crate::paid_embedding::{Axis, Failure, Plan};
 
 #[derive(Clone, Copy)]
 pub struct Count<'a> {
@@ -30,17 +30,17 @@ pub enum Error {
 /// Side 0 is left and side 1 is right. Success checks the declarations
 /// against this complete approved plan, not uniqueness or path validity.
 pub fn check(plan: Plan<'_>, approved: [u8; 32], scopes: [Scope<'_>; 2]) -> Result<(), Error> {
-    if plan.pin().map_err(Error::Plan)? != approved {
+    let input = plan.input().map_err(Error::Plan)?;
+    if input.pin() != approved {
         return Err(Error::Plan(Failure::Approval));
     }
-    for (side, (seq, scope)) in [plan.left, plan.right].into_iter().zip(scopes).enumerate() {
-        // pin() has validated both full ASCII sequences, including punctuation.
-        let words = seq
-            .text
-            .trim_ascii_end()
-            .trim_end_matches('?')
-            .split_ascii_whitespace();
-        let n = words.clone().count();
+    check_axes(input.axes(), scopes)
+}
+
+pub(crate) fn check_axes(axes: &[Axis<'_>; 2], scopes: [Scope<'_>; 2]) -> Result<(), Error> {
+    for (side, (axis, scope)) in axes.iter().zip(scopes).enumerate() {
+        let words = axis.words();
+        let n = words.len();
         if !scope.closed {
             return Err(Error::Plan(Failure::Incomplete));
         }
@@ -55,11 +55,11 @@ pub fn check(plan: Plan<'_>, approved: [u8; 32], scopes: [Scope<'_>; 2]) -> Resu
         }
         let mut counts = [(0usize, 0usize); 128];
         let mut seen = 0;
-        for (i, word) in words.enumerate() {
+        for (i, word) in words.iter().enumerate() {
             let group = scope
                 .counts
                 .iter()
-                .position(|x| x.word == word)
+                .position(|x| x.word == word.text)
                 .ok_or(Error::Inventory(side))?;
             if counts[group].0 == 0 {
                 if group != seen {

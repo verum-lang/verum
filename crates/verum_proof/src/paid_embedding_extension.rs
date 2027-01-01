@@ -111,12 +111,14 @@ pub fn verify(
     if prior.pin()? != pin {
         return Err(Error::Approval);
     }
-    relation::check(prior.slot, item.plan, item.scopes).map_err(Error::Relation)?;
-    let registry = slots::Registry {
-        closed: prior.closed,
-        slots: &[prior.slot],
-    };
-    let checked = slots::verify(registry, &[item]).map_err(Error::Replay)?[0].result;
+    // A single closed slot (pin() checked its mask limits). The derived
+    // relation already checked both scopes on this exact immutable input.
+    let input =
+        relation::checked_input(prior.slot, item.plan, item.scopes).map_err(Error::Relation)?;
+    let mut bytes = crate::admission::MAX_BYTES;
+    slots::check_files(0, &prior.slot, &item, &mut bytes).map_err(Error::Replay)?;
+    let checked = path::replay(&input, prior.slot.root, item.evidence, prior.slot.budget)
+        .map_err(|e| Error::Replay(slots::Failure::Replay(0, e)))?;
     match checked.outcome {
         path::Outcome::Unique => {}
         path::Outcome::Impossible { .. } => return Err(Error::NoEmbedding),
@@ -125,13 +127,7 @@ pub fn verify(
     let path::Witness::Full(images) = item.evidence.earliest else {
         return Err(Error::Open);
     };
-    let [left, right] = [item.plan.left, item.plan.right].map(|s| {
-        s.text
-            .trim_ascii_end()
-            .trim_end_matches('?')
-            .split_ascii_whitespace()
-            .collect::<Box<[_]>>()
-    });
+    let [left, right] = input.axes().each_ref().map(|axis| axis.words());
     let e = prior.embedding;
     let [small, large] = prior.slot.masks;
     if e.len() != left.len()
@@ -144,8 +140,7 @@ pub fn verify(
     // Identity is physical, even for two occurrences of the exact same word.
     for (i, &j) in e.iter().enumerate() {
         let word = right.get(j).ok_or(Error::Address(i))?;
-        let start = word.as_ptr().addr() - item.plan.right.text.as_ptr().addr();
-        if images[i].right.start != start || images[i].right.end != start + word.len() {
+        if images[i].right != word.span {
             return Err(Error::Address(i));
         }
     }
@@ -154,13 +149,13 @@ pub fn verify(
         if !large.contains(&j) {
             return Err(Error::Insertion(j));
         }
-        if let Some(&k) = e.iter().find(|&&k| right[k] == right[j]) {
+        if let Some(&k) = e.iter().find(|&&k| right[k].text == right[j].text) {
             return Err(Error::Alias {
                 inserted: j,
                 retained: k,
             });
         }
-        if !same(prior.expanded[j], Atom::Literal(right[j])) {
+        if !same(prior.expanded[j], Atom::Literal(right[j].text)) {
             return Err(Error::Expanded(j));
         }
     }
@@ -169,19 +164,19 @@ pub fn verify(
         // spelling is fixed by relation::check, so every changed class is
         // wholly fresh and selected. Its first occurrence names the variable.
         for k in 0..i {
-            if (left[k] == left[i]) != (right[e[k]] == right[j]) {
+            if (left[k].text == left[i].text) != (right[e[k]].text == right[j].text) {
                 return Err(Error::Equality {
                     first: k,
                     second: i,
                 });
             }
         }
-        let (a, b) = if left[i] == right[j] {
-            (Atom::Literal(left[i]), Atom::Literal(right[j]))
+        let (a, b) = if left[i].text == right[j].text {
+            (Atom::Literal(left[i].text), Atom::Literal(right[j].text))
         } else {
             let first = left[..i]
                 .iter()
-                .position(|&word| word == left[i])
+                .position(|word| word.text == left[i].text)
                 .unwrap_or(i);
             (Atom::Variable(first), Atom::Variable(e[first]))
         };
