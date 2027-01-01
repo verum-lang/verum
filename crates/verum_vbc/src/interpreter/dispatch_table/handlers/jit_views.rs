@@ -17,7 +17,7 @@ use super::{
 };
 use crate::instruction::Reg;
 use crate::jit::JitArrayView;
-use crate::jit::verify::{VerifiedArrayViewParam, ViewKind};
+use crate::jit::verify::{ArrayElemKind, VerifiedArrayViewParam, ViewKind};
 use crate::types::TypeId;
 use crate::value::{Capabilities, Value};
 
@@ -196,18 +196,10 @@ fn resolve_table<const GROUP: bool>(
                 list_storage::resolve_live_list_view(state, val, vp.writable)
             }
             ViewKind::FixedArray { length, .. } => {
-                let val = read_param(vp.param_idx);
-                list_storage::resolve_live_indexed_view::<false>(
-                    state,
-                    val,
-                    ViewStorage::Array {
-                        length: Some(length),
-                    },
-                    vp.writable,
-                )
+                array_view(state, read_param(vp.param_idx), Some(length), vp.writable)
             }
             ViewKind::DynamicArray { .. } => {
-                dynamic_view(state, read_param(vp.param_idx), vp.writable)
+                array_view(state, read_param(vp.param_idx), None, vp.writable)
             }
             ViewKind::Record {
                 type_id,
@@ -344,11 +336,16 @@ pub(crate) fn resolve_chain_owners(
 }
 
 #[inline]
-fn dynamic_view(state: &InterpreterState, owner: Value, writable: bool) -> Option<(*mut u64, u64)> {
+fn array_view(
+    state: &InterpreterState,
+    owner: Value,
+    length: Option<u64>,
+    writable: bool,
+) -> Option<(*mut u64, u64)> {
     list_storage::resolve_live_indexed_view::<false>(
         state,
         owner,
-        ViewStorage::Array { length: None },
+        ViewStorage::Array { length },
         writable,
     )
 }
@@ -360,7 +357,8 @@ pub(crate) enum GuardedViews {
     Joined,
 }
 
-/// A guarded pair shares exactly the head's read-only dynamic views.
+/// Installation checked exact equality with the head, including any
+/// extent specialized after the verifier proposed the guarded pair.
 /// Resolve each register once for this invocation. An indirect loan can
 /// still run the head, but must be checked again after its normal exit.
 pub(crate) fn resolve_guarded_views(
@@ -374,14 +372,19 @@ pub(crate) fn resolve_guarded_views(
     }
     let mut direct = state.registers.direct_access();
     for (slot, (p, view)) in params.iter().zip(out).enumerate() {
-        if p.writable
-            || usize::from(p.view_idx) != slot
-            || !matches!(p.kind, ViewKind::DynamicArray { .. })
-        {
+        if p.writable || usize::from(p.view_idx) != slot {
             return GuardedViews::Rejected;
         }
+        let length = match p.kind {
+            ViewKind::DynamicArray { .. } => None,
+            ViewKind::FixedArray {
+                elem: ArrayElemKind::Int | ArrayElemKind::Float,
+                length,
+            } => Some(length),
+            _ => return GuardedViews::Rejected,
+        };
         let owner = state.registers.get(base, Reg(p.param_idx));
-        let Some((data, len)) = dynamic_view(state, owner, false) else {
+        let Some((data, len)) = array_view(state, owner, length, false) else {
             return GuardedViews::Rejected;
         };
         *view = JitArrayView { data, len };

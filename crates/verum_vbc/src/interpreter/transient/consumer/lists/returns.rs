@@ -31,6 +31,27 @@ impl ReturnPlan {
         resume: u32,
         output: Reg,
     ) -> Maybe<Self> {
+        Self::prove_site(
+            module,
+            producer,
+            Some((root, after_new)),
+            caller,
+            resume,
+            output,
+        )
+    }
+
+    // A live allocation supplies its exact constructor. Cold OSR planning
+    // has no allocation and therefore needs one unambiguous constructor
+    // and coverage of every read of this register across all lifetimes.
+    pub(in crate::interpreter) fn prove_site(
+        module: &VbcModule,
+        producer: FunctionId,
+        site: Maybe<(Reg, u32)>,
+        caller: FunctionId,
+        resume: u32,
+        output: Reg,
+    ) -> Maybe<Self> {
         let f = module.get_function(producer)?;
         let ty = &f.return_type;
         let TypeRef::Array { element, length } = ty else {
@@ -39,7 +60,7 @@ impl ReturnPlan {
         if !(1..=1024).contains(length)
             || !matches!(element.as_ref(), TypeRef::Concrete(id) if id.is_numeric())
             || f.semantic_return.as_ref().is_some_and(|decl| decl != ty)
-            || usize::from(root.0) < f.params.len()
+            || site.is_some_and(|(root, _)| usize::from(root.0) < f.params.len())
             || !matches!(
                 crate::drop_plan::build(module, ty).ok()?,
                 crate::drop_plan::DropPlan::Ignore
@@ -48,6 +69,20 @@ impl ReturnPlan {
             return None;
         }
         let make = Body::read(module, f)?;
+        let (root, after_new) = match site {
+            Some(site) => site,
+            None => {
+                let mut new = make.steps.iter().enumerate().filter(|(_, step)| {
+                    make.wire[step.pc] == crate::instruction::Opcode::NewList.to_byte()
+                });
+                let (i, step) = new.next()?;
+                let root = step.writes?;
+                if new.next().is_some() || usize::from(root.0) < f.params.len() {
+                    return None;
+                }
+                (root, make.steps.get(i + 1)?.pc.try_into().ok()?)
+            }
+        };
         let (after_ret, producer_local) = produced(&make, root, after_new, ty)?;
         let parent = module.get_function(caller)?;
         let consume = super::owner_body(module, parent)?;
@@ -117,6 +152,10 @@ impl ReturnPlan {
             }
             Some(step.writes != Some(output))
         })?;
+        if site.is_none() {
+            covers_return(&make, root, producer_local?)?;
+            covers_reads(&consume, start, binding, ty)?;
+        }
         drop_seen.then_some(Self {
             producer_local,
             binding,
@@ -133,6 +172,74 @@ impl ReturnPlan {
             )?,
         })
     }
+}
+
+// A live ticket observes the concrete stores in the producer. With no
+// ticket require the constructor, local and terminal move to dominate
+// their respective consumers. The output may have other uses earlier.
+// Treat a handler entry and a retired local as fresh, unknown paths.
+fn covers_return(body: &Body<'_>, root: Reg, local: Reg) -> Maybe<()> {
+    let mut entry = verum_common::List::from_single(0);
+    let mut stores = [None; 3];
+    let mut ret = None;
+    for (index, step) in body.steps.iter().enumerate() {
+        let mut pc = step.pc;
+        match decode_instruction(body.wire, &mut pc).ok()? {
+            I::NewList { dst, .. } if dst == root => stores[0] = Some(step.pc),
+            I::Mov { src, dst } if src == root && dst == local => stores[1] = Some(step.pc),
+            I::Mov { src, .. } if src == local => stores[2] = Some(step.pc),
+            I::DropTyped { src, .. } if src == local => entry.push(index + 1),
+            I::Ret { .. } => ret = Some(step.pc),
+            _ => {}
+        }
+    }
+    let mut target = ret?;
+    for store in stores.into_iter().rev() {
+        let at = store?;
+        body.walk_from(entry.iter().copied(), true, None, |step| {
+            (step.pc != target).then_some(step.pc != at)
+        })?;
+        target = at;
+    }
+    Some(())
+}
+
+// Exclude reads reached without the handoff, including reads reached
+// from a handler or after retirement. A cleanup may drop a slot which
+// was initialized to Unit before entering a protected region. A valid
+// Drop alone is never evidence that the producer actually returned.
+fn covers_reads(body: &Body<'_>, start: usize, binding: Reg, ty: &TypeRef) -> Maybe<()> {
+    let mut roots = verum_common::List::from_single(0);
+    for (i, step) in body.steps.iter().enumerate() {
+        if i == start || (!step.operand(binding) && step.writes != Some(binding)) {
+            continue;
+        }
+        let mut pc = step.pc;
+        match decode_instruction(body.wire, &mut pc).ok()? {
+            I::GetE { arr, idx, dst } if arr == binding && idx != binding && dst != binding => {}
+            I::DropTyped { src, type_ref } if src == binding && type_ref == *ty => {
+                roots.push(i + 1)
+            }
+            I::LoadUnit { dst } if dst == binding => roots.push(i + 1),
+            _ => return None,
+        }
+    }
+    let bound = body.steps.get(start)?.pc;
+    body.walk_from(roots, true, None, |step| {
+        if step.pc == bound {
+            return Some(false);
+        }
+        if step.operand(binding) {
+            let mut pc = step.pc;
+            if !matches!(
+                decode_instruction(body.wire, &mut pc).ok()?,
+                I::DropTyped { .. }
+            ) {
+                return None;
+            }
+        }
+        Some(true)
+    })
 }
 
 // Require the ordinary ABI at every direct site which can precede this

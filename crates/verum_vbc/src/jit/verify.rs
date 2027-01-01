@@ -4326,6 +4326,7 @@ enum LoopRoute {
 }
 
 pub(super) mod guarded_join;
+mod returned;
 
 // Propose disjoint chains only after verifying their constituent loops.
 // A clean loop must leave through its lexical successor. The intervening
@@ -7527,6 +7528,12 @@ fn verify_loop_regions(
         }
         trace_scan!(finish(true));
         results.push(verified);
+    }
+
+    // Keep dynamic layouts during proposal, then specialize each admitted
+    // head and its complete set of alternatives together.
+    if route == LoopRoute::Image && complete_targets && let Some(joined) = chains {
+        returned::specialize(module, func_id, &decoded, &mut results, joined);
     }
 
     results
