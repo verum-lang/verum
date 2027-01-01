@@ -456,6 +456,88 @@ fn unwind_paths_do_not_leak_or_double_drop_after_elision() {
 }
 
 #[test]
+fn trim_handoff_retains_the_owner_only_while_it_is_live() {
+    use verum_vbc::instruction::TextSubOpcode;
+
+    let (mem, wire) = compile_roundtrip(
+        r#"
+        @intrinsic("text_trim_checked")
+        fn text_trim_checked(text: &Text, mode: Int) -> Text;
+
+        fn consume(s: Text) -> Int { s.len() }
+        fn reject(s: Text) -> Int {
+            let n = s.len();
+            throw n;
+            0
+        }
+        fn transfer(raw: &Text) -> Int {
+            let word = text_trim_checked(raw, 0);
+            consume(word)
+        }
+        fn twice(raw: &Text) -> Int {
+            let word = text_trim_checked(raw, 0);
+            let a = consume(word);
+            let b = consume(word);
+            a + b
+        }
+        fn recover_word(raw: &Text) -> Int {
+            let word = text_trim_checked(raw, 0);
+            try { reject(word) } recover |code| { code + word.len() }
+        }
+    "#,
+        false,
+    );
+    for module in [mem, wire] {
+        let mut vm = Interpreter::try_new_validated(Arc::new(module)).unwrap();
+        vm.run_global_ctors().unwrap();
+        for (name, copies, factor) in [("transfer", 0, 1), ("twice", 1, 2), ("recover_word", 1, 2)]
+        {
+            let ops = decode_fn(&vm.state.module, name);
+            let trim = ops
+                .iter()
+                .position(|op| {
+                    matches!(op, Instruction::TextExtended { sub_op, .. }
+                if *sub_op == TextSubOpcode::Trim.to_byte())
+                })
+                .expect("actual Trim, not a method fallback");
+            let tail = &ops[trim + 1..];
+            assert_eq!(count_text_clones(tail), copies, "{name}: {ops:?}");
+            if name != "recover_word" {
+                let transfer = tail.windows(2).position(|pair| matches!(pair,
+                    [Instruction::Mov { src, .. }, Instruction::LoadUnit { dst }] if src == dst
+                )).expect("last use must clear the old owner before the consuming call");
+                if name == "twice" {
+                    assert_eq!(count_text_clones(&tail[..transfer]), 1);
+                }
+            }
+            let id = find_fn(&vm.state.module, name);
+            for (raw, trimmed) in [
+                ("  alpha-omega\n", "alpha-omega"),
+                (" é ", "é"),
+                ("a\0猫 ", "a\0猫"),
+            ] {
+                let input = vm.alloc_string(raw).unwrap();
+                let base = (vm.state.heap.object_count(), vm.state.heap.allocated());
+                for _ in 0..16 {
+                    let result = vm.execute_function_with_args(id, &[input]).unwrap();
+                    assert_eq!(
+                        result.try_as_i64(),
+                        Some(factor * trimmed.len() as i64),
+                        "{name}"
+                    );
+                    assert_eq!(vm.read_text(input).as_deref(), Some(raw));
+                    assert_eq!(
+                        (vm.state.heap.object_count(), vm.state.heap.allocated()),
+                        base,
+                        "{name}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn outline_and_routes_shapes_elide_dead_text_copies_with_flat_heap() {
     let source = r##"
         type Summary is { total: Int };

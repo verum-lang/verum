@@ -833,15 +833,23 @@ fn compute_may_be_literal(
     for p in 0..param_count.min(MAX_REGS) {
         state_in[0].insert_raw(p);
     }
-    let mut in_queue = vec![false; n];
+    // A reachable predecessor can contribute the empty set. Its successor
+    // can still introduce a literal, so distinguish first visits from joins.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Visit {
+        Unseen,
+        Queued,
+        Processed,
+    }
+    let mut visit = vec![Visit::Unseen; n];
     let mut queue = Vec::with_capacity(n);
-    in_queue[0] = true;
+    visit[0] = Visit::Queued;
     queue.push(0);
 
     let mut iters = 0usize;
     let limit = n.saturating_mul(32).max(128);
     while let Some(pc) = queue.pop() {
-        in_queue[pc] = false;
+        visit[pc] = Visit::Processed;
         iters += 1;
         if iters > limit {
             return None;
@@ -863,14 +871,19 @@ fn compute_may_be_literal(
         }
 
         for &s in &cfg.succs[pc] {
-            if state_in[s].union_with(&out) && !in_queue[s] {
-                in_queue[s] = true;
+            let changed = state_in[s].union_with(&out);
+            if visit[s] == Visit::Unseen || (changed && visit[s] == Visit::Processed) {
+                visit[s] = Visit::Queued;
                 queue.push(s);
             }
         }
     }
     Some(state_in)
 }
+
+#[cfg(test)]
+#[path = "../../tests/codegen/trim_literal_flow.rs"]
+mod trim_literal_flow;
 
 /// Proves that `ref_reg` created by an immutable `Ref` at `def_pc` is strictly local:
 /// every use of `ref_reg` (and any `Mov` copy of `ref_reg`) is ONLY `ChkRef`, `Deref`,
