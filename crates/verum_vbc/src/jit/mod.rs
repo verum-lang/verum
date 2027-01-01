@@ -25,6 +25,14 @@ mod osr_resumes;
 
 pub mod aarch64;
 pub mod backend;
+pub(crate) mod borrowed_calls;
+pub(crate) mod borrowed_run;
+#[cfg(test)]
+#[path = "../../tests/interpreter/jit_borrowed_execution.rs"]
+mod jit_borrowed_execution;
+#[cfg(test)]
+#[path = "../../tests/interpreter/jit_borrowed_aarch64.rs"]
+mod jit_borrowed_aarch64;
 pub mod exec_mem;
 #[cfg(feature = "dispatch_samples")]
 mod osr_samples;
@@ -400,8 +408,8 @@ fn segment_bounds(
     let mut bounds = SegmentBounds {
         steps: (region.instructions.len() as u64).max(1),
         backedge: region.has_backedge,
-        frames: 0,
-        registers: 0,
+        frames: region.inlined_max_frames,
+        registers: region.inlined_max_registers,
     };
     // Use just the calls retained in this region. A verifier pass can
     // resolve several disjoint OSR loops and reject some candidate edges.
@@ -435,7 +443,7 @@ fn segment_bounds(
                 child.nested_frames.checked_add(1)?,
                 child
                     .nested_registers
-                    .checked_add(u32::from(child.register_count))?,
+                    .checked_add(u32::from(child.frame_reg_count))?,
             )
         } else if item.const_bits.is_some() {
             // A folded getter still needs its declared guest frame. Its
@@ -497,6 +505,7 @@ pub struct CompiledEntry {
     fast_entry_ptr: Option<usize>,
     code_bytes: usize,
     register_count: u16,
+    frame_reg_count: u16,
     param_reps: List<ValueRep>,
     view_params: List<VerifiedArrayViewParam>,
     return_rep: ValueRep,
@@ -518,6 +527,16 @@ pub struct CompiledEntry {
 }
 
 impl CompiledEntry {
+    // A child restarted at its caller's Call must not have committed
+    // writes or a runtime operation before the native side exit.
+    fn can_link_read_only(&self) -> bool {
+        !self.has_deopt_ops
+            && !self.has_runtime_ops
+            && !self.returns_unit
+            && self.view_params.len() <= MAX_JIT_VIEWS
+            && !self.view_params.iter().any(|vp| vp.writable)
+    }
+
     #[inline]
     pub fn entry_ptr(&self) -> usize {
         self.entry_ptr
@@ -808,7 +827,7 @@ pub struct CompiledOsrLoop {
     entry_pc: u32,
     exit_pcs: List<u32>,
     entry_ptr: usize,
-    register_count: u16,
+    frame_reg_count: u16,
     window_words: u16,
     view_params: List<VerifiedArrayViewParam>,
     live_in_scalars: List<(u16, ScalarSlotKind)>,
@@ -821,35 +840,6 @@ pub struct CompiledOsrLoop {
 }
 
 impl CompiledOsrLoop {
-    // Complete the ordinary entries before spending any arena space on alternatives.
-    // A failed single never becomes reachable through a larger compilation.
-    fn install_group(
-        singles: List<VerifiedOsrLoop>,
-        chains: List<VerifiedOsrLoop>,
-        mut emit: impl FnMut(VerifiedOsrLoop) -> Option<Self>,
-    ) -> List<Self> {
-        let count = singles.len();
-        let mut installed = List::with_capacity(count);
-        installed.extend(singles.into_iter().filter_map(&mut emit));
-        if installed.len() == count {
-            for long in chains {
-                if let Ok(head) = installed.binary_search_by_key(&long.entry_pc, |e| e.entry_pc) {
-                    // Count the original headers in this verified straight-line
-                    // chain. Only a clean terminal exit earns these transitions.
-                    let Some(&end) = long.exit_pcs.last() else { continue };
-                    let next = installed.as_slice().partition_point(|e| e.entry_pc < end);
-                    let Some(skipped) = next.checked_sub(head + 1) else { continue };
-                    let Ok(joined) = u16::try_from(skipped) else { continue };
-                    if let Some(mut chain) = emit(long) {
-                        chain.joined_exits = joined;
-                        installed[head].chain = Some(Box::new(chain));
-                    }
-                }
-            }
-        }
-        installed
-    }
-
     #[inline]
     fn fits_budget(&self, allowance: Option<u64>, before: u64) -> bool {
         match allowance {
@@ -940,6 +930,9 @@ pub struct JitCache {
     loop_groups: List<List<CompiledOsrLoop>>,
     exits: LiveFrameExits,
     joined_osr_exits: u64,
+    borrowed_plans: borrowed_calls::Plans,
+    borrowed_exits: u64,
+    borrowed_calls_count: u64,
     runtime_bridge: RuntimeBridgeStats,
     /// Cold slot carrying a typed error raised by a native runtime bridge
     /// callout so [`LiveJitStep`] remains a 16-byte `Copy` enum with zero
@@ -962,6 +955,9 @@ impl JitCache {
             loop_groups: List::new(),
             exits: LiveFrameExits::default(),
             joined_osr_exits: 0,
+            borrowed_plans: borrowed_calls::Plans::default(),
+            borrowed_exits: 0,
+            borrowed_calls_count: 0,
             runtime_bridge: RuntimeBridgeStats::default(),
             pending_runtime_error: None,
             #[cfg(feature = "dispatch_samples")]
@@ -991,6 +987,7 @@ impl JitCache {
                 *slot = JitSlot::Unseen;
             }
             self.loop_groups.clear();
+            self.borrowed_plans.clear();
             self.arena = ExecCodeArena::new();
         }
     }
@@ -1125,15 +1122,25 @@ impl JitCache {
                 if metered {
                     return CalleeResolution::Unavailable;
                 }
+                if let Some(leaf) =
+                    verify::classify_inline_leaf(module, callee_id, &module.typed_facts)
+                {
+                    return CalleeResolution::InlineLeaf(leaf);
+                }
                 match self.compile_callee(module, callee_id, 1) {
                     CalleeResolution::Native(nc) => CalleeResolution::Native(nc),
                     _ => CalleeResolution::Unavailable,
                 }
             },
         );
-        let compiled = CompiledOsrLoop::install_group(verified_loops, chains, |osr| {
-            Self::emit_osr_loop(&mut self.arena, osr, metered, module, &self.slots)
-        });
+        let compiled = Self::install_osr_group(
+            &mut self.arena,
+            verified_loops,
+            chains,
+            metered,
+            module,
+            &self.slots,
+        );
         self.slots[idx] = if compiled.is_empty() {
             JitSlot::Interpreted
         } else {
@@ -1143,24 +1150,35 @@ impl JitCache {
         };
     }
 
-    fn emit_osr_loop(
-        arena: &mut ExecCodeArena,
+    fn prepare_osr_loop(
         mut osr: VerifiedOsrLoop,
         metered: bool,
         module: &VbcModule,
         slots: &[JitSlot],
-    ) -> Option<CompiledOsrLoop> {
+    ) -> Option<(VerifiedOsrLoop, u16, SegmentBounds, EmittedCode, OsrResumes)> {
+        if !verify::expand_inline_leaves(&mut osr.region) {
+            return None;
+        }
         let window_words = osr_window_words(&osr)?;
         let bounds = segment_bounds(&osr.region, module, slots)?;
         let emitted = emit_host_region(&osr.region, metered).ok()?;
         let resumes = OsrResumes::compile(&mut osr, &emitted.deopt_pcs)?;
-        let ptr = arena.allocate(emitted.code.as_slice()).ok()?;
-        Some(CompiledOsrLoop {
+        Some((osr, window_words, bounds, emitted, resumes))
+    }
+
+    fn finalize_osr_loop(
+        osr: VerifiedOsrLoop,
+        window_words: u16,
+        bounds: SegmentBounds,
+        ptr: std::ptr::NonNull<u8>,
+        resumes: OsrResumes,
+    ) -> CompiledOsrLoop {
+        CompiledOsrLoop {
             chain: None,
             entry_pc: osr.entry_pc,
             exit_pcs: osr.exit_pcs,
             entry_ptr: ptr.as_ptr() as usize,
-            register_count: osr.region.register_count,
+            frame_reg_count: osr.region.frame_reg_count,
             window_words,
             view_params: osr.region.view_params,
             live_in_scalars: osr.live_in_scalars,
@@ -1170,7 +1188,74 @@ impl JitCache {
             resumes,
             joined_exits: 0,
             has_runtime_ops: osr.region.has_runtime_ops,
-        })
+        }
+    }
+
+    fn install_osr_group(
+        arena: &mut ExecCodeArena,
+        singles: List<VerifiedOsrLoop>,
+        chains: List<VerifiedOsrLoop>,
+        metered: bool,
+        module: &VbcModule,
+        slots: &[JitSlot],
+    ) -> List<CompiledOsrLoop> {
+        let count = singles.len();
+        let mut prepared = List::with_capacity(count);
+        for osr in singles {
+            if let Some(p) = Self::prepare_osr_loop(osr, metered, module, slots) {
+                prepared.push(p);
+            }
+        }
+        let mut installed = List::with_capacity(prepared.len());
+        if !prepared.is_empty() {
+            let chunks: Vec<&[u8]> = prepared.iter().map(|p| p.3.code.as_slice()).collect();
+            if let Ok(ptrs) = arena.allocate_batch(&chunks) {
+                for ((osr, window_words, bounds, _, resumes), ptr) in
+                    prepared.into_iter().zip(ptrs.into_iter())
+                {
+                    installed.push(Self::finalize_osr_loop(
+                        osr,
+                        window_words,
+                        bounds,
+                        ptr,
+                        resumes,
+                    ));
+                }
+            }
+        }
+        if installed.len() == count && !chains.is_empty() {
+            let mut chain_targets: List<(usize, u16, VerifiedOsrLoop, u16, SegmentBounds, EmittedCode, OsrResumes)> =
+                List::new();
+            for long in chains {
+                let Ok(head) = installed.binary_search_by_key(&long.entry_pc, |e| e.entry_pc)
+                else {
+                    continue;
+                };
+                let Some(&end) = long.exit_pcs.last() else { continue };
+                let next = installed.as_slice().partition_point(|e| e.entry_pc < end);
+                let Some(skipped) = next.checked_sub(head + 1) else { continue };
+                let Ok(joined) = u16::try_from(skipped) else { continue };
+                if let Some((osr, window_words, bounds, emitted, resumes)) =
+                    Self::prepare_osr_loop(long, metered, module, slots)
+                {
+                    chain_targets.push((head, joined, osr, window_words, bounds, emitted, resumes));
+                }
+            }
+            if !chain_targets.is_empty() {
+                let chunks: Vec<&[u8]> = chain_targets.iter().map(|c| c.5.code.as_slice()).collect();
+                if let Ok(ptrs) = arena.allocate_batch(&chunks) {
+                    for ((head, joined, osr, window_words, bounds, _, resumes), ptr) in
+                        chain_targets.into_iter().zip(ptrs.into_iter())
+                    {
+                        let mut chain =
+                            Self::finalize_osr_loop(osr, window_words, bounds, ptr, resumes);
+                        chain.joined_exits = joined;
+                        installed[head].chain = Some(Box::new(chain));
+                    }
+                }
+            }
+        }
+        installed
     }
 
     /// Lazily verify and compile `func_id` (and up to `MAX_CALLEE_COMPILE_DEPTH`
@@ -1226,11 +1311,7 @@ impl JitCache {
                 // invoked directly from native callers: a callee deopt resumes
                 // at the caller's `Call` PC, which is observationally exact
                 // only when the callee performs zero heap writes.
-                if entry.has_deopt_ops
-                    || entry.returns_unit
-                    || entry.view_params.len() > MAX_JIT_VIEWS
-                    || entry.view_params.iter().any(|vp| vp.writable)
-                {
+                if !entry.can_link_read_only() {
                     return CalleeResolution::Unavailable;
                 }
                 // A precompiled child may have been admitted at a shallower
@@ -1292,6 +1373,10 @@ impl JitCache {
                     // A failing native call would resume at the caller's Call
                     // and replay the child's steps. Keep separate VM frames.
                     CalleeResolution::Unavailable
+                } else if let Some(leaf) =
+                    verify::classify_inline_leaf(module, callee_id, &module.typed_facts)
+                {
+                    CalleeResolution::InlineLeaf(leaf)
                 } else {
                     self.compile_callee(module, callee_id, depth + 1)
                 }
@@ -1317,6 +1402,10 @@ impl JitCache {
             }
         };
 
+        if !verify::expand_inline_leaves(&mut region) {
+            self.slots[idx] = fallback();
+            return CompileSlotOutcome::Rejected;
+        }
         let Some(bounds) = segment_bounds(&region, module, &self.slots) else {
             self.slots[idx] = fallback();
             return CompileSlotOutcome::Rejected;
@@ -1340,6 +1429,7 @@ impl JitCache {
             fast_entry_ptr,
             code_bytes: emitted.code.len(),
             register_count: region.register_count,
+            frame_reg_count: region.frame_reg_count,
             param_reps: region.param_reps,
             view_params: region.view_params,
             return_rep: region.return_rep,
@@ -1495,6 +1585,14 @@ pub(crate) fn try_execute_direct_call(
         }
     };
 
+    // Writable deopt pushes a callee frame. Capture the original caller first.
+    #[cfg(all(feature = "heap_census", feature = "dispatch_samples"))]
+    let direct_caller = state
+        .call_stack
+        .current()
+        .filter(|frame| frame.pc == resume_pc)
+        .map(|frame| frame.function);
+
     enum DirectOutcome {
         Fallback,
         Returned,
@@ -1518,7 +1616,7 @@ pub(crate) fn try_execute_direct_call(
             || !state
                 .call_stack
                 .can_push_frames(1 + usize::from(entry.nested_frames))
-            || usize::from(entry.register_count()) + entry.nested_registers as usize > max_reg_room
+            || usize::from(entry.frame_reg_count) + entry.nested_registers as usize > max_reg_room
         {
             return Ok(DirectOutcome::Fallback);
         }
@@ -1595,9 +1693,17 @@ pub(crate) fn try_execute_direct_call(
     match &outcome {
         Ok(DirectOutcome::Returned) => {
             cache.exits.returned = cache.exits.returned.saturating_add(1);
+            #[cfg(all(feature = "heap_census", feature = "dispatch_samples"))]
+            state
+                .heap
+                .census_direct_exit(direct_caller, resume_pc, func_id, "jit_direct_return");
         }
         Ok(DirectOutcome::WritableDeopt) => {
             cache.exits.deoptimized = cache.exits.deoptimized.saturating_add(1);
+            #[cfg(all(feature = "heap_census", feature = "dispatch_samples"))]
+            state
+                .heap
+                .census_direct_exit(direct_caller, resume_pc, func_id, "jit_direct_writable_deopt");
         }
         Ok(DirectOutcome::Fallback) | Err(_) => {}
     }
@@ -1665,7 +1771,7 @@ fn execute_live_frame(
         };
         // Let Tier 0 report overflow at the actual Call, after any earlier
         // branch or failure. A skipped native entry has made no writes.
-        if entry.register_count() > frame_reg_count
+        if entry.frame_reg_count > frame_reg_count
             || (entry.nested_frames != 0
                 && (!state.call_stack.can_push_frames(usize::from(entry.nested_frames))
                     || entry.nested_registers as usize > state.registers.frame_room()))
@@ -1674,7 +1780,9 @@ fn execute_live_frame(
         }
 
         if entry.has_runtime_ops
-            && state.registers.has_native_cell_in_window(reg_base, entry.register_count)
+            && state
+                .registers
+                .has_native_cell_in_window(reg_base, entry.frame_reg_count)
         {
             return Ok(LiveJitStep::Skipped);
         }
@@ -1785,6 +1893,21 @@ fn execute_live_frame(
     cache.pending_runtime_error = deferred_error;
     match &step_result {
         Ok(LiveJitStep::ReturnedValue(_)) => {
+            // A physical frame retains its caller's continuation, not the
+            // Call opcode address. Never infer a varint width by subtraction.
+            #[cfg(all(feature = "heap_census", feature = "dispatch_samples"))]
+            if let (Some(parent), Some(frame)) =
+                (state.call_stack.parent(), state.call_stack.current())
+            {
+                state.heap.census_iteration_probe(
+                    parent.function,
+                    frame.return_pc,
+                    func_id,
+                    "jit_frame_return",
+                );
+            } else {
+                state.heap.census_iteration_probe(func_id, 0, func_id, "jit_root_return");
+            }
             cache.exits.returned = cache.exits.returned.saturating_add(1);
         }
         Ok(LiveJitStep::Deopted | LiveJitStep::EntryGuard | LiveJitStep::RuntimeError { .. }) => {
@@ -2073,12 +2196,14 @@ pub(crate) fn try_execute_live_osr_loop(
                 (state.call_stack.frame_room(), state.registers.frame_room())
             })
         };
-        if loop_entry.register_count > frame_reg_count || !has_room(loop_entry) {
+        if loop_entry.frame_reg_count > frame_reg_count || !has_room(loop_entry) {
             return Ok(LiveJitStep::Skipped);
         }
 
         if loop_entry.has_runtime_ops
-            && state.registers.has_native_cell_in_window(reg_base, loop_entry.register_count)
+            && state
+                .registers
+                .has_native_cell_in_window(reg_base, loop_entry.frame_reg_count)
         {
             return Ok(LiveJitStep::Skipped);
         }
@@ -2197,6 +2322,10 @@ pub(crate) fn try_execute_live_osr_loop(
 
         loop_entry.resumes.restore(vbc_pc, state, reg_base, buf, active_views)?;
         if status == STATUS_RUNTIME_ERROR {
+            // The live counter below records RuntimeError as a deoptimization.
+            // Attribute it to this OSR site before routing the fault to Tier 0.
+            #[cfg(feature = "dispatch_samples")]
+            cache.osr_samples.record(func_id, entry_pc, vbc_pc, osr_samples::Exit::Deoptimized);
             return Ok(defer_bridge_error(state, vbc_pc, &mut bridge, &mut deferred_error));
         }
         state.call_stack.set_pc(vbc_pc);

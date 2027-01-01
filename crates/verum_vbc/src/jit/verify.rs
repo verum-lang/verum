@@ -150,14 +150,46 @@ impl CallDescriptors {
     }
 }
 
+/// Maximum VBC instructions in a pure, total, acyclic scalar leaf eligible
+/// for bytecode-level inlining into verified JIT callers (T6975).
+pub const MAX_INLINE_LEAF_INSTRS: usize = 32;
+
+/// Maximum VBC registers in an inlined scalar leaf (T6975).
+pub const MAX_INLINE_LEAF_REGS: u16 = 32;
+
+/// One pre-verified instruction inside an [`InlineLeafBody`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct InlineLeafInstr {
+    pub instr: Instruction,
+    pub const_bits: Option<i64>,
+    /// Strictly forward internal branch target index (`> idx`), if any.
+    pub target_idx: Option<usize>,
+}
+
+/// Verified pure, total, acyclic, call-free scalar leaf eligible for direct
+/// inlining into whole-body and OSR JIT regions (T6975).
+#[derive(Debug, Clone, PartialEq)]
+pub struct InlineLeafBody {
+    pub callee_id: FunctionId,
+    pub register_count: u16,
+    pub param_reps: List<ValueRep>,
+    pub return_rep: ValueRep,
+    pub slot_kinds: List<ScalarSlotKind>,
+    pub instructions: List<InlineLeafInstr>,
+}
+
 /// Outcome of attempting to resolve a direct scalar callee during verification.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum CalleeResolution {
     /// Callee compiled and pinned in the active image's code arena.
     Native(VerifiedNativeCall),
     /// Callee is a verified 2-instruction zero-arg scalar constant getter
     /// folded directly into a constant load (exact +2 metered steps, no call).
     ConstGetter { bits: i64, kind: ScalarSlotKind },
+    /// Callee is a verified pure, total, acyclic scalar leaf eligible for
+    /// direct inlining into the caller's region (zero native call overhead,
+    /// zero separate W^X allocation, T6975).
+    InlineLeaf(Shared<InlineLeafBody>),
     /// Compilation was deferred solely because `MAX_CALLEE_COMPILE_DEPTH` was
     /// reached along this caller's recursion chain (must NOT permanently mark
     /// the caller or callee rejected).
@@ -187,6 +219,8 @@ pub struct VerifiedInstruction {
     pub deopt_to_tier0: bool,
     /// Verified direct pure-scalar or read-only-view native callee for `Instruction::Call`.
     pub native_callee: Option<Shared<VerifiedNativeCall>>,
+    /// Verified pure total acyclic scalar leaf to expand inline before code emission (T6975).
+    pub inline_leaf: Option<Shared<InlineLeafBody>>,
     /// For a view-forwarding `Instruction::Call`: maps each callee view index
     /// (`0..count`) to the caller's `view_params` index (`0..MAX_JIT_VIEWS`).
     pub call_view_map: Option<([u8; MAX_JIT_VIEWS], u8)>,
@@ -305,7 +339,16 @@ impl ScalarSlotKind {
 #[derive(Debug, Clone)]
 pub struct VerifiedScalarRegion {
     pub func_id: FunctionId,
+    /// Native `[i64]` register window size (`>= frame_reg_count`; includes any
+    /// scratch registers reserved for inlined scalar leaves).
     pub register_count: u16,
+    /// Real guest VM frame register count (`desc.register_count`) checked on
+    /// entry and restored on deopt (excludes inlined scratch slots).
+    pub frame_reg_count: u16,
+    /// Peak guest frame depth elided by inlined scalar leaves (`0` or `1`).
+    pub inlined_max_frames: u8,
+    /// Peak guest register count of any inlined scalar leaf (`0` if none).
+    pub inlined_max_registers: u32,
     pub param_count: usize,
     pub param_reps: List<ValueRep>,
     pub view_params: List<VerifiedArrayViewParam>,
@@ -641,7 +684,788 @@ pub(crate) fn classify_const_getter(
     Some((kind, bits))
 }
 
-fn classify_view_param(
+/// Recognize a verified, pure, total, acyclic, call-free scalar leaf function
+/// (`<= MAX_INLINE_LEAF_INSTRS` instructions, `<= MAX_INLINE_LEAF_REGS` regs,
+/// zero faulting/deopt/memory/call/backedge ops) eligible for direct inlining
+/// into verified JIT callers on unmetered paths (T6975).
+pub(crate) fn classify_inline_leaf(
+    module: &VbcModule,
+    callee_id: FunctionId,
+    facts: &TypedExecutionFacts,
+) -> Option<Shared<InlineLeafBody>> {
+    let fact = facts.get(callee_id)?;
+    if !fact.pure_no_alloc
+        || !is_scalar_rep(fact.return_rep)
+        || !fact.param_reps.iter().all(|&r| is_scalar_rep(r))
+    {
+        return None;
+    }
+    let desc = module.get_function(callee_id)?;
+    if desc.id != callee_id
+        || desc.params.len() != fact.param_reps.len()
+        || fact.param_reps.len() != fact.param_ownership.len()
+        || desc.register_count == 0
+        || desc.register_count > MAX_INLINE_LEAF_REGS
+        || !permits_native_body(module, desc)
+        || desc.requires_intrinsic_implementation()
+    {
+        return None;
+    }
+    if TypedExecutionFacts::function_bytecode_digest(module, callee_id).ok()?
+        != fact.bytecode_digest
+    {
+        return None;
+    }
+    let start = desc.bytecode_offset as usize;
+    let end = start.checked_add(desc.bytecode_length as usize)?;
+    let body = module.bytecode.get(start..end)?;
+    if body.is_empty() {
+        return None;
+    }
+
+    let reg_limit = desc.register_count;
+    let reg_ok = |r: Reg| r.0 < reg_limit;
+
+    let mut raw: Vec<(u32, u32, Instruction, Option<i64>)> = Vec::new();
+    let mut pc_to_idx: Map<u32, usize> = Map::new();
+    let mut off = 0usize;
+    while off < body.len() {
+        if raw.len() >= MAX_INLINE_LEAF_INSTRS {
+            return None;
+        }
+        let pc = off as u32;
+        let mut instr = decode_instruction(body, &mut off).ok()?;
+        let next_pc = off as u32;
+        let mut const_bits = None;
+        match &instr {
+            Instruction::Nop => {}
+            Instruction::Mov { dst, src } => {
+                if !reg_ok(*dst) || !reg_ok(*src) {
+                    return None;
+                }
+            }
+            Instruction::LoadI { dst, .. }
+            | Instruction::LoadSmallI { dst, .. }
+            | Instruction::LoadTrue { dst }
+            | Instruction::LoadFalse { dst }
+            | Instruction::LoadUnit { dst } => {
+                if !reg_ok(*dst) {
+                    return None;
+                }
+            }
+            Instruction::LoadF { dst, value } => {
+                if !reg_ok(*dst) || !exact_float_literal(*value) {
+                    return None;
+                }
+            }
+            Instruction::LoadK { dst, const_id } => {
+                if !reg_ok(*dst) {
+                    return None;
+                }
+                const_bits = match module.constants.get(*const_id as usize)? {
+                    Constant::Int(v) => Some(*v),
+                    Constant::Float(v) if exact_float_literal(*v) => Some(v.to_bits() as i64),
+                    _ => return None,
+                };
+            }
+            Instruction::DropTyped { src, type_ref } => {
+                if !reg_ok(*src) || !is_trivial_scalar_type_ref(type_ref) {
+                    return None;
+                }
+                instr = Instruction::Nop;
+            }
+            Instruction::CloneTyped { dst, src, type_ref } => {
+                if !reg_ok(*dst) || !reg_ok(*src) || !is_trivial_scalar_type_ref(type_ref) {
+                    return None;
+                }
+                instr = Instruction::Mov {
+                    dst: *dst,
+                    src: *src,
+                };
+            }
+            Instruction::Not { dst, src }
+            | Instruction::CvtIF { dst, src }
+            | Instruction::CvtBI { dst, src }
+            | Instruction::CvtToF { dst, src }
+            | Instruction::CvtToI { dst, src } => {
+                if !reg_ok(*dst) || !reg_ok(*src) {
+                    return None;
+                }
+            }
+            Instruction::BinaryI { op, dst, a, b } => {
+                // Exclude Div/Mod so an inlined leaf can never fault div-by-zero.
+                if !matches!(op, BinaryIntOp::Add | BinaryIntOp::Sub | BinaryIntOp::Mul)
+                    || !reg_ok(*dst)
+                    || !reg_ok(*a)
+                    || !reg_ok(*b)
+                {
+                    return None;
+                }
+            }
+            Instruction::UnaryI { op, dst, src } => {
+                let _ = op;
+                if !reg_ok(*dst) || !reg_ok(*src) {
+                    return None;
+                }
+            }
+            Instruction::BinaryF { op, dst, a, b } => {
+                if !matches!(
+                    op,
+                    BinaryFloatOp::Add
+                        | BinaryFloatOp::Sub
+                        | BinaryFloatOp::Mul
+                        | BinaryFloatOp::Div
+                ) || !reg_ok(*dst)
+                    || !reg_ok(*a)
+                    || !reg_ok(*b)
+                {
+                    return None;
+                }
+            }
+            Instruction::UnaryF { op, dst, src } => {
+                if !matches!(op, UnaryFloatOp::Neg | UnaryFloatOp::Abs | UnaryFloatOp::Sqrt)
+                    || !reg_ok(*dst)
+                    || !reg_ok(*src)
+                {
+                    return None;
+                }
+            }
+            Instruction::MathExtended { sub_op, operands } => {
+                let (_, dst, src) = decode_pure_unary_math_f64(*sub_op, operands)?;
+                if !reg_ok(dst) || !reg_ok(src) {
+                    return None;
+                }
+            }
+            Instruction::Bitwise { dst, a, b, .. } => {
+                if !reg_ok(*dst) || !reg_ok(*a) || !reg_ok(*b) {
+                    return None;
+                }
+            }
+            Instruction::CmpI { dst, a, b, .. } | Instruction::CmpF { dst, a, b, .. } => {
+                if !reg_ok(*dst) || !reg_ok(*a) || !reg_ok(*b) {
+                    return None;
+                }
+            }
+            Instruction::Jmp { .. } => {}
+            Instruction::JmpIf { cond, .. } | Instruction::JmpNot { cond, .. } => {
+                if !reg_ok(*cond) {
+                    return None;
+                }
+            }
+            Instruction::JmpCmp { a, b, .. } => {
+                if !reg_ok(*a) || !reg_ok(*b) {
+                    return None;
+                }
+            }
+            Instruction::Ret { value } => {
+                if !reg_ok(*value) {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+        pc_to_idx.insert(pc, raw.len());
+        raw.push((pc, next_pc, instr, const_bits));
+    }
+
+    let n = raw.len();
+    if n == 0 {
+        return None;
+    }
+
+    // Resolve branches and enforce strictly forward DAG (zero backedges).
+    let mut targets: Vec<Option<usize>> = vec![None; n];
+    for (idx, (_, next_pc, instr, _)) in raw.iter().enumerate() {
+        if let Some(t) = branch_target(instr, *next_pc) {
+            let t_pc = u32::try_from(t).ok()?;
+            let &t_idx = pc_to_idx.get(&t_pc)?;
+            if t_idx <= idx {
+                return None;
+            }
+            targets[idx] = Some(t_idx);
+        }
+    }
+
+    // Single-pass forward abstract interpretation over the DAG.
+    let n_regs = usize::from(reg_limit);
+    let ret_kind = rep_to_slot_kind(fact.return_rep);
+    let mut visited = vec![false; n];
+    let mut states: Vec<Vec<ScalarSlotKind>> = vec![vec![ScalarSlotKind::Unknown; n_regs]; n];
+    for (i, &rep) in fact.param_reps.iter().enumerate() {
+        if i >= n_regs {
+            return None;
+        }
+        states[0][i] = rep_to_slot_kind(rep);
+    }
+    visited[0] = true;
+
+    let mut summary = vec![ScalarSlotKind::Unknown; n_regs];
+    let mut saw_ret = false;
+    for idx in 0..n {
+        if !visited[idx] {
+            return None;
+        }
+        for r in 0..n_regs {
+            summary[r] = ScalarSlotKind::join(summary[r], states[idx][r]);
+        }
+        let mut out = states[idx].clone();
+        let req = |st: &[ScalarSlotKind], r: Reg, expected: ScalarSlotKind| -> bool {
+            st[usize::from(r.0)] == expected
+        };
+        let mut has_fallthrough = true;
+        let mut branch_succ = None;
+        match &raw[idx].2 {
+            Instruction::Nop => {}
+            Instruction::Mov { dst, src } => {
+                let k = out[usize::from(src.0)];
+                if !k.is_live_value() {
+                    return None;
+                }
+                out[usize::from(dst.0)] = k;
+            }
+            Instruction::LoadI { dst, .. } | Instruction::LoadSmallI { dst, .. } => {
+                out[usize::from(dst.0)] = ScalarSlotKind::Int;
+            }
+            Instruction::LoadF { dst, .. } => {
+                out[usize::from(dst.0)] = ScalarSlotKind::Float;
+            }
+            Instruction::LoadTrue { dst } | Instruction::LoadFalse { dst } => {
+                out[usize::from(dst.0)] = ScalarSlotKind::Bool;
+            }
+            Instruction::LoadUnit { dst } => {
+                out[usize::from(dst.0)] = ScalarSlotKind::Unit;
+            }
+            Instruction::LoadK { dst, const_id } => match module.constants.get(*const_id as usize)? {
+                Constant::Int(_) => out[usize::from(dst.0)] = ScalarSlotKind::Int,
+                Constant::Float(_) => out[usize::from(dst.0)] = ScalarSlotKind::Float,
+                _ => return None,
+            },
+            Instruction::Not { dst, src } => {
+                if !matches!(
+                    out[usize::from(src.0)],
+                    ScalarSlotKind::Bool | ScalarSlotKind::Int
+                ) {
+                    return None;
+                }
+                out[usize::from(dst.0)] = ScalarSlotKind::Bool;
+            }
+            Instruction::CvtIF { dst, src } | Instruction::CvtToF { dst, src } => {
+                if !req(&out, *src, ScalarSlotKind::Int) {
+                    return None;
+                }
+                out[usize::from(dst.0)] = ScalarSlotKind::Float;
+            }
+            Instruction::CvtBI { dst, src } | Instruction::CvtToI { dst, src } => {
+                if !matches!(
+                    out[usize::from(src.0)],
+                    ScalarSlotKind::Bool | ScalarSlotKind::Int
+                ) {
+                    return None;
+                }
+                out[usize::from(dst.0)] = ScalarSlotKind::Int;
+            }
+            Instruction::BinaryI { dst, a, b, .. } => {
+                if !req(&out, *a, ScalarSlotKind::Int) || !req(&out, *b, ScalarSlotKind::Int) {
+                    return None;
+                }
+                out[usize::from(dst.0)] = ScalarSlotKind::Int;
+            }
+            Instruction::UnaryI { dst, src, .. } => {
+                if !req(&out, *src, ScalarSlotKind::Int) {
+                    return None;
+                }
+                out[usize::from(dst.0)] = ScalarSlotKind::Int;
+            }
+            Instruction::BinaryF { dst, a, b, .. } => {
+                if !req(&out, *a, ScalarSlotKind::Float) || !req(&out, *b, ScalarSlotKind::Float) {
+                    return None;
+                }
+                out[usize::from(dst.0)] = ScalarSlotKind::Float;
+            }
+            Instruction::UnaryF { dst, src, .. } => {
+                if !req(&out, *src, ScalarSlotKind::Float) {
+                    return None;
+                }
+                out[usize::from(dst.0)] = ScalarSlotKind::Float;
+            }
+            Instruction::MathExtended { sub_op, operands } => {
+                let (_, dst, src) = decode_pure_unary_math_f64(*sub_op, operands)?;
+                if !req(&out, src, ScalarSlotKind::Float) {
+                    return None;
+                }
+                out[usize::from(dst.0)] = ScalarSlotKind::Float;
+            }
+            Instruction::Bitwise { op, dst, a, b } => {
+                if !req(&out, *a, ScalarSlotKind::Int) {
+                    return None;
+                }
+                if !matches!(op, BitwiseOp::Not) && !req(&out, *b, ScalarSlotKind::Int) {
+                    return None;
+                }
+                out[usize::from(dst.0)] = ScalarSlotKind::Int;
+            }
+            Instruction::CmpI { dst, a, b, .. } => {
+                if !req(&out, *a, ScalarSlotKind::Int) || !req(&out, *b, ScalarSlotKind::Int) {
+                    return None;
+                }
+                out[usize::from(dst.0)] = ScalarSlotKind::Bool;
+            }
+            Instruction::CmpF { dst, a, b, .. } => {
+                if !req(&out, *a, ScalarSlotKind::Float) || !req(&out, *b, ScalarSlotKind::Float) {
+                    return None;
+                }
+                out[usize::from(dst.0)] = ScalarSlotKind::Bool;
+            }
+            Instruction::Jmp { .. } => {
+                has_fallthrough = false;
+                branch_succ = targets[idx];
+            }
+            Instruction::JmpIf { cond, .. } | Instruction::JmpNot { cond, .. } => {
+                if !matches!(
+                    out[usize::from(cond.0)],
+                    ScalarSlotKind::Bool | ScalarSlotKind::Int
+                ) {
+                    return None;
+                }
+                branch_succ = targets[idx];
+            }
+            Instruction::JmpCmp { a, b, .. } => {
+                if !req(&out, *a, ScalarSlotKind::Int) || !req(&out, *b, ScalarSlotKind::Int) {
+                    return None;
+                }
+                branch_succ = targets[idx];
+            }
+            Instruction::Ret { value } => {
+                if !req(&out, *value, ret_kind) {
+                    return None;
+                }
+                has_fallthrough = false;
+                saw_ret = true;
+            }
+            _ => return None,
+        }
+        // Record post-instruction definitions into summary as well so scratch slot
+        // kinds never conflict across register reuse inside the leaf.
+        for r in 0..n_regs {
+            if out[r].is_live_value() {
+                summary[r] = ScalarSlotKind::join(summary[r], out[r]);
+            }
+        }
+        if has_fallthrough && idx + 1 >= n {
+            return None;
+        }
+        let mut prop = |succ: usize| {
+            if !visited[succ] {
+                visited[succ] = true;
+                states[succ].copy_from_slice(&out);
+            } else {
+                for r in 0..n_regs {
+                    let prior = states[succ][r];
+                    states[succ][r] = if prior == out[r] {
+                        prior
+                    } else {
+                        ScalarSlotKind::Dead
+                    };
+                }
+            }
+        };
+        if has_fallthrough {
+            prop(idx + 1);
+        }
+        if let Some(t) = branch_succ {
+            prop(t);
+        }
+    }
+
+    if !saw_ret || summary.iter().any(|&k| k == ScalarSlotKind::Dead) {
+        return None;
+    }
+
+    let mut leaf_instrs = List::with_capacity(n);
+    for (idx, (_, _, instr, const_bits)) in raw.into_iter().enumerate() {
+        leaf_instrs.push(InlineLeafInstr {
+            instr,
+            const_bits,
+            target_idx: targets[idx],
+        });
+    }
+
+    Some(Shared::new(InlineLeafBody {
+        callee_id,
+        register_count: reg_limit,
+        param_reps: fact.param_reps.clone(),
+        return_rep: fact.return_rep,
+        slot_kinds: List::from_iter(summary),
+        instructions: leaf_instrs,
+    }))
+}
+
+fn remap_inline_instr(instr: &Instruction, base: u16) -> Instruction {
+    let sh = |r: Reg| Reg(r.0 + base);
+    match instr {
+        Instruction::Nop => Instruction::Nop,
+        Instruction::Mov { dst, src } => Instruction::Mov {
+            dst: sh(*dst),
+            src: sh(*src),
+        },
+        Instruction::LoadI { dst, value } => Instruction::LoadI {
+            dst: sh(*dst),
+            value: *value,
+        },
+        Instruction::LoadSmallI { dst, value } => Instruction::LoadSmallI {
+            dst: sh(*dst),
+            value: *value,
+        },
+        Instruction::LoadF { dst, value } => Instruction::LoadF {
+            dst: sh(*dst),
+            value: *value,
+        },
+        Instruction::LoadTrue { dst } => Instruction::LoadTrue { dst: sh(*dst) },
+        Instruction::LoadFalse { dst } => Instruction::LoadFalse { dst: sh(*dst) },
+        Instruction::LoadUnit { dst } => Instruction::LoadUnit { dst: sh(*dst) },
+        Instruction::LoadK { dst, const_id } => Instruction::LoadK {
+            dst: sh(*dst),
+            const_id: *const_id,
+        },
+        Instruction::Not { dst, src } => Instruction::Not {
+            dst: sh(*dst),
+            src: sh(*src),
+        },
+        Instruction::CvtIF { dst, src } => Instruction::CvtIF {
+            dst: sh(*dst),
+            src: sh(*src),
+        },
+        Instruction::CvtBI { dst, src } => Instruction::CvtBI {
+            dst: sh(*dst),
+            src: sh(*src),
+        },
+        Instruction::CvtToF { dst, src } => Instruction::CvtToF {
+            dst: sh(*dst),
+            src: sh(*src),
+        },
+        Instruction::CvtToI { dst, src } => Instruction::CvtToI {
+            dst: sh(*dst),
+            src: sh(*src),
+        },
+        Instruction::BinaryI { op, dst, a, b } => Instruction::BinaryI {
+            op: *op,
+            dst: sh(*dst),
+            a: sh(*a),
+            b: sh(*b),
+        },
+        Instruction::UnaryI { op, dst, src } => Instruction::UnaryI {
+            op: *op,
+            dst: sh(*dst),
+            src: sh(*src),
+        },
+        Instruction::BinaryF { op, dst, a, b } => Instruction::BinaryF {
+            op: *op,
+            dst: sh(*dst),
+            a: sh(*a),
+            b: sh(*b),
+        },
+        Instruction::UnaryF { op, dst, src } => Instruction::UnaryF {
+            op: *op,
+            dst: sh(*dst),
+            src: sh(*src),
+        },
+        Instruction::MathExtended { sub_op, operands } => {
+            let (_, dst, src) = decode_pure_unary_math_f64(*sub_op, operands)
+                .expect("verified inline MathExtended");
+            let mut new_ops = Vec::with_capacity(4);
+            crate::encoding::encode_reg(sh(dst), &mut new_ops);
+            crate::encoding::encode_reg(sh(src), &mut new_ops);
+            Instruction::MathExtended {
+                sub_op: *sub_op,
+                operands: new_ops,
+            }
+        }
+        Instruction::Bitwise { op, dst, a, b } => Instruction::Bitwise {
+            op: *op,
+            dst: sh(*dst),
+            a: sh(*a),
+            b: sh(*b),
+        },
+        Instruction::CmpI { op, dst, a, b } => Instruction::CmpI {
+            op: *op,
+            dst: sh(*dst),
+            a: sh(*a),
+            b: sh(*b),
+        },
+        Instruction::CmpF { op, dst, a, b } => Instruction::CmpF {
+            op: *op,
+            dst: sh(*dst),
+            a: sh(*a),
+            b: sh(*b),
+        },
+        Instruction::Jmp { offset } => Instruction::Jmp { offset: *offset },
+        Instruction::JmpIf { cond, offset } => Instruction::JmpIf {
+            cond: sh(*cond),
+            offset: *offset,
+        },
+        Instruction::JmpNot { cond, offset } => Instruction::JmpNot {
+            cond: sh(*cond),
+            offset: *offset,
+        },
+        Instruction::JmpCmp { op, a, b, offset } => Instruction::JmpCmp {
+            op: *op,
+            a: sh(*a),
+            b: sh(*b),
+            offset: *offset,
+        },
+        other => other.clone(),
+    }
+}
+
+/// Expand all [`VerifiedInstruction::inline_leaf`] call sites inside `region`
+/// into direct remapped instructions using conflict-free scratch registers
+/// above `region.frame_reg_count` (T6975). Returns `false` only if expansion
+/// would exceed `MAX_JIT_REGISTERS` or `MAX_JIT_INSTRUCTIONS`.
+pub(super) fn expand_inline_leaves(region: &mut VerifiedScalarRegion) -> bool {
+    if !region.instructions.iter().any(|i| i.inline_leaf.is_some()) {
+        return true;
+    }
+
+    let frame_regs = region.frame_reg_count;
+    let mut scratch_kinds: Vec<ScalarSlotKind> = Vec::new();
+    let mut site_bases: Vec<Option<u16>> = vec![None; region.instructions.len()];
+    let mut max_leaf_regs: u32 = 0;
+
+    // Pass A: assign reusable conflict-free scratch register bases and compute
+    // exact output instruction indices for branch remapping.
+    let mut old_to_new_start: Vec<usize> = Vec::with_capacity(region.instructions.len() + 1);
+    let mut new_len = 0usize;
+    for (idx, item) in region.instructions.iter().enumerate() {
+        old_to_new_start.push(new_len);
+        let Some(leaf) = item.inline_leaf.as_deref() else {
+            new_len += 1;
+            continue;
+        };
+        let Instruction::Call { args, .. } = item.instr else {
+            return false;
+        };
+        let leaf_regs = usize::from(leaf.register_count);
+        max_leaf_regs = max_leaf_regs.max(u32::from(leaf.register_count));
+
+        // Find lowest scratch offset whose existing slot kinds never conflict.
+        let mut chosen_off = None;
+        let max_off = usize::from(MAX_JIT_REGISTERS).saturating_sub(usize::from(frame_regs) + leaf_regs);
+        for off in 0..=max_off {
+            let compatible = (0..leaf_regs).all(|r| {
+                let lk = leaf.slot_kinds[r];
+                match scratch_kinds.get(off + r).copied() {
+                    None | Some(ScalarSlotKind::Unknown) => true,
+                    Some(_) if lk == ScalarSlotKind::Unknown => true,
+                    Some(existing) => existing == lk,
+                }
+            });
+            if compatible {
+                chosen_off = Some(off);
+                break;
+            }
+        }
+        let Some(off) = chosen_off else {
+            return false;
+        };
+        if scratch_kinds.len() < off + leaf_regs {
+            scratch_kinds.resize(off + leaf_regs, ScalarSlotKind::Unknown);
+        }
+        for r in 0..leaf_regs {
+            if leaf.slot_kinds[r] != ScalarSlotKind::Unknown {
+                scratch_kinds[off + r] = leaf.slot_kinds[r];
+            }
+        }
+        site_bases[idx] = Some(frame_regs + off as u16);
+
+        let body_n = leaf.instructions.len();
+        let mut expanded = usize::from(args.count);
+        for (k, li) in leaf.instructions.iter().enumerate() {
+            expanded += if matches!(li.instr, Instruction::Ret { .. }) && k + 1 < body_n {
+                2
+            } else {
+                1
+            };
+        }
+        new_len = new_len.saturating_add(expanded);
+        if new_len > MAX_JIT_INSTRUCTIONS {
+            return false;
+        }
+    }
+    old_to_new_start.push(new_len);
+
+    let new_reg_count = match frame_regs.checked_add(scratch_kinds.len() as u16) {
+        Some(n) if n <= MAX_JIT_REGISTERS => n,
+        _ => return false,
+    };
+    let old_instrs = std::mem::take(&mut region.instructions);
+    let mut expanded: List<VerifiedInstruction> = List::with_capacity(new_len);
+    let mut synth_seq: u32 = 0;
+    let mut next_synth_pc = || {
+        let pc = 0x8000_0000u32 | synth_seq;
+        synth_seq = synth_seq.wrapping_add(1);
+        pc
+    };
+
+    // Pass B: emit expanded instructions with remapped caller and internal branches.
+    for (old_idx, mut item) in old_instrs.into_iter().enumerate() {
+        let Some(leaf) = item.inline_leaf.take() else {
+            if let Some((old_t, t_pc, is_back)) = item.branch_target {
+                let new_t = old_to_new_start[old_t];
+                item.branch_target = Some((new_t, t_pc, is_back));
+            }
+            if !item.in_slot_kinds.is_empty() && item.in_slot_kinds.len() < usize::from(new_reg_count) {
+                item.in_slot_kinds.resize(usize::from(new_reg_count), ScalarSlotKind::Unknown);
+            }
+            expanded.push(item);
+            continue;
+        };
+        let Instruction::Call { dst, args, .. } = item.instr else {
+            return false;
+        };
+        let base = site_bases[old_idx].expect("assigned scratch base");
+        let after_idx = old_to_new_start[old_idx + 1];
+        let after_pc = if old_idx + 1 < old_to_new_start.len() - 1 {
+            item.next_pc
+        } else {
+            0x8000_0000u32
+        };
+
+        let mut caller_in_kinds = std::mem::take(&mut item.in_slot_kinds);
+        if !caller_in_kinds.is_empty() && caller_in_kinds.len() < usize::from(new_reg_count) {
+            caller_in_kinds.resize(usize::from(new_reg_count), ScalarSlotKind::Unknown);
+        }
+        let mut first = true;
+        let caller_pc = item.pc;
+
+        // 1. Copy scalar arguments into scratch parameter slots.
+        for p in 0..u16::from(args.count) {
+            let pc = if first {
+                first = false;
+                caller_pc
+            } else {
+                next_synth_pc()
+            };
+            let in_kinds = if pc == caller_pc {
+                std::mem::take(&mut caller_in_kinds)
+            } else {
+                List::new()
+            };
+            expanded.push(VerifiedInstruction {
+                pc,
+                next_pc: pc,
+                instr: Instruction::Mov {
+                    dst: Reg(base + p),
+                    src: Reg(args.start.0 + p),
+                },
+                branch_target: None,
+                const_bits: None,
+                deopt_to_tier0: false,
+                native_callee: None,
+                inline_leaf: None,
+                call_view_map: None,
+                resolved_field_kind: None,
+                in_slot_kinds: in_kinds,
+            });
+        }
+
+        // 2. Precompute output indices & synthetic PCs for internal forward branches.
+        let body_n = leaf.instructions.len();
+        let mut leaf_out_idx: Vec<usize> = Vec::with_capacity(body_n);
+        let mut leaf_out_pc: Vec<u32> = Vec::with_capacity(body_n);
+        let mut cur_idx = expanded.len();
+        for (k, li) in leaf.instructions.iter().enumerate() {
+            leaf_out_idx.push(cur_idx);
+            let pc = if first {
+                first = false;
+                caller_pc
+            } else {
+                next_synth_pc()
+            };
+            leaf_out_pc.push(pc);
+            cur_idx += if matches!(li.instr, Instruction::Ret { .. }) && k + 1 < body_n {
+                2
+            } else {
+                1
+            };
+        }
+
+        // 3. Emit remapped leaf instructions.
+        for (k, li) in leaf.instructions.iter().enumerate() {
+            let pc = leaf_out_pc[k];
+            let in_kinds = if pc == caller_pc {
+                std::mem::take(&mut caller_in_kinds)
+            } else {
+                List::new()
+            };
+            if let Instruction::Ret { value } = li.instr {
+                expanded.push(VerifiedInstruction {
+                    pc,
+                    next_pc: pc,
+                    instr: Instruction::Mov {
+                        dst,
+                        src: Reg(base + value.0),
+                    },
+                    branch_target: None,
+                    const_bits: None,
+                    deopt_to_tier0: false,
+                    native_callee: None,
+                    inline_leaf: None,
+                    call_view_map: None,
+                    resolved_field_kind: None,
+                    in_slot_kinds: in_kinds,
+                });
+                if k + 1 < body_n {
+                    let jmp_pc = next_synth_pc();
+                    expanded.push(VerifiedInstruction {
+                        pc: jmp_pc,
+                        next_pc: jmp_pc,
+                        instr: Instruction::Jmp { offset: 0 },
+                        branch_target: Some((after_idx, after_pc, false)),
+                        const_bits: None,
+                        deopt_to_tier0: false,
+                        native_callee: None,
+                        inline_leaf: None,
+                        call_view_map: None,
+                        resolved_field_kind: None,
+                        in_slot_kinds: List::new(),
+                    });
+                }
+            } else {
+                let bt = li.target_idx.map(|t| (leaf_out_idx[t], leaf_out_pc[t], false));
+                expanded.push(VerifiedInstruction {
+                    pc,
+                    next_pc: pc,
+                    instr: remap_inline_instr(&li.instr, base),
+                    branch_target: bt,
+                    const_bits: li.const_bits,
+                    deopt_to_tier0: false,
+                    native_callee: None,
+                    inline_leaf: None,
+                    call_view_map: None,
+                    resolved_field_kind: None,
+                    in_slot_kinds: in_kinds,
+                });
+            }
+        }
+    }
+
+    // Rebuild summary slot_kinds and pc_to_index.
+    region.slot_kinds.resize(usize::from(frame_regs), ScalarSlotKind::Unknown);
+    region.slot_kinds.extend(scratch_kinds);
+    let mut new_pc_to_index = Map::with_capacity(expanded.len());
+    for (i, item) in expanded.iter().enumerate() {
+        new_pc_to_index.insert(item.pc, i);
+    }
+    region.register_count = new_reg_count;
+    region.inlined_max_frames = region.inlined_max_frames.max(1);
+    region.inlined_max_registers = region.inlined_max_registers.max(max_leaf_regs);
+    region.has_calls = expanded.iter().any(|i| i.native_callee.is_some());
+    region.instructions = expanded;
+    region.pc_to_index = new_pc_to_index;
+    true
+}
+
+pub(super) fn classify_view_param(
     module: &VbcModule,
     desc: &crate::module::FunctionDescriptor,
     param_idx: usize,
@@ -758,7 +1582,7 @@ fn native_frame_fits(module: &VbcModule, callee: FunctionId, nc: &VerifiedNative
         return false;
     };
     (1..=MAX_JIT_REGISTERS).contains(&nc.callee_reg_count)
-        && nc.callee_reg_count == desc.register_count
+        && nc.callee_reg_count >= desc.register_count
         && desc.params.len() <= usize::from(nc.callee_reg_count)
         && usize::from(nc.callee_view_count) <= MAX_JIT_VIEWS
         && (nc.fast_entry_ptr.is_none() || (desc.params.len() <= 4 && nc.callee_view_count == 0))
@@ -972,6 +1796,7 @@ pub(super) fn verify_resolved_region(
         let mut const_bits: Option<i64> = None;
         let mut deopt_to_tier0 = false;
         let mut native_callee = None;
+        let mut inline_leaf = None;
 
         match &instr {
             Instruction::Nop => {}
@@ -1236,6 +2061,27 @@ pub(super) fn verify_resolved_region(
                             .into(),
                         });
                     }
+                    CalleeResolution::InlineLeaf(leaf)
+                        if leaf.param_reps.len() == usize::from(args.count)
+                            && usize::from(desc.register_count) + usize::from(leaf.register_count)
+                                <= usize::from(MAX_JIT_REGISTERS) =>
+                    {
+                        inline_leaf = Some(leaf);
+                    }
+                    CalleeResolution::InlineLeaf(_) => {
+                        if allow_cold_deopt {
+                            deopt_to_tier0 = true;
+                            has_deopt_ops = true;
+                        } else {
+                            return Err(JitRejectReason::UnsupportedInstruction {
+                                pc,
+                                detail: format!(
+                                    "InlineLeaf register/arity mismatch for FunctionId({callee_raw})"
+                                )
+                                .into(),
+                            });
+                        }
+                    }
                     CalleeResolution::DepthExceeded => {
                         if allow_cold_deopt {
                             depth_cutoff = Some(JitRejectReason::CalleeDepthExceeded {
@@ -1329,6 +2175,7 @@ pub(super) fn verify_resolved_region(
             const_bits,
             deopt_to_tier0,
             native_callee,
+            inline_leaf,
             call_view_map: None,
             resolved_field_kind: None,
             in_slot_kinds: List::new(),
@@ -1925,7 +2772,13 @@ pub(super) fn verify_resolved_region(
                 args,
             } => {
                 check_not_view_param(pc, *dst)?;
-                if item.native_callee.is_none() && item.const_bits.is_some() {
+                if let Some(leaf) = item.inline_leaf.as_deref() {
+                    for (k, &rep) in leaf.param_reps.iter().enumerate() {
+                        let arg_reg = crate::instruction::Reg(args.start.0 + k as u16);
+                        require_read(pc, &out, arg_reg, rep_to_slot_kind(rep))?;
+                    }
+                    out[usize::from(dst.0)] = rep_to_slot_kind(leaf.return_rep);
+                } else if item.native_callee.is_none() && item.const_bits.is_some() {
                     let cf = facts.get(FunctionId(*callee_raw)).expect("const getter fact");
                     out[usize::from(dst.0)] = rep_to_slot_kind(cf.return_rep);
                 } else {
@@ -2235,6 +3088,9 @@ pub(super) fn verify_resolved_region(
     Ok(VerifiedScalarRegion {
         func_id,
         register_count: desc.register_count,
+        frame_reg_count: desc.register_count,
+        inlined_max_frames: 0,
+        inlined_max_registers: 0,
         param_count: desc.params.len(),
         param_reps: fact.param_reps.clone(),
         view_params,
@@ -3500,6 +4356,7 @@ fn verify_loop_regions(
         // Sorted by the original instruction index, including calls that
         // may turn out to be unreachable behind a cold exit.
         let mut loop_native_callees: List<(usize, Shared<VerifiedNativeCall>)> = List::new();
+        let mut loop_inline_leaves: List<(usize, Shared<InlineLeafBody>)> = List::new();
         let mut loop_deopt: Vec<bool> = vec![false; body_len];
         let mut has_cold_deopt = false;
         let mut has_callee_views = false;
@@ -3545,6 +4402,18 @@ fn verify_loop_regions(
                         else {
                             continue 'interval;
                         };
+                        if let Some(leaf) = site.inline_leaf.as_ref() {
+                            if site.pc != pc
+                                || site.next_pc != decoded[full_idx].1
+                                || &site.instr != instr
+                                || site.deopt_to_tier0
+                                || !cf.pure_no_alloc
+                            {
+                                continue 'interval;
+                            }
+                            loop_inline_leaves.push((rel, leaf.clone()));
+                            continue;
+                        }
                         let Some(link) = site.native_callee.as_ref() else {
                             continue 'interval;
                         };
@@ -3566,6 +4435,16 @@ fn verify_loop_regions(
                             if args.count == 0 && cf.pure_no_alloc =>
                         {
                             loop_consts[rel] = Some(bits);
+                            true
+                        }
+                        CalleeResolution::InlineLeaf(leaf)
+                            if cf.pure_no_alloc
+                                && leaf.param_reps.len() == usize::from(args.count)
+                                && usize::from(desc.register_count)
+                                    + usize::from(leaf.register_count)
+                                    <= usize::from(MAX_JIT_REGISTERS) =>
+                        {
+                            loop_inline_leaves.push((rel, leaf));
                             true
                         }
                         CalleeResolution::Native(nc)
@@ -4506,6 +5385,7 @@ fn verify_loop_regions(
                 const_bits: if is_deopt { None } else { loop_consts[rel] },
                 deopt_to_tier0: is_deopt,
                 native_callee: None,
+                inline_leaf: None,
                 call_view_map: None,
                 resolved_field_kind: None,
                 in_slot_kinds: List::new(),
@@ -4521,6 +5401,12 @@ fn verify_loop_regions(
                 loop_has_calls = true;
             }
         }
+        for (rel, leaf) in loop_inline_leaves {
+            let site = &mut region_instrs[rel];
+            if reachable_from_header[rel] && !site.deopt_to_tier0 {
+                site.inline_leaf = Some(leaf);
+            }
+        }
         for (exit_slot, &exit_pc) in exit_pcs.iter().enumerate() {
             let r_idx = body_len + exit_slot;
             region_pc_to_index.insert(exit_pc, r_idx);
@@ -4532,6 +5418,7 @@ fn verify_loop_regions(
                 const_bits: None,
                 deopt_to_tier0: true,
                 native_callee: None,
+                inline_leaf: None,
                 call_view_map: None,
                 resolved_field_kind: None,
                 in_slot_kinds: List::new(),
@@ -4991,6 +5878,23 @@ fn verify_loop_regions(
                 } => {
                     if !not_view(*dst) {
                         false
+                    } else if let Some(leaf) = item.inline_leaf.as_deref()
+                        && leaf.param_reps.len() == usize::from(args.count)
+                    {
+                        let args_ok = (0..u16::from(args.count)).all(|k| {
+                            let arg_reg = Reg(args.start.0.saturating_add(k));
+                            req_read(
+                                &out,
+                                arg_reg,
+                                rep_to_slot_kind(leaf.param_reps[usize::from(k)]),
+                            )
+                        });
+                        if args_ok {
+                            out[usize::from(dst.0)] = rep_to_slot_kind(leaf.return_rep);
+                            true
+                        } else {
+                            false
+                        }
                     } else if item.native_callee.is_none() && item.const_bits.is_some() {
                         if let Some(cf) = facts.get(FunctionId(*callee_raw)) {
                             out[usize::from(dst.0)] = rep_to_slot_kind(cf.return_rep);
@@ -5357,6 +6261,9 @@ fn verify_loop_regions(
         let region = VerifiedScalarRegion {
             func_id,
             register_count: desc.register_count,
+            frame_reg_count: desc.register_count,
+            inlined_max_frames: 0,
+            inlined_max_registers: 0,
             param_count: 0,
             param_reps: List::new(),
             view_params,

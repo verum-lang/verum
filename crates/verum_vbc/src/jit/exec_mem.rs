@@ -767,6 +767,44 @@ impl ExecCodeArena {
         ))
     }
 
+    /// Append multiple 16-byte-aligned code slices into a single contiguous
+    /// arena span under one W^X write-enable window and one icache flush,
+    /// returning each chunk's pinned entry pointer in order (T6975).
+    pub fn allocate_batch(&mut self, chunks: &[&[u8]]) -> Result<List<NonNull<u8>>, ExecMemError> {
+        if chunks.is_empty() {
+            return Ok(List::new());
+        }
+        if chunks.len() == 1 {
+            let ptr = self.allocate(chunks[0])?;
+            let mut out = List::with_capacity(1);
+            out.push(ptr);
+            return Ok(out);
+        }
+        let mut offsets: List<usize> = List::with_capacity(chunks.len());
+        let mut total = 0usize;
+        for chunk in chunks {
+            if chunk.is_empty() {
+                return Err(ExecMemError::EmptyCode);
+            }
+            let aligned = (total + (ARENA_CODE_ALIGN - 1)) & !(ARENA_CODE_ALIGN - 1);
+            offsets.push(aligned);
+            total = aligned
+                .checked_add(chunk.len())
+                .ok_or(ExecMemError::EmptyCode)?;
+        }
+        let mut combined = vec![0u8; total];
+        for (chunk, &off) in chunks.iter().zip(offsets.iter()) {
+            combined[off..off + chunk.len()].copy_from_slice(chunk);
+        }
+        let base = self.allocate(&combined)?;
+        let mut ptrs = List::with_capacity(chunks.len());
+        for &off in &offsets {
+            // SAFETY: `off < combined.len()` and `base` owns `combined.len()` bytes.
+            ptrs.push(unsafe { NonNull::new_unchecked(base.as_ptr().add(off)) });
+        }
+        Ok(ptrs)
+    }
+
     #[inline]
     pub fn total_code_bytes(&self) -> usize {
         self.total_code_bytes
