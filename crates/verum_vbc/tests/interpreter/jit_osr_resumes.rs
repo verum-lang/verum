@@ -1056,3 +1056,258 @@ fn osr_forwarded_moves_check_the_live_frame_and_resume_at_the_unpaid_call() {
     s.call_stack.pop_frame().unwrap();
     s.registers.pop_frame(base);
 }
+
+fn preheader_module(before: I, load: I, after: I, ty: TypeId, value: Constant) -> VbcModule {
+    let mut m = VbcModule::new("preheader".into());
+    assert_eq!(m.add_constant(value).0, 0);
+    m.header.constant_pool_count = 1;
+    let code = [
+        I::LoadI {
+            dst: Reg(1),
+            value: 0,
+        },
+        I::LoadI {
+            dst: Reg(2),
+            value: 5,
+        },
+        before,
+        load,
+        after,
+        I::Mov {
+            dst: Reg(3),
+            src: Reg(0),
+        },
+        I::JmpCmp {
+            op: CompareOp::Ge,
+            a: Reg(1),
+            b: Reg(2),
+            offset: 4,
+        },
+        I::Mov {
+            dst: Reg(3),
+            src: Reg(0),
+        },
+        I::UnaryI {
+            op: UnaryIntOp::Inc,
+            dst: Reg(1),
+            src: Reg(1),
+        },
+        I::Jmp { offset: -3 },
+        I::Ret { value: Reg(3) },
+    ];
+    let mut f = FunctionDescriptor::new(m.intern_string("forward"));
+    f.id = FunctionId(0);
+    f.register_count = 4;
+    f.return_type = TypeRef::Concrete(ty);
+    f.bytecode_length = encode_instructions_with_fixup(&code, &mut m.bytecode) as u32;
+    m.add_function(f);
+    m.header.function_table_count = 1;
+    m.typed_facts = TypedExecutionFacts::derive_for_module(&m);
+    m
+}
+
+fn preheader_move(
+    before: I,
+    load: I,
+    after: I,
+    ty: TypeId,
+    value: Constant,
+) -> List<VerifiedOsrLoop> {
+    let m = preheader_module(before, load, after, ty, value);
+    verify_osr_loop_regions(&m, FunctionId(0), &m.typed_facts)
+}
+
+#[test]
+fn osr_local_origin_must_precede_every_external_entry() {
+    let literal = || I::LoadI {
+        dst: Reg(0),
+        value: 19,
+    };
+    let via = |offset| I::JmpCmp {
+        op: CompareOp::Eq,
+        a: Reg(1),
+        b: Reg(2),
+        offset,
+    };
+    let check =
+        |before, after| preheader_move(before, literal(), after, TypeId::INT, Constant::Int(0));
+    // Entering at the definition preserves it. Skipping to its successor
+    // or straight to the header must not grant the guard.
+    let loops = check(via(1), I::Nop);
+    assert_eq!(loops.len(), 1);
+    assert!(loops[0].live_in_scalars.contains(&(0, K::Int)));
+    assert!(!loops[0].written_regs.contains(&0));
+    assert!(check(via(2), I::Nop).is_empty());
+    assert!(check(via(4), I::Nop).is_empty());
+    assert!(check(I::TryBegin { handler_offset: 4 }, I::TryEnd).is_empty());
+    assert!(check(I::Nop, literal()).is_empty());
+    assert!(
+        check(
+            I::Nop,
+            I::Ref {
+                dst: Reg(3),
+                src: Reg(0)
+            }
+        )
+        .is_empty()
+    );
+    let drop = I::DropTyped {
+        src: Reg(0),
+        type_ref: TypeRef::Concrete(TypeId::INT),
+    };
+    assert!(check(I::Nop, drop).is_empty());
+    let bad = I::LoadI {
+        dst: Reg(MAX_JIT_REGISTERS),
+        value: 0,
+    };
+    assert!(check(I::Nop, bad).is_empty());
+}
+
+#[test]
+fn osr_local_pool_bounds_and_full_width_integers() {
+    let check = |const_id, value| {
+        preheader_move(
+            I::Nop,
+            I::LoadK {
+                dst: Reg(0),
+                const_id,
+            },
+            I::Nop,
+            TypeId::INT,
+            Constant::Int(value),
+        )
+    };
+    for value in [i64::MIN, i64::MAX] {
+        let loops = check(0, value);
+        assert_eq!(loops.len(), 1);
+        assert!(loops[0].live_in_scalars.contains(&(0, K::Int)));
+        assert!(check(1, value).is_empty());
+    }
+}
+
+#[test]
+fn osr_local_float_literals_use_the_same_payload_check_as_getters() {
+    for (bits, exact) in [
+        (0x8000_0000_0000_0000, true),
+        (0x7ff8_0000_0000_0042, true),
+        (0x7ff9_0000_0000_0042, false),
+    ] {
+        let value = f64::from_bits(bits);
+        for load in [
+            I::LoadF { dst: Reg(0), value },
+            I::LoadK {
+                dst: Reg(0),
+                const_id: 0,
+            },
+        ] {
+            let loops = preheader_move(I::Nop, load, I::Nop, TypeId::FLOAT, Constant::Float(value));
+            assert_eq!(loops.len(), usize::from(exact));
+            if exact {
+                assert!(loops[0].live_in_scalars.contains(&(0, K::Float)));
+            }
+        }
+    }
+}
+
+#[test]
+fn osr_preheader_uses_the_current_slot_and_preserves_a_mistagged_frame() {
+    use crate::interpreter::{InterpreterConfig, InterpreterImage};
+
+    if !host_supports_native_jit() {
+        return;
+    }
+    // The metered whole-function route cannot inline an ordinary
+    // call with arguments. The call retires before this loop's header.
+    let mut m = preheader_module(
+        I::Call {
+            dst: Reg(3),
+            func_id: 1,
+            args: crate::instruction::RegRange::new(Reg(1), 1),
+        },
+        I::LoadI {
+            dst: Reg(0),
+            value: 19,
+        },
+        I::Nop,
+        TypeId::INT,
+        Constant::Int(0),
+    );
+    let child = [
+        I::UnaryI { op: UnaryIntOp::Inc, dst: Reg(0), src: Reg(0) },
+        I::Ret { value: Reg(0) },
+    ];
+    let mut f = FunctionDescriptor::new(m.intern_string("increment"));
+    f.id = FunctionId(1);
+    f.register_count = 1;
+    f.params.push(ParamDescriptor {
+        type_ref: TypeRef::Concrete(TypeId::INT),
+        ..Default::default()
+    });
+    f.return_type = TypeRef::Concrete(TypeId::INT);
+    f.bytecode_offset = m.bytecode.len() as u32;
+    f.bytecode_length = encode_instructions_with_fixup(&child, &mut m.bytecode) as u32;
+    m.add_function(f);
+    m.header.function_table_count = 2;
+    m.typed_facts = TypedExecutionFacts::derive_for_module(&m);
+    let id = FunctionId(0);
+    let loops = verify_osr_loop_regions(&m, id, &m.typed_facts);
+    assert_eq!(loops.len(), 1);
+    assert!(loops[0].live_in_scalars.contains(&(0, K::Int)));
+    assert!(!loops[0].written_regs.contains(&0));
+    let header = loops[0].entry_pc;
+    let mut vm = InterpreterImage::from_linked(m.into())
+        .unwrap()
+        .instantiate(InterpreterConfig {
+            jit_policy: JitPolicy::AllowNative,
+            max_instructions: 1000,
+            count_instructions: false,
+            timeout_ms: 0,
+            cancel_flag: None,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(vm.execute_function(id).unwrap().try_as_i64(), Some(19));
+    let s = &mut vm.state;
+    let base = s.call_stack.push_frame(id, 4, 0, Reg(0)).unwrap();
+    s.registers.push_frame(4);
+    s.call_stack
+        .current_mut()
+        .unwrap()
+        .parameter_convention_checked = true;
+    for value in [
+        Value::from_bool(true),
+        Value::from_i64(77),
+        Value::from_i64(i64::MIN),
+    ] {
+        let input = [
+            value,
+            Value::from_i64(3),
+            Value::from_i64(5),
+            Value::from_i64(-7),
+        ];
+        for (i, v) in input.into_iter().enumerate() {
+            s.set_reg(Reg(i as u16), v);
+        }
+        s.set_pc(header);
+        s.global_instruction_count = 1;
+        let step = try_execute_live_osr_loop(s, id, header, 1000, None).unwrap();
+        if let Some(n) = value.try_as_i64() {
+            assert_eq!(step, LiveJitStep::Deopted, "slot {n} at {header}");
+            // Two four-op trips (3 -> 4 -> 5) and the final header.
+            // The dispatch charge of one already includes the first test.
+            assert_eq!(
+                (s.pc(), s.global_instruction_count),
+                (loops[0].exit_pcs[0], 9)
+            );
+            assert_eq!(s.get_reg(Reg(3)).try_as_i64(), Some(n));
+        } else {
+            assert_eq!(step, LiveJitStep::Skipped);
+            assert_eq!((s.pc(), s.global_instruction_count), (header, 1));
+            for (i, v) in input.into_iter().enumerate() {
+                assert_eq!(s.get_reg(Reg(i as u16)).bits(), v.bits());
+            }
+        }
+    }
+    s.call_stack.pop_frame().unwrap();
+    s.registers.pop_frame(base);
+}

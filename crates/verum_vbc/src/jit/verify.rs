@@ -711,7 +711,15 @@ pub(crate) fn classify_const_getter(
     let Instruction::Ret { value: ret_reg } = second else {
         return None;
     };
-    let (dst, kind, bits) = match first {
+    let (dst, kind, bits) = scalar_literal(module, &first)?;
+    if dst != ret_reg || dst.0 >= desc.register_count || rep_to_slot_kind(fact.return_rep) != kind {
+        return None;
+    }
+    Some((kind, bits))
+}
+
+fn scalar_literal(module: &VbcModule, op: &Instruction) -> Option<(Reg, ScalarSlotKind, i64)> {
+    Some(match *op {
         Instruction::LoadK { dst, const_id } => match module.constants.get(const_id as usize)? {
             Constant::Int(v) => (dst, ScalarSlotKind::Int, *v),
             Constant::Float(v) if exact_float_literal(*v) => {
@@ -727,11 +735,7 @@ pub(crate) fn classify_const_getter(
         Instruction::LoadTrue { dst } => (dst, ScalarSlotKind::Bool, 1),
         Instruction::LoadFalse { dst } => (dst, ScalarSlotKind::Bool, 0),
         _ => return None,
-    };
-    if dst != ret_reg || dst.0 >= desc.register_count || rep_to_slot_kind(fact.return_rep) != kind {
-        return None;
-    }
-    Some((kind, bits))
+    })
 }
 
 /// Recognize a verified, pure, total, acyclic, call-free scalar leaf function
@@ -3555,6 +3559,84 @@ fn forwarded_scalar(
     }
 }
 
+/// One (definition, next CFG target) per register. A header is itself a
+/// target, so a literal reaches it in the same preheader iff it is the
+/// next target. (0, 0) is impossible for a strictly preceding definition.
+struct LocalOrigins(List<(u16, u16)>);
+
+impl LocalOrigins {
+    fn index(
+        decoded: &[(u32, u32, Instruction)],
+        targets: &[bool],
+        n_regs: usize,
+        mut seen: RegisterSet,
+        allowed: impl Fn(&Instruction) -> bool,
+    ) -> Option<Self> {
+        if decoded.len() != targets.len()
+            || decoded.len() > MAX_JIT_INSTRUCTIONS
+            || n_regs > usize::from(MAX_JIT_REGISTERS)
+        {
+            return None;
+        }
+        let mut slots = List::from_elem((0, 0), n_regs);
+        let mut next = u16::try_from(decoded.len()).ok()?;
+        for (i, (_, _, op)) in decoded.iter().enumerate().rev() {
+            // Scan cold operations too. A second definition or drop kills
+            // the candidate regardless of which path reaches this header.
+            let definition = match op {
+                Instruction::TryBegin { .. } | Instruction::TryEnd => return None,
+                Instruction::Ret { .. } | Instruction::RetV => None,
+                Instruction::Call { dst, args, .. } => {
+                    if args.count != 0 && usize::from(args.start.0) + usize::from(args.count) > n_regs {
+                        return None;
+                    }
+                    Some(*dst)
+                }
+                Instruction::DropTyped { src, .. } if allowed(op) => Some(*src),
+                _ if allowed(op) => osr_instr_def(op),
+                _ => return None,
+            };
+            let index = u16::try_from(i).ok()?;
+            if let Some(Reg(dst)) = definition {
+                let reg = usize::from(dst);
+                let pair = slots.get_mut(reg)?;
+                if !seen.contains(reg) {
+                    *pair = (index, next);
+                    seen.insert(reg);
+                } else {
+                    *pair = (0, 0);
+                }
+            }
+            // A branch may enter at the definition itself.
+            if targets[i] {
+                next = index;
+            }
+        }
+        Some(Self(slots))
+    }
+
+    fn guard(
+        &self,
+        module: &VbcModule,
+        decoded: &[(u32, u32, Instruction)],
+        reg: usize,
+        header: usize,
+    ) -> Option<OsrEntryKind> {
+        let &(source, next) = self.0.get(reg)?;
+        if source >= next || usize::from(next) != header {
+            return None;
+        }
+        // Never substitute literal bits. OSR unboxes the live value on entry.
+        let (_, kind, _) = scalar_literal(module, &decoded.get(usize::from(source))?.2)?;
+        match kind {
+            ScalarSlotKind::Int => Some(OsrEntryKind::Int),
+            ScalarSlotKind::Float => Some(OsrEntryKind::Float),
+            ScalarSlotKind::Bool => Some(OsrEntryKind::Bool),
+            _ => None,
+        }
+    }
+}
+
 /// A verifier row for a checked register window. Liveness and inherited
 /// entry values use separate tables with the same bounded representation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -4959,6 +5041,7 @@ fn verify_loop_regions(
 
     let n_regs = usize::from(desc.register_count);
 
+    let mut local_origins = None;
     let mut calls = CallDescriptors::default();
     let mut ranges = intervals.into_iter();
     let mut joining = false;
@@ -6224,7 +6307,23 @@ fn verify_loop_regions(
             // First-use inference is authoritative. Only fill a gap for
             // an invariant input, never a loop-carried definition.
             let Some(ek) = entry_kinds[r].or_else(|| {
-                if written_mask[r] { None } else { forwarded_scalar(desc, fact, r) }
+                if written_mask[r] {
+                    return None;
+                }
+                if r < desc.params.len() {
+                    return forwarded_scalar(desc, fact, r);
+                }
+                // Only internal backedges can skip the fallthrough preheader.
+                let (first, last) = incoming[start_idx];
+                if allow_returns || first < start_idx || last > end_idx {
+                    return None;
+                }
+                let origins = local_origins.get_or_insert_with(|| {
+                    LocalOrigins::index(
+                        &decoded, &is_cfg_target, n_regs, address_taken, &is_osr_op_allowed,
+                    )
+                });
+                origins.as_ref()?.guard(module, &decoded, r, start_idx)
             }) else {
                 continue 'interval;
             };
@@ -7395,3 +7494,7 @@ fn verify_loop_regions(
 #[cfg(test)]
 #[path = "../../tests/interpreter/osr_liveness.rs"]
 mod osr_liveness;
+
+#[cfg(test)]
+#[path = "../../tests/interpreter/jit_reader_scratch.rs"]
+mod reader_scratch;
