@@ -496,3 +496,6 @@ fn a_lesson_variable_that_stays_literal_across_widths_is_not_a_contender() {
 
 #[path = "stable.rs"]
 mod stable_profile;
+
+#[path = "stable_joint.rs"]
+mod stable_joint;

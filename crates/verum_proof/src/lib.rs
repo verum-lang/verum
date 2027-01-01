@@ -43,6 +43,8 @@ pub mod paid_embedding_relation;
 pub mod paid_embedding_scope;
 pub mod paid_embedding_slots;
 pub mod paid_embedding_stable;
+pub mod paid_embedding_stable_joint;
+pub mod paid_embedding_stable_rule;
 pub mod paid_embedding_support;
 pub mod paid_embedding_transfer;
 pub mod paid_exposure;
