@@ -80,6 +80,30 @@ impl<K: AddrKey, V> AddrTable<K, V> {
         }
     }
 
+    /// Creates an empty table pre-sized for `capacity` entries at `<= 0.7` load.
+    pub fn with_capacity(capacity: usize) -> Self
+    where
+        K: Default,
+    {
+        if capacity == 0 {
+            return Self::new();
+        }
+        let need = capacity.saturating_mul(10).div_ceil(7).max(16);
+        let cap = need.checked_next_power_of_two().unwrap_or(1 << 20);
+        let mut slots = List::with_capacity(cap);
+        for _ in 0..cap {
+            slots.push(Slot {
+                key: K::default(),
+                value: None,
+            });
+        }
+        Self {
+            slots,
+            len: 0,
+            shift: 64 - cap.trailing_zeros(),
+        }
+    }
+
     /// Returns the number of entries in the table.
     #[inline(always)]
     pub fn len(&self) -> usize {
@@ -343,6 +367,14 @@ impl AddrSet {
     pub fn new() -> Self {
         Self {
             inner: AddrTable::new(),
+        }
+    }
+
+    /// Creates an empty address set pre-sized for `capacity` addresses.
+    #[inline]
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            inner: AddrTable::with_capacity(capacity),
         }
     }
 

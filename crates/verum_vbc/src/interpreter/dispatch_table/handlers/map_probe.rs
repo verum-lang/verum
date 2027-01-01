@@ -15,7 +15,7 @@ use super::super::super::error::{InterpreterError, InterpreterResult};
 use super::super::super::state::InterpreterState;
 use super::{
     arith_helpers::{self, exact_int},
-    byte_span, cbgr, cbgr_helpers, ffi_extended, text_storage,
+    byte_span, cbgr, cbgr_helpers, text_storage,
 };
 use crate::encoding::{
     MapProbeError, decode_map_probe, decode_map_probe_key, decode_map_slot_value,
@@ -53,7 +53,7 @@ fn map_decode_error(bytes_len: usize, op_name: &str, error: MapProbeError) -> In
 /// Validate `entries` pointer alignment, non-overflowing byte extent, and live
 /// CBGR bridge or managed heap backing covering `[entries .. entries + total_bytes]`.
 /// Returns `(entries_ptr, projection_owner_to_revoke)`.
-fn validate_map_entries(
+pub(crate) fn validate_map_entries(
     state: &InterpreterState,
     entries_val: Value,
     total_bytes: usize,
@@ -82,17 +82,11 @@ fn validate_map_entries(
     } else {
         Capabilities::READ
     };
+    // `cbgr::bridge_projection_extent` already rejects `GEN_UNALLOCATED` (freed bridge blocks).
     if let Some((base, len)) = cbgr::bridge_projection_extent(state, addr)? {
         if total_bytes > len - (addr - base) {
             return Err(invalid(format!(
                 "{op_name} table exceeds live bridge allocation"
-            )));
-        }
-        if ffi_extended::cbgr_user_header_generation(state, base as i64)
-            .is_some_and(|(generation, _)| generation == 0)
-        {
-            return Err(invalid(format!(
-                "{op_name} entries reference a freed allocation"
             )));
         }
         if writable {

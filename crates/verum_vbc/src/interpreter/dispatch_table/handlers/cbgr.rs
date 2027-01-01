@@ -1596,15 +1596,36 @@ fn handle_drop_typed_generic(
     if let TypeRef::Generic(param_id) = ty
         && let Some(TypeRef::Concrete(cid)) = frame_arg(*param_id)
     {
+        if *cid == TypeId::TEXT {
+            return drop_typed_text(state, src);
+        }
+        if state.config.typed_copy_limits.max_work != 0
+            && matches!(
+                *cid,
+                TypeId::UNIT
+                    | TypeId::BOOL
+                    | TypeId::INT
+                    | TypeId::FLOAT
+                    | TypeId::CHAR
+                    | TypeId::U8
+                    | TypeId::U16
+                    | TypeId::U32
+                    | TypeId::U64
+                    | TypeId::I8
+                    | TypeId::I16
+                    | TypeId::I32
+                    | TypeId::F32
+            )
+        {
+            retire_typed_slot(state, src);
+            return Ok(DispatchResult::Continue);
+        }
         let concrete = TypeRef::Concrete(*cid);
         if state.config.typed_copy_limits.max_work != 0
             && crate::drop_plan::has_trivial_cleanup(&concrete)
         {
             retire_typed_slot(state, src);
             return Ok(DispatchResult::Continue);
-        }
-        if *cid == TypeId::TEXT {
-            return drop_typed_text(state, src);
         }
         if let Some(prepared) = state
             .drop_plans

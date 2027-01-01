@@ -941,7 +941,7 @@ pub(super) fn try_fast_drop_canonical_list_root(
                 } else if staged.len() < 16 {
                     staged.iter().any(|prev| prev.object.as_ptr().addr() == ptr_addr)
                 } else {
-                    let mut set = heap::AddrSet::default();
+                    let mut set = heap::AddrSet::with_capacity(list.len.min(65536));
                     for prev in &staged {
                         set.insert(prev.object.as_ptr().addr());
                     }

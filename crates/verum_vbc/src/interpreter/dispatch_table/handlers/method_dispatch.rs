@@ -1252,6 +1252,41 @@ fn enter_method_frame(
     witnesses: Option<WitnessTable>,
 ) -> InterpreterResult<DispatchResult> {
     let takes_self = shape.takes_receiver();
+    if shape == Receiver::Shared
+        && args.count == 1
+        && witnesses.as_deref() == Some(&[crate::types::TypeRef::Concrete(TypeId::TEXT)])
+        && state.module.get_function(target).is_some_and(|f| {
+            f.has_definition()
+                && f.parent_type
+                    .and_then(|id| state.module.declared_runtime_carrier(id))
+                    == Some(WKT::List)
+                && state.module.get_string(f.name) == Some("core.collections.list.List.join")
+        })
+    {
+        let place = resolve_receiver_place(state, receiver)?;
+        if place.value.is_regular_ptr() && !place.value.is_nil() {
+            let sep_val = state.registers.get(state.reg_base(), args.start);
+            if let Some(joined) =
+                super::text_storage::try_join_text_list(state, place.value, sep_val)?
+            {
+                let _ = super::memory_collections::Locals::observe_synchronous_last_reader(
+                    state,
+                    target,
+                    receiver_reg,
+                    place.value,
+                    args,
+                );
+                super::memory_collections::Locals::selected_detach_operands(
+                    state,
+                    place.value,
+                    args,
+                    1,
+                );
+                state.set_reg(dst, joined);
+                return Ok(DispatchResult::Continue);
+            }
+        }
+    }
     super::memory_collections::Locals::selected_detach(
         state, target, receiver_reg, receiver, args, shape == Receiver::Mutable,
     );

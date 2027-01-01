@@ -843,12 +843,169 @@ impl Drop for SplitOutput<'_> {
 /// Compute canonical FxHash (seed 0) directly over a checked borrowed `Text`
 /// without allocating a byte-slice view or `DefaultHasher` record.
 /// Bit-identical to `DefaultHasher.new() -> write(text.as_bytes()) -> finish()`.
-pub(super) fn fxhash_checked(
+pub(crate) fn fxhash_checked(
     state: &InterpreterState,
     text_val: Value,
 ) -> InterpreterResult<i64> {
     let source = CheckedTextBytes::resolve(state, text_val)?;
     Ok(super::method_dispatch::fxhash_bytes(0, source.as_slice()))
+}
+
+/// Checked single-allocation join for canonical `core.collections.list.List.join`
+/// when the element witness is `Concrete(TypeId::TEXT)`.
+///
+/// Validates the live `List` view without creating CBGR projections, validates
+/// the owned `separator: Text` (both read extent and release receipt) and every
+/// element via `CheckedTextBytes::direct`, allocates one exact result `Text`,
+/// and consumes `separator` with exact owned-argument drop semantics.
+/// Returns `Ok(None)` with zero mutations whenever metering/tracing/autodiff is
+/// active or any operand requires general Tier-0 `Display` dispatch.
+pub(super) fn try_join_text_list(
+    state: &mut InterpreterState,
+    list_val: Value,
+    sep_val: Value,
+) -> InterpreterResult<Option<Value>> {
+    if state.config.count_instructions
+        || state.config.trace_enabled
+        || state.config.cancel_flag.is_some()
+        || state.config.max_instructions != 0
+        || state
+            .dispatch_deadline
+            .is_some_and(|d| std::time::Instant::now() >= d)
+        || state.cbgr_diagnostics.is_some()
+        || state.method_profile.is_some()
+        || state.grad_recording
+        || state.scalar_recording.is_some()
+        || state.hessian_input.is_some()
+        || state.config.typed_copy_limits.max_work == 0
+    {
+        return Ok(None);
+    }
+    let Some((data_ptr, len_u64)) = super::list_storage::resolve_live_list_view(state, list_val, false) else {
+        return Ok(None);
+    };
+    let len = len_u64 as usize;
+
+    // Validate `separator: Text` read + release authority before any allocation.
+    let Some(sep_view) = CheckedTextBytes::direct(state, sep_val)? else {
+        return Ok(None);
+    };
+    let sep_owned_storage = if sep_val.is_small_string() {
+        None
+    } else {
+        let storage = TextStorage::checked(state, sep_val)?;
+        storage.validate_release(state)?;
+        if storage
+            .object
+            .header()
+            .flags
+            .contains(heap::ObjectFlags::MODULE_LITERAL)
+        {
+            None
+        } else {
+            Some(storage)
+        }
+    };
+    let sep_bytes = sep_view.as_slice();
+    if std::str::from_utf8(sep_bytes).is_err() {
+        return Ok(None);
+    }
+    let sep_non_lit_bits = sep_owned_storage.as_ref().map(|_| sep_val.to_bits());
+
+    // Pass 1: validate every element and compute exact output byte length.
+    let mut total_bytes: usize = 0;
+    if len > 0 {
+        let sep_total = sep_bytes.len().checked_mul(len - 1);
+        let Some(sep_total) = sep_total else {
+            return Ok(None);
+        };
+        total_bytes = sep_total;
+        for i in 0..len {
+            // SAFETY: `resolve_live_list_view` proved `data_ptr` holds `len` live `Value` words.
+            let elem = Value::from_bits(unsafe { data_ptr.add(i).read_unaligned() });
+            if sep_non_lit_bits == Some(elem.to_bits()) {
+                // Guard against forged aliased owned separator inside the list.
+                return Ok(None);
+            }
+            let Some(view) = CheckedTextBytes::direct(state, elem)? else {
+                return Ok(None);
+            };
+            let slice = view.as_slice();
+            if std::str::from_utf8(slice).is_err() {
+                return Ok(None);
+            }
+            let Some(next_total) = total_bytes.checked_add(slice.len()) else {
+                return Ok(None);
+            };
+            if next_total > super::ffi_extended::MAX_FFI_ALLOCATION_SIZE {
+                return Ok(None);
+            }
+            total_bytes = next_total;
+        }
+    }
+
+    // Pass 2: materialize result in one exact allocation (zero-alloc for <= 6 bytes).
+    let result = if total_bytes == 0 {
+        Value::from_small_string("").expect("empty SmallString")
+    } else if total_bytes <= 6 {
+        let mut buf = [0u8; 6];
+        let mut pos = 0usize;
+        for i in 0..len {
+            if i > 0 && !sep_bytes.is_empty() {
+                buf[pos..pos + sep_bytes.len()].copy_from_slice(sep_bytes);
+                pos += sep_bytes.len();
+            }
+            let elem = Value::from_bits(unsafe { data_ptr.add(i).read_unaligned() });
+            let view = CheckedTextBytes::direct(state, elem)?.expect("validated element");
+            let slice = view.as_slice();
+            if !slice.is_empty() {
+                buf[pos..pos + slice.len()].copy_from_slice(slice);
+                pos += slice.len();
+            }
+        }
+        match small_subslice(&buf[..pos]) {
+            Some(small) => small,
+            None => super::string_helpers::alloc_text_bytes_value(state, &buf[..pos])?,
+        }
+    } else {
+        // Allocate the single inline-storage TEXT object directly and copy in place.
+        let obj = state
+            .heap
+            .alloc(TypeId::TEXT, heap::TEXT_RECORD_SIZE + total_bytes + 1)?;
+        state.record_allocation();
+        // SAFETY: `obj` is a freshly allocated `TEXT` object with `TEXT_RECORD_SIZE + total_bytes + 1` bytes.
+        // Heap allocation does not move existing `data_ptr` or element/separator payloads.
+        unsafe {
+            let dst = obj.data_ptr().add(heap::TEXT_RECORD_SIZE);
+            let mut pos = 0usize;
+            for i in 0..len {
+                if i > 0 && !sep_bytes.is_empty() {
+                    std::ptr::copy_nonoverlapping(sep_bytes.as_ptr(), dst.add(pos), sep_bytes.len());
+                    pos += sep_bytes.len();
+                }
+                let elem = Value::from_bits(data_ptr.add(i).read_unaligned());
+                let view = CheckedTextBytes::direct(state, elem)?.expect("validated element");
+                let slice = view.as_slice();
+                if !slice.is_empty() {
+                    std::ptr::copy_nonoverlapping(slice.as_ptr(), dst.add(pos), slice.len());
+                    pos += slice.len();
+                }
+            }
+            dst.add(pos).write(0);
+            let fields = obj.data_ptr().cast::<Value>();
+            fields.write(Value::from_i64(dst.addr() as i64));
+            fields.add(1).write(Value::from_i64(total_bytes as i64));
+            fields.add(2).write(Value::from_i64(total_bytes as i64));
+            (*obj.as_ptr()).flags.insert(heap::ObjectFlags::TEXT_INLINE);
+        }
+        Value::from_ptr(obj.as_ptr().cast::<u8>())
+    };
+
+    // Consume owned `separator: Text` argument identically to `List.join`.
+    if let Some(storage) = sep_owned_storage {
+        storage.destroy_validated(state)?;
+    }
+    Ok(Some(result))
 }
 
 /// Byte-exact equality between two checked borrowed `Text` values without

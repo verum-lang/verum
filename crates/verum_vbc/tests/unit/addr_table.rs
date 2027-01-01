@@ -150,3 +150,42 @@ fn addr_set_empty_fast_path_clone_eq_and_churn() {
     assert!(set.insert(0x2000));
     assert!(set.contains(&0x2000));
 }
+
+#[test]
+fn addr_table_and_set_with_capacity_preserve_semantics_without_rehash() {
+    let empty_set = AddrSet::with_capacity(0);
+    assert!(empty_set.is_empty());
+    assert!(!empty_set.contains(&0));
+
+    let mut set = AddrSet::with_capacity(1024);
+    assert!(set.is_empty());
+    for i in 0..1024usize {
+        let addr = 0x1000_0000usize + i * 32;
+        assert!(set.insert(addr));
+        assert!(!set.insert(addr));
+    }
+    assert_eq!(set.len(), 1024);
+    for i in 0..1024usize {
+        let addr = 0x1000_0000usize + i * 32;
+        assert!(set.contains(&addr));
+    }
+    for i in (0..1024usize).step_by(2) {
+        let addr = 0x1000_0000usize + i * 32;
+        assert!(set.remove(&addr));
+        assert!(!set.remove(&addr));
+    }
+    assert_eq!(set.len(), 512);
+    for i in 0..1024usize {
+        let addr = 0x1000_0000usize + i * 32;
+        assert_eq!(set.contains(&addr), i % 2 == 1);
+    }
+
+    let mut table: AddrTable<usize, usize> = AddrTable::with_capacity(256);
+    for i in 0..256usize {
+        assert_eq!(table.insert(i * 16 + 8, i), None);
+    }
+    assert_eq!(table.len(), 256);
+    for i in 0..256usize {
+        assert_eq!(table.get(&(i * 16 + 8)), Some(&i));
+    }
+}

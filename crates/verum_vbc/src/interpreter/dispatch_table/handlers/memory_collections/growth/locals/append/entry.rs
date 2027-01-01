@@ -208,7 +208,7 @@ impl Locals {
         }
     }
 
-    pub(in super::super) fn observe_last_reader(
+    pub(in crate::interpreter) fn observe_last_reader(
         state: &mut InterpreterState,
         id: FunctionId,
         reg: Reg,
@@ -252,6 +252,66 @@ impl Locals {
             Some(args),
         )?;
         DetachedSlots::reader(&state.module, id)?;
+        let exports = state.heap.projection_export_stamp()?;
+        let e = state.transient.local_lists.append.entry.as_mut()?;
+        e.awaiting = false;
+        e.reader = Some(Heap::new(Reader {
+            function: id,
+            drop_pc,
+            exports,
+            slots,
+            root,
+        }));
+        Some(())
+    }
+
+    /// Variant of [`Self::observe_last_reader`] for a synchronous, callback-free
+    /// VM read-only operation (e.g. checked `List<Text>.join`) that already ran
+    /// without creating projections or executing guest bytecode. Still proves
+    /// `DetachedSlots::after_append` on the caller through `drop_pc`.
+    pub(in crate::interpreter) fn observe_synchronous_last_reader(
+        state: &mut InterpreterState,
+        id: FunctionId,
+        reg: Reg,
+        owner: Value,
+        args: RegRange,
+    ) -> Maybe<()> {
+        let ledger = &state.transient.local_lists.append;
+        let e = ledger.entry.as_ref()?;
+        let b = &e.ticket;
+        if b.binding != reg
+            || !owner.is_regular_ptr()
+            || owner.as_ptr::<u8>().addr() != b.owner.address
+            || e.reader.is_some()
+            || e.suspended
+            || !e.awaiting
+            || b.pending.is_some()
+            || e.issued != Some((reg, args))
+            || state.current_exception.is_some()
+            || !eligible(state, id)
+            || !eligible(state, e.caller)
+            || state.transient.local_lists.text_origin() != Some(e.caller)
+            || state.heap.has_projections(b.owner.address)
+            || state.heap.has_projections(b.buffer.address)
+            || !private_slots(state, e.protected, e.receivers)
+            || state.conventions.receiver(&state.module, id)? != Receiver::Shared
+        {
+            return None;
+        }
+        let &(function, root, _) = ledger.cache.selected(b.site)?.0;
+        if function != e.caller || !e.same_local(state, root, owner) {
+            return None;
+        }
+        let (slots, drop_pc) = DetachedSlots::after_append(
+            &state.module,
+            function,
+            e.last_append?,
+            state.pc(),
+            root,
+            reg,
+            e.protected,
+            Some(args),
+        )?;
         let exports = state.heap.projection_export_stamp()?;
         let e = state.transient.local_lists.append.entry.as_mut()?;
         e.awaiting = false;

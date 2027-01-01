@@ -1932,3 +1932,126 @@ fn large_split_partial_prefix_is_retired_on_error_and_unwind() {
         assert!(vm.state.heap.census().complete);
     }
 }
+
+#[test]
+fn try_join_text_list_preserves_utf8_owned_separator_drop_and_negative_controls() {
+    let mut vm = vm();
+    vm.state.config.count_instructions = false;
+    vm.state.config.max_instructions = 0;
+
+    let make_list = |vm: &mut crate::interpreter::Interpreter, items: &[Value]| -> Value {
+        let backing = vm
+            .state
+            .heap
+            .alloc_array(TypeId::UNIT, items.len().max(1))
+            .unwrap();
+        let hdr = vm
+            .state
+            .heap
+            .alloc(TypeId::LIST, 3 * size_of::<Value>())
+            .unwrap();
+        // SAFETY: fresh backing and 3-slot List descriptor.
+        unsafe {
+            let base = backing.data_ptr().cast::<Value>();
+            for (i, &item) in items.iter().enumerate() {
+                base.add(i).write(item);
+            }
+            let h = hdr.data_ptr().cast::<Value>();
+            *h.add(0) = Value::from_i64(items.len() as i64);
+            *h.add(1) = Value::from_i64(items.len().max(1) as i64);
+            *h.add(2) = Value::from_ptr(backing.as_ptr());
+        }
+        Value::from_ptr(hdr.as_ptr())
+    };
+
+    // 1. Empty list -> empty SmallString, owned heap separator consumed cleanly.
+    let empty_list = make_list(&mut vm, &[]);
+    let base_live = (vm.state.heap.object_count(), vm.state.heap.allocated());
+    for _ in 0..5 {
+        let sep = Value::from_ptr(vm.state.heap.alloc_text(b"::sep::").unwrap().as_ptr());
+        let out = try_join_text_list(&mut vm.state, empty_list, sep)
+            .unwrap()
+            .expect("empty join fast path");
+        assert!(out.is_small_string());
+        assert_eq!(out.as_small_string().as_bytes(), b"");
+    }
+    assert_eq!(
+        (vm.state.heap.object_count(), vm.state.heap.allocated()),
+        base_live,
+        "owned heap separator must be released without leaking across repeated joins"
+    );
+
+    // 2. Small-string output (<= 6 bytes) and multi-element heap output (> 6 bytes)
+    //    with both inline and owned heap separators.
+    let s_a = Value::from_small_string("ab").unwrap();
+    let s_b = Value::from_small_string("cd").unwrap();
+    let small_list = make_list(&mut vm, &[s_a, s_b]);
+    let joined_small = try_join_text_list(
+        &mut vm.state,
+        small_list,
+        Value::from_small_string("-").unwrap(),
+    )
+    .unwrap()
+    .expect("small join");
+    assert!(joined_small.is_small_string());
+    assert_eq!(joined_small.as_small_string().as_bytes(), b"ab-cd");
+
+    let long_a = Value::from_ptr(vm.state.heap.alloc_text(b"heading_one").unwrap().as_ptr());
+    let long_b = Value::from_ptr(vm.state.heap.alloc_text("héading_two".as_bytes()).unwrap().as_ptr());
+    let long_list = make_list(&mut vm, &[long_a, s_a, long_b]);
+    let before_loop = (vm.state.heap.object_count(), vm.state.heap.allocated());
+    for _ in 0..6 {
+        let sep = Value::from_ptr(vm.state.heap.alloc_text(b" ||--|| ").unwrap().as_ptr());
+        let joined = try_join_text_list(&mut vm.state, long_list, sep)
+            .unwrap()
+            .expect("heap join");
+        assert_eq!(
+            CheckedTextBytes::resolve(&vm.state, joined).unwrap().as_slice(),
+            "heading_one ||--|| ab ||--|| héading_two".as_bytes()
+        );
+        TextStorage::checked(&vm.state, joined)
+            .unwrap()
+            .destroy(&mut vm.state)
+            .unwrap();
+    }
+    assert_eq!(
+        (vm.state.heap.object_count(), vm.state.heap.allocated()),
+        before_loop,
+        "repeated heap joins must maintain exact (0, 0) heap delta"
+    );
+
+    // 3. Negative control: aliased owned separator also stored in the list MUST decline
+    //    (fall back to Tier-0) without freeing the separator or allocating.
+    let aliased_sep = Value::from_ptr(vm.state.heap.alloc_text(b"shared_sep").unwrap().as_ptr());
+    let aliased_list = make_list(&mut vm, &[aliased_sep]);
+    let allocs_before = vm.state.heap.stats().total_allocs;
+    let res = try_join_text_list(&mut vm.state, aliased_list, aliased_sep).unwrap();
+    assert!(res.is_none(), "aliased owned separator must decline fast path");
+    assert_eq!(vm.state.heap.stats().total_allocs, allocs_before);
+    TextStorage::checked(&vm.state, aliased_sep)
+        .unwrap()
+        .destroy(&mut vm.state)
+        .unwrap();
+
+    // 4. Negative control: non-Text element (`Int`) declines cleanly (falls back to Display).
+    let int_list = make_list(&mut vm, &[Value::from_i64(42)]);
+    let sep_ok = Value::from_small_string(",").unwrap();
+    assert!(try_join_text_list(&mut vm.state, int_list, sep_ok).unwrap().is_none());
+
+    // 5. Negative control: revoked separator fails with error before any output allocation.
+    let revoked_sep = owned(&mut vm, b"revoked_sep", 16);
+    let sep_storage = TextStorage::checked(&vm.state, revoked_sep).unwrap();
+    let sep_rights = sep_storage.object.header().capabilities;
+    // SAFETY: temporarily revoke READ on fixture's own separator descriptor.
+    unsafe { (*sep_storage.object.as_ptr()).capabilities = Capabilities::WRITE };
+    let allocs_before_err = vm.state.heap.stats().total_allocs;
+    assert!(try_join_text_list(&mut vm.state, small_list, revoked_sep).is_err());
+    assert_eq!(vm.state.heap.stats().total_allocs, allocs_before_err);
+    // SAFETY: restore descriptor rights and clean up.
+    unsafe { (*sep_storage.object.as_ptr()).capabilities = sep_rights };
+    sep_storage.destroy(&mut vm.state).unwrap();
+
+    // 6. Negative control: metered execution declines fast path cleanly.
+    vm.state.config.max_instructions = 100;
+    assert!(try_join_text_list(&mut vm.state, small_list, sep_ok).unwrap().is_none());
+}
