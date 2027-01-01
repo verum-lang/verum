@@ -14014,6 +14014,14 @@ impl VbcCodegen {
             {
                 continue;
             }
+            // Bootstrap forward stubs for files owned by the current compilation
+            // unit are superseded in `self.ctx.functions` once local declarations
+            // are collected (mirroring `impl_method_registrations.rs`).
+            if crate::stub_ranges::is_stub_id(candidate.0)
+                && self.unit_module_paths.contains(module)
+            {
+                continue;
+            }
             if decl.parent_type != Some(id) || family.rsplit('.').next() != Some(method)
                 || selected.replace(decl).is_some()
             {
