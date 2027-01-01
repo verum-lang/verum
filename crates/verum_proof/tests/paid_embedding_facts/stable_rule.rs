@@ -1,6 +1,9 @@
 use super::*;
 use verum_proof::paid_embedding_stable_rule as rule;
 
+#[path = "../paid_embedding_support/stable_rule_receipt.rs"]
+mod receipt;
+
 #[test]
 fn check_both_absolute_slots_and_the_full_copy_ledger() {
     with_stable_lesson(|entries, original, item, e| {
@@ -280,6 +283,198 @@ fn even_identical_words_require_both_original_contact_addresses() {
                 check(&log),
                 Some(rule::Error::Ledger(r::Failure::Mismatch(index)))
             );
+        }
+    });
+}
+
+#[test]
+fn stable_rule_width_binds_the_row_even_when_the_first_word_is_identical() {
+    use verum_proof::paid_embedding_slots::Failure as SlotFailure;
+    // Contacts in question order, independent of the row-major ledger.
+    // Each red has a match in row zero, but only row one covers the mask.
+    const TWO: &[Contact] = &[
+        ALL[0],
+        ALL[1],
+        hit(1, 1, s(4, 8), 1, s(9, 13)),
+        hit(1, 2, s(9, 12), 0, s(2, 5)),
+        hit(1, 2, s(9, 12), 1, s(14, 17)),
+        hit(1, 2, s(9, 12), 1, s(18, 21)),
+        hit(1, 3, s(13, 16), 0, s(2, 5)),
+        hit(1, 3, s(13, 16), 1, s(14, 17)),
+        hit(1, 3, s(13, 16), 1, s(18, 21)),
+        hit(1, 4, s(17, 20), 1, s(22, 25)),
+    ];
+    const ONE: &[Contact] = &[
+        TWO[0],
+        TWO[1],
+        TWO[2],
+        TWO[3],
+        TWO[4],
+        hit(1, 3, s(13, 16), 1, s(18, 21)),
+    ];
+    with_stable_lesson(|entries, original, base, e| {
+        let pins = [equal::pin(entries[1].pair.pin().unwrap())];
+        let roster = registry(&pins);
+        let r = roster.pin().unwrap();
+        for two in [true, false] {
+            let mut item = base;
+            let mut g = goal(original);
+            let x = &mut g.extension;
+            if two {
+                item.plan.right.text = "Who tags red red lid?";
+                item.plan_bytes = b"Who tags box?\nWho tags red red lid?\n";
+                item.scope_bytes = b"1,2\n1,2,3,4\n";
+                g.facts.sources[1].facts = "B red. B tags red red lid.";
+            } else {
+                item.plan.right.text = "Who tags red lid?";
+                item.plan_bytes = b"Who tags box?\nWho tags red lid?\n";
+                item.scope_bytes = b"1,2\n1,2,3\n";
+                item.plan.relation = &[A, F, F, F, F, A, F, F, F, F, A, A];
+                item.scopes[1].mask = &[1, 2, 3];
+                const COUNTS: &[Count<'static>] = &[
+                    count("Who", 1, 0),
+                    count("tags", 1, 1),
+                    count("red", 1, 1),
+                    count("lid", 1, 1),
+                ];
+                item.scopes[1].counts = COUNTS;
+                x.slot.masks[1] = item.scopes[1].mask;
+                x.slot.budget = 7;
+                x.embedding = &[0, 1, 3];
+                x.projected = &[1, 3];
+                x.expanded = &[L("Who"), L("tags"), L("red"), V(3)];
+                g.facts.sources[1].facts = "B red. B tags red lid.";
+            }
+            x.slot.root = item.plan.pin().unwrap();
+            x.slot.ppin = blake3::hash(item.plan_bytes).into();
+            x.slot.spin = blake3::hash(item.scope_bytes).into();
+            g.selection.extension_pin = x.pin().unwrap();
+            g.facts.anchor_pin = g.selection.pin().unwrap();
+            let lp = approve(r, g);
+            let pin = rule::pin(lp);
+            let admit = || rule::freeze(r, pin, roster, &entries[1..], g).unwrap();
+            let frozen = admit();
+
+            let mut hi = [PATH[0], PATH[1], PATH[2]];
+            let mut lo = hi;
+            let mut bindings = [WIDE[0], WIDE[1]];
+            if !two {
+                lo[2].right = s(9, 12);
+                hi[2].right = s(13, 16);
+                bindings[1] = anchor::Binding {
+                    positions: [2, 3],
+                    mask_ranks: [1, 2],
+                    image: hi[2],
+                };
+            }
+            item.evidence = path::Evidence {
+                pin: g.extension.slot.root,
+                earliest: Witness::Full(&lo),
+                latest: Witness::Full(&hi),
+            };
+            let cover = [
+                e.joint.rows[0],
+                rows::Row {
+                    side: 1,
+                    row: 1,
+                    event: s(7, if two { 25 } else { 21 }),
+                    indices: if two { &[2, 4, 8, 9] } else { &[2, 4, 5] },
+                },
+            ];
+            let mut proof = proof_for(lp, g, e.joint);
+            proof.joint.rows = &cover;
+            proof.joint.facts.contacts = if two { TWO } else { ONE };
+            proof.joint.facts.anchor.bindings = &bindings;
+            let field = g.facts.sources[1].facts;
+            let records = ledger(2, g.facts.sources[0].facts, item.plan.left.text, 0, "a")
+                .chain(ledger(3, field, item.plan.right.text, 0, "b"))
+                .collect::<Box<[_]>>();
+            let log = r::Evidence {
+                pin,
+                records: &records,
+                closed: true,
+            };
+            let result = frozen.verify(item, proof, log);
+            let anchor_error = |why| {
+                rule::Error::Link(Failure::Joint(rows::Error::Facts(facts::Error::Anchor(
+                    why,
+                ))))
+            };
+            let path_error = |why| {
+                anchor_error(anchor::Error::Extension(ext::Error::Replay(
+                    SlotFailure::Replay(0, why),
+                )))
+            };
+            let mut partial = item;
+            partial.evidence.latest = Witness::Missing;
+            assert_eq!(
+                admit().verify(partial, proof, log).unwrap_err(),
+                path_error(path::Failure::Incomplete)
+            );
+            if !two {
+                assert_eq!(
+                    result.unwrap_err(),
+                    anchor_error(anchor::Error::Extension(ext::Error::Ambiguous))
+                );
+                item.evidence.earliest = Witness::Full(&hi);
+                assert_eq!(
+                    admit().verify(item, proof, log).unwrap_err(),
+                    path_error(path::Failure::Mismatch(path::Direction::Earliest))
+                );
+                continue;
+            }
+            let got = result.unwrap();
+            assert_eq!(got.link.joint.facts.anchor.pivot, WIDE[1]);
+            assert_eq!(got.copies[0], records[3]);
+            assert_eq!(
+                got.copies[1],
+                Record::Copy {
+                    program: "first",
+                    slot: 4,
+                    query: s(17, 20),
+                    anchor: s(22, 25),
+                    source: s(7, 8),
+                    value: "b"
+                }
+            );
+            let mut pos = bindings;
+            pos[1].positions[1] = 2;
+            let mut moved = proof;
+            moved.joint.facts.anchor.bindings = &pos;
+            assert_eq!(
+                admit().verify(item, moved, log).unwrap_err(),
+                anchor_error(anchor::Error::Position { slot: 1, side: 1 })
+            );
+            let mut wrong = cover;
+            wrong[1].indices = &[2, 3, 8, 9];
+            moved = proof;
+            moved.joint.rows = &wrong;
+            assert_eq!(
+                admit().verify(item, moved, log).unwrap_err(),
+                rule::Error::Link(Failure::Joint(rows::Error::Address { index: 1, rank: 1 }))
+            );
+            // These two mutations keep all joint evidence intact. Only
+            // replay of the actual rule on row one can reject the copy.
+            assert_eq!(&field[0..1], &field[7..8]);
+            for wrong_position in [false, true] {
+                let mut altered = records.clone();
+                let Record::Copy { source, slot, .. } = &mut altered[14] else {
+                    panic!()
+                };
+                if wrong_position {
+                    *slot = 3;
+                } else {
+                    *source = s(0, 1);
+                }
+                let changed = r::Evidence {
+                    records: &altered,
+                    ..log
+                };
+                assert_eq!(
+                    admit().verify(item, proof, changed).unwrap_err(),
+                    rule::Error::Ledger(r::Failure::Mismatch(14))
+                );
+            }
         }
     });
 }

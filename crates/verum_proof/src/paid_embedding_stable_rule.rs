@@ -7,6 +7,8 @@ use crate::{
     paid_provenance::renaming::{self as model, Record},
 };
 
+pub mod receipt;
+
 pub const PROFILE: &str = "verum-ascii-embedding-stable-rule/1";
 
 /// The nested link already binds both the ordered roster and the chosen
@@ -26,6 +28,8 @@ pub enum Error {
 
 pub struct Frozen<'a> {
     approved: [u8; 32],
+    registered: [u8; 32],
+    pair: usize,
     joint: link::Frozen<'a>,
     lessons: model::Frozen<'a>,
     program: usize,
@@ -72,6 +76,8 @@ pub fn freeze<'a>(
     let proof = selected.proof.lessons;
     let lessons = model::freeze(selected.pair, proof.pin, proof).map_err(Error::Ledger)?;
     Ok(Frozen {
+        registered,
+        pair: registry.pair,
         approved,
         joint,
         lessons,
