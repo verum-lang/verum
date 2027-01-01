@@ -52,7 +52,7 @@ fn check<'a>(
 
 ## Внешний приём
 
-`accept_stable_joint.py` вызывает два неизменённых проверяющих по одному
+`accept_stable_joint.py` вызывает два проверяющих по одному
 снимку. Используйте рядом проверенную копию `accept.py`. Регистрацию R
 выполняют до новой сцены по [инструкции /2](STABLE.ru.md).
 Входы REGISTRY, LESSONS, PLAN, SCOPE и ANCHOR совпадают с входами /2.
@@ -108,12 +108,18 @@ python3 -IB accept_stable_joint.py --replay "$@" < "$DIR/evidence.jsonl"
 ## Приёмочные примеры
 
 ```sh
-python3 -IB review_stable.py - "$HASH" --vectors-only --save "$VECTORS"
+python3 -IB review_stable.py "$STABLE" "$HASH" --save "$VECTORS" \
+    --pins "$STABLE_SHA256" "$HASH_SHA256" "$STABLE_CHECKER"
 python3 -IB check_stable_joint.py "$STABLE" "$JOINT" "$HASH" "$VECTORS" \
-    --save "$NEW" --pins "$STABLE_SHA256" "$JOINT_SHA256" "$HASH_SHA256"
+    --save "$NEW" --pins "$STABLE_SHA256" "$JOINT_SHA256" "$HASH_SHA256" \
+    --stable-checker "$STABLE_CHECKER" --joint-source "$CRATE"
 ```
 
-Нужны новые каталоги для сохранения. Для воспроизводимых примеров
+Команды выполняют из каталога этих сценариев. CRATE указывает на
+утверждённый снимок `crates/verum_proof`, из которого вычисляется checker
+joint. STABLE_CHECKER утвердите отдельно. Без двух последних параметров
+сценарий ожидает архивные заголовки. Новые каталоги VECTORS и NEW
+хранят входы для [отдельного повтора правила](STABLE-RULE.ru.md). Для воспроизводимых примеров
 `test-pins.json` содержит ориентиры. Для своих данных значения утверждает
 внешний регистратор. В случае `wide` слово `tags` сохраняется, двукратное
 `red` требует разных физических упоминаний. Поле

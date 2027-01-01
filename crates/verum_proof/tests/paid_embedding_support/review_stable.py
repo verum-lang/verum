@@ -29,11 +29,22 @@ parser.add_argument("helper", type=Path)
 parser.add_argument("--save", type=Path)
 parser.add_argument("--vectors-only",action="store_true",help="Generate primary vectors without running a client")
 parser.add_argument("--pins", nargs=3, metavar=("CLIENT_SHA256", "HELPER_SHA256", "CHECKER"))
+parser.add_argument("--stable-checker", metavar="SC", help="External /2 checker for --vectors-only")
+parser.add_argument("--helper-sha256", help="Expected hash helper SHA-256 for --vectors-only")
 args = parser.parse_args()
+if args.vectors_only and args.pins:
+    parser.error("--pins requires a client run")
+if args.stable_checker is not None or args.helper_sha256 is not None:
+    if not args.vectors_only:
+        parser.error("--stable-checker and --helper-sha256 require --vectors-only")
+    if args.stable_checker is None or not re.fullmatch("[0-9a-f]{64}", args.stable_checker):
+        parser.error("expected --stable-checker with 64 lowercase hexadecimal digits")
 client, helper = args.client.resolve(), args.helper.resolve(strict=True)
 binary_pins = [None if args.vectors_only else sha(client), sha(helper)]
 if args.pins:
     check(binary_pins == args.pins[:2], "binary_mismatch")
+if args.helper_sha256 is not None and args.helper_sha256 != binary_pins[1]:
+    parser.error("hash helper SHA-256 mismatch")
 if args.save:
     args.save.mkdir(exist_ok=False)
 # Computed from the independently supplied source and approved headers.
@@ -53,6 +64,8 @@ version = {
 if args.pins:
     check(re.fullmatch("[0-9a-f]{64}",args.pins[2]),"invalid checker pin")
     version["checker"] = args.pins[2]
+elif args.stable_checker is not None:
+    version["checker"] = args.stable_checker
 if not args.vectors_only:
     identity = run([client,"--identity"],capture_output=True,check=True,timeout=10)
     check(not identity.stderr and json.loads(identity.stdout)==version,"checker_mismatch")
@@ -356,5 +369,7 @@ call("truncated",normal,raw=wire(normal["packet"])[:-2],failure=("evidence","mal
 call("oversize",normal,raw=b"x"*(2**20+1),failure=("evidence","resource_exhausted"))
 call("duplicate",normal,raw=b'{"closed":true,'+wire(normal["packet"])[1:],failure=("evidence","malformed"))
 call("low-budget",goal(r,[wide],scene(2,9,slots=(1,2))),failure=("evidence","budget_exhausted"))
+# Keep the archived report identical. A pinned vector helper is not a client run.
+extra = {} if args.stable_checker is None else {"vector_helper_pinned": args.helper_sha256 is not None}
 print(wire(dict(count=len(calls),calls=calls,profile=PROFILE,checker=H["checker"],binary_sha256=binary_pins,
-                externally_pinned=bool(args.pins),vectors_only=args.vectors_only,pins=normal["pins"])).decode(),end="")
+                externally_pinned=bool(args.pins),vectors_only=args.vectors_only,pins=normal["pins"],**extra)).decode(),end="")
