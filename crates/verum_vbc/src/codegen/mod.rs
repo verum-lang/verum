@@ -20340,50 +20340,28 @@ impl VbcCodegen {
                     self.ctx.registers.track_return_owner(&name);
                 }
             }
-            match body {
+            let (result, semantic_result) = match body {
                 verum_ast::FunctionBody::Block(block) => {
                     let result = self
                         .compile_block_with_demand(block, ResultDemand::CallableReturn)
                         .map_err(|e| e.with_context(format!("in function {}", lookup_name)))?;
-                    // Return the block result if present (implicit return)
-                    if let Some(reg) = result {
-                        let semantic_result = self.ctx.declared_result_types.get(&block.span).cloned().flatten();
-                        let reg = self.materialize_list_return(reg)?;
-                        self.emit_return_refinement_assert(
-                            reg,
-                            func.return_type.as_ref(),
-                            &lookup_name,
-                        )?;
-                        self.emit_parameter_return(Some(reg));
-                        self.ctx.registers.source_returns.record(self.ctx.instructions.len() - 1, semantic_result);
-                    } else if !matches!(self.ctx.instructions.last(), Some(Instruction::Ret { .. } | Instruction::RetV)) {
-                        let semantic_result = self.ctx.declared_result_types.get(&block.span).cloned().flatten();
-                        self.emit_parameter_return(None);
-                        self.ctx.registers.source_returns.record(self.ctx.instructions.len() - 1, semantic_result);
-                    }
+                    (result, self.ctx.declared_result_types.get(&block.span).cloned().flatten())
                 }
                 verum_ast::FunctionBody::Expr(expr) => {
                     let result_start = self.ctx.instructions.len();
                     let result = self
                         .compile_full_expression(expr, ResultDemand::CallableReturn)
                         .map_err(|e| e.with_context(format!("in function {}", lookup_name)))?;
-                    let semantic_result = self.declared_expression_result(
+                    let declared = self.declared_expression_result(
                         expr, result, result_start, self.ctx.instructions.len());
-                    // Return the expression result
-                    if let Some(reg) = result {
-                        let reg = self.materialize_list_return(reg)?;
-                        self.emit_return_refinement_assert(
-                            reg,
-                            func.return_type.as_ref(),
-                            &lookup_name,
-                        )?;
-                        self.emit_parameter_return(Some(reg));
-                    } else {
-                        self.emit_parameter_return(None);
-                    }
-                    self.ctx.registers.source_returns.record(self.ctx.instructions.len() - 1, semantic_result);
+                    (result, declared)
                 }
+            };
+            let result = result.map(|reg| self.materialize_list_return(reg)).transpose()?;
+            if let Some(reg) = result {
+                self.emit_return_refinement_assert(reg, func.return_type.as_ref(), &lookup_name)?;
             }
+            self.emit_implicit_source_return(result, semantic_result.map(formal_parameters::ReturnEvidence::Exact));
         } else if let Some(info) = self.extract_intrinsic_name(func)
             .and_then(|name| crate::intrinsics::lookup_intrinsic(&name))
             && let crate::intrinsics::registry::CodegenStrategy::InlineSequence(operation) = info.intrinsic.strategy

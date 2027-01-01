@@ -91,8 +91,61 @@ fn inlined_intrinsic_results_keep_their_source_type_at_indirect_calls() {
 }
 
 #[test]
+fn a_forward_target_at_the_tail_keeps_only_the_required_implicit_return() {
+    use verum_vbc::{Instruction, bytecode::decode_instructions};
+
+    for (body, returns) in [
+        ("return;", 1),
+        ("if enabled { return; };", 2),
+        ("if enabled {} else { return; };", 2),
+        ("if enabled { return; }; return;", 2),
+    ] {
+        let source = format!(
+            r#"
+            fn candidate(enabled: Bool) = {{ {body} }};
+            fn probe(flag: Bool) -> Int {{
+                let invoke = |enabled: Bool| -> Unit {{ {body} }};
+                invoke(flag);
+                candidate(flag);
+                73
+            }}
+            "#
+        );
+        for module in modules(&source) {
+            let mut checked = 0;
+            for function in &module.functions {
+                let name = module.get_string(function.name).unwrap();
+                if !name.contains("$closure$") && !name.ends_with("candidate") {
+                    continue;
+                }
+                let start = function.bytecode_offset as usize;
+                let code = decode_instructions(
+                    &module.bytecode[start..start + function.bytecode_length as usize],
+                )
+                .unwrap();
+                assert_eq!(
+                    code.iter()
+                        .filter(|op| matches!(op, Instruction::Ret { .. } | Instruction::RetV))
+                        .count(),
+                    returns,
+                    "{body}: {name}: {code:?}"
+                );
+                checked += 1;
+            }
+            assert_eq!(checked, 2);
+            for flag in [false, true] {
+                assert_eq!(run(module.clone(), flag).unwrap(), 73, "{body}");
+            }
+        }
+    }
+}
+
+#[test]
 fn nonempty_unit_callbacks_preserve_their_complete_contract() {
     for body in [
+        "if flag { return; };",
+        "if flag {} else { return; };",
+        "if flag { return; }; fn nested() { return 17; }",
         "let mut count = 0; count = count + 1;",
         "unsafe { let mut count = 0; count = count + 1; }",
         "if flag { return; } let count = 4;",
@@ -201,7 +254,11 @@ fn a_forward_result_remains_unknown_instead_of_inheriting_the_unit_abi_default()
 
 #[test]
 fn deferred_return_instructions_cannot_borrow_another_exits_evidence() {
-    for body in ["defer { return 31; };", "defer { return (); }; 31"] {
+    for body in [
+        "defer { return 31; };",
+        "defer { return (); }; 31",
+        "defer { if flag { return; }; };",
+    ] {
         for module in modules(&callback_source(body, "()")) {
             signature(&module, "candidate", None);
             let error = run(module, false).unwrap_err();

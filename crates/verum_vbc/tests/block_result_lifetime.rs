@@ -246,6 +246,34 @@ fn discarded_forwarding_expressions_keep_scope_cleanup() {
 }
 
 #[test]
+fn discarded_if_keeps_the_other_exit_and_does_not_own_borrowed_results() {
+    assert_eq!(
+        run(r#"
+fn one(owner: Watch, flag: Bool) {
+    if flag { return; };
+}
+fn two(owner: Watch, flag: Bool) {
+    if flag {} else { return; };
+}
+fn probe() -> Int {
+    let mut counter = Count { value: 0 };
+    one(Watch { counter: &mut counter, digit: 1 }, false);
+    one(Watch { counter: &mut counter, digit: 2 }, true);
+    two(Watch { counter: &mut counter, digit: 3 }, true);
+    two(Watch { counter: &mut counter, digit: 4 }, false);
+    {
+        let kept = Watch { counter: &mut counter, digit: 5 };
+        if counter.value == 1234 { &kept } else { &kept };
+        if counter.value != 1234 { return -1; }
+    }
+    counter.value
+}
+"#),
+        12345
+    );
+}
+
+#[test]
 fn loop_body_tails_are_discarded_on_each_iteration() {
     for loop_expr in [
         "while i < 2 { i += 1; let value = Watch { counter: &mut counter, digit: 1 }; value }",

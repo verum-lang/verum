@@ -45,6 +45,38 @@ const PROVIDER: &str = r#"
 "#;
 
 #[test]
+fn an_inherited_body_and_an_inherent_method_preserve_both_exit_edges() {
+    run(
+        &[
+            r#"
+        module provider;
+        public type Gate is protocol {
+            fn check_default(&self, flag: Bool) { if flag { return; }; }
+        };
+    "#,
+            r#"
+        module app;
+        mount provider.Gate;
+        type Key is { value: Int };
+        implement Gate for Key {}
+        implement Key {
+            fn check_direct(&self, flag: Bool) { if flag {} else { return; }; }
+        }
+        fn main() -> Int {
+            let key = Key { value: 73 };
+            key.check_default(false);
+            key.check_default(true);
+            key.check_direct(false);
+            key.check_direct(true);
+            key.value
+        }
+    "#,
+        ],
+        73,
+    );
+}
+
+#[test]
 fn unit_body_entry_materializes_record_defaults_before_callers() {
     run(
         &[

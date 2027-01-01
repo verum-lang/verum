@@ -20295,7 +20295,7 @@ impl VbcCodegen {
         demand: ResultDemand,
         span: verum_ast::Span,
     ) -> CodegenResult<Option<Reg>> {
-        let result = self.ctx.alloc_temp();
+        let result = demand.is_used().then(|| self.ctx.alloc_temp());
         let else_label = self.ctx.new_label("else");
         let end_label = self.ctx.new_label("if_end");
 
@@ -20322,11 +20322,7 @@ impl VbcCodegen {
         // All conditions passed - compile then branch
         let then_result = self.with_forwarded_result(span, then_branch.span, |cg|
             cg.compile_block_with_demand(then_branch, demand.for_branch()))?;
-        if let Some(reg) = then_result {
-            self.assign_branch_result(Some(then_branch), reg, result);
-        } else {
-            self.ctx.emit(Instruction::LoadUnit { dst: result });
-        }
+        self.finish_if_arm(Some(then_branch), then_result, result);
 
         if has_bindings {
             for instruction in self.ctx.exit_edge_defers(self.ctx.registers.scope_level(), false) {
@@ -20334,7 +20330,11 @@ impl VbcCodegen {
             }
             self.retire_conditional_owners(outer_level);
         }
-        self.ctx.emit_forward_jump(&end_label, |offset| Instruction::Jmp { offset });
+        // Without a value, an alternative or failed-pattern cleanup, a
+        // successful arm and the false edge already share a successor.
+        if result.is_some() || else_branch.is_some() || last_owner.is_some() {
+            self.ctx.emit_forward_jump(&end_label, |offset| Instruction::Jmp { offset });
+        }
 
         // Failure at a later condition falls through the earlier owners in
         // reverse evaluation order. The else branch sees all of them retired.
@@ -20347,15 +20347,11 @@ impl VbcCodegen {
         if let Some(else_expr) = else_branch {
             let else_result = self.with_forwarded_result(span, Self::normalized_place(else_expr).span, |cg|
                 cg.compile_expr_with_demand(else_expr, demand.for_branch()))?;
-            if let Some(reg) = else_result {
-                let block = match &else_expr.kind {
-                    ExprKind::Block(block) => Some(block),
-                    _ => None,
-                };
-                self.assign_branch_result(block, reg, result);
-            } else {
-                self.ctx.emit(Instruction::LoadUnit { dst: result });
-            }
+            let block = match &else_expr.kind {
+                ExprKind::Block(block) => Some(block),
+                _ => None,
+            };
+            self.finish_if_arm(block, else_result, result);
             if span.start < span.end {
                 let then_refined = self.ctx.refined_storage_results.get(&then_branch.span).cloned();
                 let else_refined = self.expr_refined_storage(else_expr);
@@ -20377,13 +20373,24 @@ impl VbcCodegen {
                     }
                 }
             }
-        } else {
+        } else if let Some(result) = result {
             self.ctx.emit(Instruction::LoadUnit { dst: result });
         }
 
         self.ctx.define_label(&end_label);
 
-        Ok(Some(result))
+        Ok(result)
+    }
+
+    // The arm has already applied its own ownership and cleanup demand.
+    // A discarded borrow never grants permission to drop its referent.
+    fn finish_if_arm(&mut self, block: Option<&Block>, source: Option<Reg>, result: Option<Reg>) {
+        match (result, source) {
+            (Some(dst), Some(src)) => self.assign_branch_result(block, src, dst),
+            (Some(dst), None) => self.ctx.emit(Instruction::LoadUnit { dst }),
+            (None, Some(src)) => self.ctx.free_temp(src),
+            (None, None) => {}
+        }
     }
     /// Settle the tasks while their lexical owners are still alive. Failure
     /// takes the same recovery arm as a nursery reaching the end of its body.
@@ -36090,14 +36097,8 @@ impl VbcCodegen {
             self.ctx.pop_disambig_context(saved);
         }
 
-        // Emit return
-        if let Some(reg) = result {
-            let reg = self.materialize_list_return(reg)?;
-            self.emit_parameter_return(Some(reg));
-        } else {
-            self.emit_parameter_return(None);
-        }
-        self.ctx.registers.source_returns.record_evidence(self.ctx.instructions.len() - 1, return_evidence);
+        let result = result.map(|reg| self.materialize_list_return(reg)).transpose()?;
+        self.emit_implicit_source_return(result, return_evidence);
 
         let inferred_return_type = self.ctx.registers.source_returns.completed(&self.ctx.instructions);
         let closure_return_type_ref = closure_return_type_ref.or_else(|| {
@@ -36864,35 +36865,41 @@ impl VbcCodegen {
         self.ctx.free_temp(zero_reg);
         self.ctx.free_temp(tag_reg);
 
-        // If left is Some, extract and use it
+        // A materialized None has the tag header but no field zero.
+        // Test the tag before reading or consuming any payload.
+        let absent = self.ctx.new_label("coalesce_absent");
+        self.ctx.emit_forward_jump(&absent, |offset| Instruction::JmpNot {
+            cond: is_some,
+            offset,
+        });
+        self.ctx.free_temp(is_some);
         self.ctx.emit(Instruction::GetVariantData {
             dst: dest,
             variant: left_reg,
             field: 0,
         });
+        self.ctx.emit_forward_jump(&end_label, |offset| Instruction::Jmp { offset });
+        self.ctx.define_label(&absent);
 
-        self.ctx
-            .emit_forward_jump(&end_label, |offset| Instruction::JmpIf {
-                cond: is_some,
-                offset,
-            });
-        self.ctx.free_temp(is_some);
-
-        // Left is None - evaluate and use right
-        let right_reg = self
-            .compile_expr_with_demand(right, demand)?
-            .or_internal("coalesce right has no value")?;
-
-        self.ctx.emit(Instruction::Mov {
-            dst: dest,
-            src: right_reg,
-        });
-        self.ctx.free_temp(right_reg);
+        // The fallback still runs on the absent path. A discarded arm may
+        // finish its work without producing a register.
+        let right_reg = self.compile_expr_with_demand(right, demand)?;
+        if demand.is_used() {
+            let src = right_reg.or_internal("coalesce right has no value")?;
+            self.ctx.emit(Instruction::Mov { dst: dest, src });
+        }
+        if let Some(reg) = right_reg {
+            self.ctx.free_temp(reg);
+        }
 
         self.ctx.define_label(&end_label);
         self.ctx.free_temp(left_reg);
-
-        Ok(Some(dest))
+        if demand.is_used() {
+            Ok(Some(dest))
+        } else {
+            self.ctx.free_temp(dest);
+            Ok(None)
+        }
     }
 
     // ==================== Pattern Test ====================

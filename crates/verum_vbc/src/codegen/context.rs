@@ -2283,6 +2283,7 @@ impl CodegenContext {
 
         // Patch any forward jumps to this label
         if let Some(indices) = self.forward_jumps.remove(name) {
+            self.registers.source_returns.note_forward_target(pos);
             for idx in indices {
                 self.patch_jump(idx, pos as i32);
             }

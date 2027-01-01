@@ -90,9 +90,26 @@ impl ReturnEvidence {
 #[derive(Debug, Clone, Default)]
 pub(super) struct SourceReturnTypes {
     exits: List<(usize, Option<ReturnEvidence>)>,
+    // The stream is append-only. An earlier target can no longer bypass
+    // its last instruction. Nested functions and defers save this state
+    // together with the source evidence for the enclosing stream.
+    latest_forward_target: usize,
 }
 
 impl SourceReturnTypes {
+    pub(super) fn note_forward_target(&mut self, position: usize) {
+        self.latest_forward_target = position;
+    }
+
+    fn ends_at_source_return(&self, instructions: &[crate::Instruction]) -> bool {
+        let end = instructions.len();
+        self.latest_forward_target != end
+            && matches!(instructions.last(), Some(crate::Instruction::Ret { .. } | crate::Instruction::RetV))
+            // A replayed defer may end in a return with a private exit
+            // edge. Only a return recorded in this stream is conclusive.
+            && self.exits.last().is_some_and(|(pc, _)| *pc + 1 == end)
+    }
+
     pub(super) fn record(&mut self, instruction: usize, result: Option<TypeRef>) {
         self.record_evidence(instruction, result.map(ReturnEvidence::Exact));
     }
@@ -130,6 +147,20 @@ pub(super) struct DeclarationTypeScope<'a> {
 }
 
 impl VbcCodegen {
+    /// Complete an ordinary source body or lambda. A jump to the current
+    /// position still needs parameter cleanup even when the prior arm returned.
+    pub(super) fn emit_implicit_source_return(
+        &mut self,
+        value: Option<crate::instruction::Reg>,
+        evidence: Option<ReturnEvidence>,
+    ) {
+        if value.is_none() && self.ctx.registers.source_returns.ends_at_source_return(&self.ctx.instructions) {
+            return;
+        }
+        self.emit_parameter_return(value);
+        self.ctx.registers.source_returns.record_evidence(self.ctx.instructions.len() - 1, evidence);
+    }
+
     /// Resolve the target in the actual impl declaration, before any inherited
     /// method changes lexical scope. Method-local binders cannot define Self.
     pub(super) fn resolve_impl_receiver(

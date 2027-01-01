@@ -308,6 +308,40 @@ fn probe() -> Int {
 }
 
 #[test]
+fn mixed_explicit_and_implicit_parameter_handoffs_retire_only_the_other_owner() {
+    for body in [
+        "if early { return first; }; second",
+        "if early {} else { return second; }; first",
+        "if early { return first; } else { return second; };",
+    ] {
+        let source = format!(
+            r#"
+fn choose(first: Watch, second: Watch, early: Bool) -> Watch {{ {body} }}
+fn trace(early: Bool) -> Int {{
+    let mut counter = Count {{ value: 0 }};
+    let mut before = 0;
+    {{
+        let received: Watch = choose(
+            Watch {{ counter: &mut counter, digit: 1 }},
+            Watch {{ counter: &mut counter, digit: 2 }},
+            early
+        );
+        before = counter.value;
+    }}
+    before * 100 + counter.value
+}}
+fn probe() -> Int {{ trace(true) * 1000 + trace(false) }}
+"#
+        );
+        for bootstrap in [false, true] {
+            // Selecting first retires second before the caller sees first
+            // (2, 21). Selecting second gives the reverse pair (1, 12).
+            assert_eq!(run(&source, bootstrap), 221112, "{body} bootstrap={bootstrap}");
+        }
+    }
+}
+
+#[test]
 fn explicit_return_in_each_branch_transfers_only_the_selected_local() {
     for (flag, expected) in [("true", 21), ("false", 12)] {
         let source = format!(

@@ -504,6 +504,107 @@ fn live_break(n: Int) -> Int {
 }
 
 #[test]
+fn discarded_if_edges_skip_the_join_value_and_preserve_live_unit() {
+    let module = Arc::new(compile_source(
+        r#"
+fn one_arm(flag: Bool) -> Int {
+    if flag { return 3; };
+    1
+}
+fn in_loop(n: Int) -> Int {
+    let mut i = 0;
+    let mut sum = 0;
+    while i < n {
+        i += 1;
+        if i == 2 { continue; }
+        else if i == 4 { break; }
+        else { sum += i; }
+    }
+    sum
+}
+fn live(flag: Bool) -> Unit { if flag {} }
+fn live_else(flag: Bool) -> Unit { if flag {} else {} }
+type Maybe<T> is None | Some(T);
+fn fallback(value: Maybe<Unit>, flag: Bool) -> Int {
+    let mut n = 0;
+    value ?? (if flag { n = 5; } else { n = 8; });
+    n
+}
+fn present(flag: Bool) -> Int { fallback(Maybe.Some(()), flag) }
+fn absent(flag: Bool) -> Int { fallback(Maybe.None, flag) }
+fn selected(supplied: Bool) -> Int {
+    let value: Maybe<Int> = if supplied { Maybe.Some(19) } else { Maybe.None };
+    value ?? 23
+}
+"#,
+        "branch_results",
+    ));
+    let mut vm = Interpreter::new(module.clone());
+    for (name, units) in [
+        ("one_arm", 0),
+        ("in_loop", 0),
+        ("live", 2),
+        ("live_else", 2),
+    ] {
+        let id = find_fn(&module, "branch_results", name);
+        let code = decode_fn_body(&module, id);
+        assert_eq!(
+            code.iter()
+                .filter(|op| matches!(op, Instruction::LoadUnit { .. }))
+                .count(),
+            units,
+            "{name}: {code:?}"
+        );
+        if name == "in_loop" {
+            for (n, expected) in [(0, 0), (2, 1), (7, 4)] {
+                let result = vm
+                    .execute_function_with_args(id, &[verum_vbc::Value::from_i64(n)])
+                    .unwrap();
+                assert_eq!(result.try_as_i64(), Some(expected));
+            }
+            continue;
+        }
+        if name == "one_arm" {
+            assert!(
+                !code.iter().any(|op| matches!(op, Instruction::Jmp { .. })),
+                "{code:?}"
+            );
+        }
+        for flag in [false, true] {
+            let result = vm
+                .execute_function_with_args(id, &[verum_vbc::Value::from_bool(flag)])
+                .unwrap();
+            if name == "one_arm" {
+                assert_eq!(result.try_as_i64(), Some(if flag { 3 } else { 1 }));
+            } else {
+                assert!(result.is_unit(), "{name}: {result:?}");
+            }
+        }
+    }
+    let id = find_fn(&module, "branch_results", "fallback");
+    let present = find_fn(&module, "branch_results", "present");
+    let absent = find_fn(&module, "branch_results", "absent");
+    let selected = find_fn(&module, "branch_results", "selected");
+    for function in [id, selected] {
+        let code = decode_fn_body(&module, function);
+        assert!(code.windows(3).any(|window| matches!(window, [
+            Instruction::JmpNot { offset, .. },
+            Instruction::GetVariantData { field: 0, .. },
+            Instruction::Jmp { .. }
+        ] if *offset > 0)), "{code:?}");
+    }
+    for flag in [false, true] {
+        let args = [verum_vbc::Value::from_bool(flag)];
+        let result = vm.execute_function_with_args(present, &args).unwrap();
+        assert_eq!(result.try_as_i64(), Some(0));
+        let result = vm.execute_function_with_args(absent, &args).unwrap();
+        assert_eq!(result.try_as_i64(), Some(if flag { 5 } else { 8 }));
+        let result = vm.execute_function_with_args(selected, &args).unwrap();
+        assert_eq!(result.try_as_i64(), Some(if flag { 19 } else { 23 }));
+    }
+}
+
+#[test]
 fn only_the_last_enabled_statement_can_supply_a_block_result() {
     let module = Arc::new(compile_source(
         r#"
