@@ -718,49 +718,32 @@ pub(crate) unsafe extern "C" fn jit_rt_text_op(
         }
         TEXT_OP_HAS_PREFIX => {
             let b = Value::from_bits(arg_b as u64);
-            let mut sa = [0u8; 6];
-            let mut sb = [0u8; 6];
-            if let (Some(ha), Some(pb)) = (
-                resolve_cached_text_bytes(&mut ctx.text_cache, state, a, &mut sa),
-                resolve_cached_text_bytes(&mut ctx.text_cache, state, b, &mut sb),
-            ) {
-                Ok(i64::from(ha.starts_with(pb)))
-            } else {
-                text_storage::has_prefix(state, a, b).map(i64::from)
-            }
+            cached_text_test(&mut ctx.text_cache, state, a, b, |x, y| x.starts_with(y))
+                .map_or_else(|| text_storage::has_prefix(state, a, b).map(i64::from), Ok)
         }
         TEXT_OP_HAS_SUFFIX => {
             let b = Value::from_bits(arg_b as u64);
-            let mut sa = [0u8; 6];
-            let mut sb = [0u8; 6];
-            if let (Some(ha), Some(sb_bytes)) = (
-                resolve_cached_text_bytes(&mut ctx.text_cache, state, a, &mut sa),
-                resolve_cached_text_bytes(&mut ctx.text_cache, state, b, &mut sb),
-            ) {
-                Ok(i64::from(ha.ends_with(sb_bytes)))
-            } else {
-                text_storage::has_suffix(state, a, b).map(i64::from)
-            }
+            cached_text_test(&mut ctx.text_cache, state, a, b, |x, y| x.ends_with(y))
+                .map_or_else(|| text_storage::has_suffix(state, a, b).map(i64::from), Ok)
         }
         TEXT_OP_EQ => {
             let b = Value::from_bits(arg_b as u64);
-            let mut sa = [0u8; 6];
-            let mut sb = [0u8; 6];
-            if let (Some(ha), Some(hb)) = (
-                resolve_cached_text_bytes(&mut ctx.text_cache, state, a, &mut sa),
-                resolve_cached_text_bytes(&mut ctx.text_cache, state, b, &mut sb),
-            ) {
-                Ok(i64::from(ha == hb))
+            if a.is_small_string() && b.is_small_string() {
+                // Equal padded payloads have the same length and bytes.
+                let different = (a.to_bits() ^ b.to_bits()) & crate::value::PAYLOAD_MASK;
+                Ok(i64::from(different == 0))
             } else {
-                text_storage::eq_checked(state, a, b).map(i64::from)
+                cached_text_test(&mut ctx.text_cache, state, a, b, |x, y| x == y)
+                    .map_or_else(|| text_storage::eq_checked(state, a, b).map(i64::from), Ok)
             }
         }
         TEXT_OP_INT_TO_TEXT => {
             text_storage::decimal_text(state, arg_a).map(|v| v.to_bits() as i64)
         }
         TEXT_OP_BYTE_LEN => {
-            let mut sa = [0u8; 6];
-            if let Some(ha) = resolve_cached_text_bytes(&mut ctx.text_cache, state, a, &mut sa) {
+            if a.is_small_string() {
+                Ok(a.as_small_string().len() as i64)
+            } else if let Some(ha) = resolve_cached_heap_text(&mut ctx.text_cache, state, a) {
                 Ok(ha.len() as i64)
             } else {
                 text_storage::extents(state, a).map(|(len, _)| len as i64)
@@ -991,23 +974,42 @@ pub(crate) unsafe extern "C" fn jit_rt_drop_typed_list_text(
     }
 }
 
-/// Resolve a `SmallString` or validated direct heap `Text` against the
-/// window-scoped 2-slot cache (`Slot 0` = transient heap Text, `Slot 1` =
-/// immutable `MODULE_LITERAL`). Returns `None` for references, byte slices,
-/// or invalid values so callers fall through to canonical `text_storage::*`.
+/// Keep each inline operand in its own local for the complete comparison.
+/// Nothing escapes this call and no inline address enters the heap cache.
 #[inline]
-fn resolve_cached_text_bytes<'a>(
+fn cached_text_test(
+    cache: &mut [CachedTextSlice; 2],
+    state: &InterpreterState,
+    left: Value,
+    right: Value,
+    test: impl FnOnce(&[u8], &[u8]) -> bool,
+) -> Option<i64> {
+    let a;
+    let left = if left.is_small_string() {
+        a = left.as_small_string();
+        a.as_bytes()
+    } else {
+        resolve_cached_heap_text(cache, state, left)?
+    };
+    let b;
+    let right = if right.is_small_string() {
+        b = right.as_small_string();
+        b.as_bytes()
+    } else {
+        resolve_cached_heap_text(cache, state, right)?
+    };
+    Some(i64::from(test(left, right)))
+}
+
+/// Resolve validated direct heap Text against the window-scoped cache.
+/// Slot 0 holds transient Text and Slot 1 holds immutable module literals.
+/// References and byte views retain their canonical text_storage checks.
+#[inline]
+fn resolve_cached_heap_text<'a>(
     cache: &mut [CachedTextSlice; 2],
     state: &'a InterpreterState,
     val: Value,
-    small_buf: &'a mut [u8; 6],
 ) -> Option<&'a [u8]> {
-    if val.is_small_string() {
-        let ss = val.as_small_string();
-        let len = ss.len();
-        small_buf[..len].copy_from_slice(ss.as_bytes());
-        return Some(&small_buf[..len]);
-    }
     // Reject non-pointer values (notably `+0.0f64` whose raw bits are `0`)
     // BEFORE probing the cache so an unpopulated slot (`bits == 0`) can NEVER
     // alias a numeric/boolean/nil value as an empty `Text`.

@@ -143,3 +143,88 @@ fn typed_limits_are_exact_failures_and_never_retry_a_published_owner() {
     }
     cbgr::drop_typed_text(&mut state, Reg(0)).unwrap();
 }
+
+#[test]
+fn text_queries_read_inline_operands_without_overwriting_cached_heap_bytes() {
+    let mut state = frame();
+    let heap_text = "猫xy猫";
+    let record = Value::from_ptr(state.heap.alloc_text(heap_text.as_bytes()).unwrap().as_ptr());
+    let before = state.heap.stats().total_allocs;
+    let mut ctx = JitRuntimeContext::new(&mut state, 0, &mut [], &[], 1, 0, true, None);
+    let inputs = ["", "x", "xy", "猫", "猫x", "猫xy", "猫猫", heap_text];
+    let encode = |s: &str| Value::from_small_string(s).unwrap_or(record).to_bits() as i64;
+    for a in inputs.into_iter().rev() {
+        for b in inputs {
+            for (op, expected) in [
+                (TEXT_OP_BYTE_LEN, a.len() as i64),
+                (TEXT_OP_HAS_PREFIX, i64::from(a.starts_with(b))),
+                (TEXT_OP_HAS_SUFFIX, i64::from(a.ends_with(b))),
+                (TEXT_OP_EQ, i64::from(a == b)),
+            ] {
+                let meta = pack_pc_meta(u16::from(op), PC);
+                // SAFETY: ctx exclusively borrows this live VM for the call.
+                let status = unsafe { jit_rt_text_op(&mut ctx, meta, encode(a), encode(b)) };
+                assert_eq!(status, BRIDGE_OK);
+                assert_eq!(ctx.out_value, expected, "op={op}, a={a:?}, b={b:?}");
+                assert_eq!(ctx.text_cache[0].bits, record.to_bits());
+                assert_eq!(ctx.text_cache[1].bits, 0);
+            }
+        }
+    }
+    assert_eq!(ctx.stats.runtime_calls, 256);
+    assert_eq!(ctx.stats.native_continuations, 256);
+    assert_eq!(state.heap.stats().total_allocs, before);
+    state.set_reg(Reg(0), record);
+    cbgr::drop_typed_text(&mut state, Reg(0)).unwrap();
+}
+
+#[test]
+fn inline_queries_preserve_raw_nul_gaps_and_partial_utf8_bytes() {
+    use crate::value::nanbox::NAN_SMALL_STRING_HEADER;
+
+    let mut state = frame();
+    let mut ctx = JitRuntimeContext::new(&mut state, 0, &mut [], &[], 1, 0, true, None);
+    // Build the expected slices independently, without as_small_string or a
+    // UTF-8 renderer. Only trailing padding disappears on an inline read.
+    let payloads: [&[u8]; 10] = [
+        b"",
+        b"a",
+        b"\0a",
+        b"a\0b",
+        b"a\0c",
+        b"a\0\0\0\0b",
+        b"\xff",
+        b"\xfe",
+        b"\xc3",
+        b"\xc3\xa9",
+    ];
+    let raw = |bytes: &[u8]| {
+        let mut padded = [0; 8];
+        padded[..bytes.len()].copy_from_slice(bytes);
+        Value::from_bits(NAN_SMALL_STRING_HEADER | u64::from_le_bytes(padded))
+    };
+    for left in payloads {
+        let a = raw(left);
+        assert_eq!(a.to_bits(), raw(a.as_small_string().as_bytes()).to_bits());
+        assert!(!Value::from_bits(a.to_bits() | (1u64 << 63)).is_small_string());
+        for right in payloads {
+            let b = raw(right);
+            assert_eq!(text_storage::eq_checked(&state, a, b).unwrap(), left == right);
+            for (op, expected) in [
+                (TEXT_OP_BYTE_LEN, left.len() as i64),
+                (TEXT_OP_EQ, i64::from(left == right)),
+                (TEXT_OP_HAS_PREFIX, i64::from(left.starts_with(right))),
+                (TEXT_OP_HAS_SUFFIX, i64::from(left.ends_with(right))),
+            ] {
+                let meta = pack_pc_meta(u16::from(op), PC);
+                // SAFETY: only the context accesses this live VM during the call.
+                let status = unsafe {
+                    jit_rt_text_op(&mut ctx, meta, a.to_bits() as i64, b.to_bits() as i64)
+                };
+                assert_eq!(status, BRIDGE_OK);
+                assert_eq!(ctx.out_value, expected, "op={op}, a={left:?}, b={right:?}");
+            }
+        }
+    }
+    assert!(ctx.text_cache.iter().all(|slot| slot.bits == 0));
+}
