@@ -58,7 +58,7 @@ fn word(signal: &str) -> Result<&str, Failure> {
 
 // One or more rows of ASCII words, each closed by exactly one punctuation
 // mark. Reject unused text too. Byte and UTF-16 offsets coincide here.
-fn rows(
+pub(crate) fn rows(
     text: &str,
     mut visit: impl FnMut(usize, usize, u8) -> Result<(), Failure>,
 ) -> Result<(), Failure> {

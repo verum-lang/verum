@@ -10,6 +10,8 @@ use crate::{
 };
 use serde::Deserialize;
 
+pub mod alignment;
+
 pub const PROFILE: &str = "verum-paid-contact-provenance/1";
 const WIDTH: usize = 128;
 
@@ -64,11 +66,15 @@ struct Direct {
 
 impl Direct {
     fn parse(json: &str) -> Result<Self, Failure> {
+        Self::parse_for(json, 1)
+    }
+
+    fn parse_for(json: &str, arity: usize) -> Result<Self, Failure> {
         if !json.trim_start().starts_with('{') {
             return Err(Unsupported);
         }
         let d: Self = serde_json::from_str(json).map_err(|_| Unsupported)?;
-        if d.pivot != 0 || d.width != 1 || (d.edge.is_some() && d.offset != 0) {
+        if d.pivot >= arity || d.width != 1 || (d.edge.is_some() && d.offset != 0) {
             return Err(Unsupported);
         }
         Ok(d)
