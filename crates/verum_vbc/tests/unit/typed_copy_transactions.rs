@@ -589,6 +589,7 @@ fn real_allocation_refusal_after_preparation_frees_only_new_storage() {
     for step in &schedule.steps {
         transaction.prepare(&mut vm.state, &step.operation).unwrap();
     }
+    assert_eq!(transaction.first_retain, 1); // Pair followed by two Shared receipts.
     let error = transaction
         .managed(&mut vm.state, TypeId::LIST, usize::MAX)
         .err()
@@ -709,6 +710,7 @@ fn inline_copy_journal_respects_the_preflight_bound_and_unwinds_both_owners() {
                 tx.managed(state, TypeId::TEXT, heap::TEXT_RECORD_SIZE)?;
             }
             assert_eq!(tx.entries.len(), limit);
+            assert_eq!(tx.first_retain, limit);
             // Force a refusal before publication. Spare inline slots must
             // never authorize an allocation omitted by preflight.
             tx.room()
@@ -1116,4 +1118,128 @@ fn fresh_hash_buckets_reset_both_words_after_an_occupied_table() {
         Err(InterpreterError::AllocationTooLarge { .. })
     ));
     assert_eq!(vm.state.heap.allocated(), baseline);
+}
+
+#[test]
+fn map_siblings_share_only_the_counter_and_a_late_retain_restores_every_owner() {
+    use super::super::flat_map;
+    let mut vm = fixture();
+    let mut graph = plan(&vm, "Pair");
+    let key = NodeId(graph.nodes.len());
+    graph.nodes.push(CopyNode::Identity);
+    let table = NodeId(graph.nodes.len());
+    graph.nodes.push(CopyNode::Map { owner: TypeId::MAP, key, value: NodeId(0) });
+
+    // Two buckets and a later independent root all refer to the same pair.
+    // The sixth retain fails after both map children have completed.
+    for count in [u32::MAX - 5, 6] {
+        let (pair, original, counter) = handles(&mut vm, count, false);
+        let map = record(&mut vm, TypeId::MAP, &[Value::from_i64(0); 3]);
+        for k in [1, 7] {
+            flat_map::insert(&mut vm.state, map, Value::from_i64(k), pair, false).unwrap();
+        }
+        let live = (vm.state.heap.allocated(), vm.state.heap.object_count());
+        let allocs = vm.state.heap.stats().total_allocs;
+        let frees = vm.state.heap.stats().total_frees;
+        let sources = [(map, table), (pair, NodeId(0))];
+        let work =
+            preflight_sources(&mut vm.state, sources, &graph, copy_plan::DEFAULT_COPY_LIMITS)
+                .unwrap();
+        assert_eq!((work.roots, work.steps.len(), work.allocations), (2, 10, 11));
+        let result = execute_schedule(&mut vm.state, work);
+        assert_eq!(vm.state.heap.stats().total_allocs - allocs, 11);
+        if count != 6 {
+            assert!(result.unwrap_err().to_string().contains("nonzero, non-overflowing"));
+            assert_eq!(vm.state.heap.stats().total_frees - frees, 11);
+            assert_eq!((vm.state.heap.allocated(), vm.state.heap.object_count()), live);
+            // SAFETY: the source owns the initialized counter throughout rollback.
+            assert_eq!(unsafe { counter.read() }.as_i64(), i64::from(count));
+            assert_eq!(field(pair, 0), original);
+            continue;
+        }
+        let roots = result.unwrap();
+        assert_eq!(roots.len(), 2);
+        let copied = flat_map::FlatMap::checked(&vm.state, roots[0]).unwrap();
+        let mut pairs = List::from_iter(copied.occupied().map(|[_, value]| value));
+        assert_eq!(pairs.len(), 2);
+        pairs.push(roots[1]);
+        let mut owners = List::new();
+        for (i, &item) in pairs.iter().enumerate() {
+            assert_ne!(item, pair);
+            assert!(!pairs.as_slice()[..i].contains(&item));
+            for slot in 0..2 {
+                let handle = field(item, slot);
+                assert_ne!(handle, original);
+                assert!(!owners.contains(&handle));
+                assert_eq!(field(handle, 0), field(original, 0));
+                owners.push(handle);
+            }
+        }
+        // SAFETY: the managed counter remains live under all seven handles.
+        assert_eq!(unsafe { counter.read() }.as_i64(), 12);
+    }
+}
+
+#[test]
+fn raw_map_and_managed_child_rollback_a_bad_parent_then_publish_without_retains() {
+    use super::super::{
+        ffi_extended::{cbgr_user_allocate, cbgr_user_deallocate},
+        text_storage::TextStorage,
+    };
+    let mut vm = Interpreter::new(VbcModule::new("raw_map_copy".into()).into());
+    let owner = TypeId(TypeId::FIRST_USER);
+    let plan = CopyPlan {
+        nodes: List::from_iter([
+            CopyNode::Map { owner, key: NodeId(1), value: NodeId(2) },
+            CopyNode::Identity,
+            CopyNode::Text,
+        ]),
+    };
+    let one = Value::from_i64(1);
+    let zero = Value::from_i64(0);
+    let text =
+        Value::from_ptr(vm.state.heap.alloc_text(b"managed child").unwrap().as_ptr().cast::<u8>());
+    let slot = [Value::from_i64(19), text, one, zero];
+    let bytes = std::mem::size_of_val(&slot);
+    let raw = cbgr_user_allocate(&mut vm.state, bytes as i64, 8);
+    assert_ne!(raw, 0);
+    // SAFETY: this exact allocation holds one four-word Slot.
+    unsafe { (raw as *mut [Value; 4]).write_unaligned(slot) };
+    let source = record(&mut vm, owner, &[one, one, Value::from_i64(raw), zero]);
+    let census = |vm: &Interpreter| {
+        (
+            vm.state.heap.allocated(),
+            vm.state.heap.object_count(),
+            vm.state.cbgr_allocations.len(),
+            vm.state.cbgr_bridge_extents.len(),
+        )
+    };
+    let before = census(&vm);
+    let limits = copy_plan::DEFAULT_COPY_LIMITS;
+    let mut work = preflight(&mut vm.state, source, &plan, limits).unwrap();
+    assert_eq!((work.steps.len(), work.allocations), (2, 3));
+    // Reject a self-edge after preparing Managed, Raw, Managed. The commit
+    // cursor must never shorten abort, even with no pending retains.
+    work.steps[1].destination = Destination::Element { parent: 1, index: 1 };
+    let error = execute_schedule(&mut vm.state, work).unwrap_err();
+    assert!(error.to_string().contains("parent is not prepared"), "{error}");
+    assert_eq!(census(&vm), before);
+    assert_eq!(vm.state.cbgr_bridge_extents.get(&(raw as usize)), Some(&bytes));
+
+    let copy = execute(&mut vm.state, source, &plan, limits).unwrap();
+    assert_ne!(copy, source);
+    let other = field(copy, 2).as_i64();
+    assert_ne!(other, raw);
+    assert_eq!(vm.state.cbgr_bridge_extents.get(&(other as usize)), Some(&bytes));
+    // SAFETY: both exact, live slots are initialized and have distinct owners.
+    let [key, child, hash, psl] = unsafe { (other as *const [Value; 4]).read_unaligned() };
+    assert_eq!([key, hash, psl], [slot[0], one, zero]);
+    assert_ne!(child, text);
+    assert_eq!(vm.read_text(child).as_deref(), Some("managed child"));
+    for (wrapper, address, value) in [(copy, other, child), (source, raw, text)] {
+        TextStorage::checked(&vm.state, value).unwrap().destroy(&mut vm.state).unwrap();
+        cbgr_user_deallocate(&mut vm.state, address);
+        free(&mut vm, wrapper);
+    }
+    assert_eq!(census(&vm), (0, 0, 0, 0));
 }

@@ -74,6 +74,23 @@ Affinely owned locals transfer their obligation instead of invoking the copy
 operation. References preserve their referent, and fresh temporaries become
 the destination directly.
 
+The interpreter [prepares typed copies](../../crates/verum_vbc/src/interpreter/dispatch_table/handlers/copy_typed.rs)
+in parent-first order. It validates and charges every live child. Once
+the parent copies the source slots, an identity child needs no second
+write. A flat Map copies the entire initialized table, including vacant
+pairs, into private storage. A separately owned value still needs its
+own copy. Each prepared step reuses its destination to locate the slots
+of its children. This keeps the result list proportional to the number
+of roots.
+
+Before publishing roots, the transaction applies delayed retains starting
+at the first such entry in the journal. If any retain or allocation fails,
+rollback walks the **whole** journal in reverse order. That includes raw
+backings and managed owners allocated before the first retain.
+The [transaction tests](../../crates/verum_vbc/tests/unit/typed_copy_transactions.rs)
+exercise a late refusal, a raw Map containing a managed child, and
+the exact work budget for identity children.
+
 When a callable requires an owned `T`, a borrowed `T` can supply the
 pointee. The argument or return edge reads through the declared reference
 tiers and applies the pointee's copy discipline while its source is live.

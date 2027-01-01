@@ -87,7 +87,11 @@ enum Destination {
     Root,
     Field { parent: usize, index: usize },
     Element { parent: usize, index: usize },
+    // Once this step has installed its value, its children only need the
+    // two destination bases. The transaction still owns every allocation.
+    Prepared { fields: *mut Value, elements: *mut Value },
 }
+const _: () = assert!(size_of::<Destination>() <= 3 * size_of::<usize>());
 struct Slot {
     source: *const Value,
     index: usize,
@@ -249,6 +253,7 @@ struct Step {
 }
 struct Schedule {
     steps: List<Step>,
+    roots: usize,
     allocations: usize,
 }
 #[derive(Clone, Copy)]
@@ -794,6 +799,7 @@ fn preflight_sources(
     let mut active = Set::new();
     let mut schedule = Schedule {
         steps: List::new(),
+        roots: 0,
         allocations: 0,
     };
     let mut sources = sources.into_iter();
@@ -806,9 +812,9 @@ fn preflight_sources(
             // Object, List and Backed initialize every live child slot from
             // its source bytes. Keep root results, but skip a redundant child
             // write after inspection has validated and charged the operation.
-            if !matches!(destination, Destination::Root)
-                && matches!(operation, Operation::Identity(_))
-            {
+            if matches!(destination, Destination::Root) {
+                schedule.roots += 1;
+            } else if matches!(operation, Operation::Identity(_)) {
                 debug_assert!(!owning && allocations == 0 && matches!(children, Children::None));
                 continue;
             }
@@ -900,6 +906,9 @@ struct Transaction {
     // Keep both receipts inline. Larger plans still reserve before any write.
     entries: smallvec::SmallVec<[Entry; 2]>,
     limit: usize,
+    // Entries before this index only need processing on abort. The preflight
+    // limit is a sentinel even if preparation uses fewer receipts.
+    first_retain: usize,
 }
 impl Transaction {
     fn new(limit: usize) -> InterpreterResult<Self> {
@@ -907,7 +916,14 @@ impl Transaction {
         entries
             .try_reserve_exact(limit)
             .map_err(|_| failed(CopyFailure::AllocationFailure))?;
-        Ok(Self { entries, limit })
+        Ok(Self { entries, limit, first_retain: limit })
+    }
+    #[inline]
+    fn record(&mut self, entry: Entry) {
+        if matches!(&entry, Entry::Prepared(_) | Entry::CallablePrepared(_)) {
+            self.first_retain = self.first_retain.min(self.entries.len());
+        }
+        self.entries.push(entry);
     }
     fn room(&self) -> InterpreterResult<()> {
         // Only preflight grants room, even when inline storage has spare slots.
@@ -940,7 +956,7 @@ impl Transaction {
             fields: object.data_ptr().cast(),
             elements: std::ptr::null_mut(),
         };
-        self.entries.push(Entry::Managed(object));
+        self.record(Entry::Managed(object));
         Ok(output)
     }
     fn object(
@@ -979,7 +995,7 @@ impl Transaction {
         if address == 0 {
             return Err(failed(CopyFailure::AllocationFailure));
         }
-        self.entries.push(Entry::Raw(address));
+        self.record(Entry::Raw(address));
         Ok((Value::from_i64(address), address as *mut u8))
     }
     fn prepare(
@@ -999,12 +1015,12 @@ impl Transaction {
                 let object = state.heap.alloc_tensor(retained)?;
                 state.record_allocation();
                 let output = Output::scalar(Value::from_ptr(object.as_ptr().cast::<u8>()));
-                self.entries.push(Entry::Managed(object));
+                self.record(Entry::Managed(object));
                 Ok(output)
             }
             Operation::Callable { value, owner } => {
                 self.room()?;
-                self.entries.push(Entry::CallablePrepared(*owner));
+                self.record(Entry::CallablePrepared(*owner));
                 Ok(Output::scalar(*value))
             }
             Operation::Text {
@@ -1071,7 +1087,7 @@ impl Transaction {
                 let prepared = PreparedRetain::prepare(state, *source, *counter, *layout)
                     .map_err(preparation_error)?;
                 let output = Output::scalar(prepared.prepared_value());
-                self.entries.push(Entry::Prepared(prepared));
+                self.record(Entry::Prepared(prepared));
                 Ok(output)
             }
             Operation::List(shape) => {
@@ -1149,7 +1165,10 @@ impl Transaction {
         }
     }
     fn commit(&mut self, state: &mut InterpreterState) -> InterpreterResult<()> {
-        for index in 0..self.entries.len() {
+        for index in self.first_retain..self.entries.len() {
+            if matches!(&self.entries[index], Entry::Managed(_) | Entry::Raw(_)) {
+                continue;
+            }
             let entry = std::mem::replace(&mut self.entries[index], Entry::Vacant);
             self.entries[index] = match entry {
                 Entry::CallablePrepared(owner) => {
@@ -1199,8 +1218,8 @@ impl Transaction {
         failure.map_or(Ok(()), Err)
     }
     fn publish(mut self) {
-        while let Some(entry) = self.entries.pop() {
-            if let Entry::Retained(retained) = entry {
+        while self.entries.len() > self.first_retain {
+            if let Some(Entry::Retained(retained)) = self.entries.pop() {
                 retained.publish();
             }
         }
@@ -1295,32 +1314,42 @@ pub(crate) fn try_runtime_clone_text(
     }))
 }
 
-fn execute_schedule(state: &mut InterpreterState, schedule: Schedule) -> InterpreterResult<List<Value>> {
-    let root_count = schedule.steps.iter()
-        .filter(|step| matches!(step.destination, Destination::Root)).count();
+fn execute_schedule(state: &mut InterpreterState, mut schedule: Schedule) -> InterpreterResult<List<Value>> {
     let mut roots = List::new();
-    roots.try_reserve_exact(root_count)
-        .map_err(|_| failed(CopyFailure::AllocationFailure))?;
-    let mut outputs: List<Output> = List::new();
-    outputs
-        .try_reserve_exact(schedule.steps.len())
+    roots.try_reserve_exact(schedule.roots)
         .map_err(|_| failed(CopyFailure::AllocationFailure))?;
     transact(state, schedule.allocations, |transaction, state| {
-        for step in &schedule.steps {
+        for i in 0..schedule.steps.len() {
+            let (prepared, next) = schedule.steps.split_at_mut(i);
+            let step = &mut next[0];
             let output = transaction.prepare(state, &step.operation)?;
-            let destination = match step.destination {
-                Destination::Root => { roots.push(output.value); None },
-                Destination::Field { parent, index } => Some((outputs[parent].fields, index)),
-                Destination::Element { parent, index } => Some((outputs[parent].elements, index)),
-            };
-            if let Some((pointer, index)) = destination {
-                // SAFETY: the schedule contains only checked parent slots;
-                // every parent was prepared earlier and remains unpublished.
-                unsafe {
-                    pointer.add(index).write_unaligned(output.value);
+            // Preflight emits parents before children. Reuse the consumed
+            // destination in place, even when a later sibling still needs it.
+            let old = std::mem::replace(&mut step.destination, Destination::Prepared {
+                fields: output.fields,
+                elements: output.elements,
+            });
+            let (parent, index, element) = match old {
+                Destination::Root => {
+                    roots.push(output.value);
+                    continue;
                 }
+                Destination::Field { parent, index } => (parent, index, false),
+                Destination::Element { parent, index } => (parent, index, true),
+                Destination::Prepared { .. } => return Err(invalid("typed copy repeated a step")),
+            };
+            let Some(Destination::Prepared { fields, elements }) =
+                prepared.get(parent).map(|step| step.destination)
+            else {
+                return Err(invalid("typed copy parent is not prepared"));
+            };
+            let pointer = if element { elements } else { fields };
+            if pointer.is_null() {
+                return Err(invalid("typed copy parent has no destination storage"));
             }
-            outputs.push(output);
+            // SAFETY: preflight checked this index against the matching
+            // parent extent. Both allocations are still unpublished.
+            unsafe { pointer.add(index).write_unaligned(output.value) };
         }
         Ok(roots)
     })
