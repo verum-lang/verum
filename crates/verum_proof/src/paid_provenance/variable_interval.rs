@@ -233,6 +233,12 @@ struct Window<'a> {
     forbidden: [bool; WIDTH],
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Fixed,
+    ReflectedPair,
+}
+
 impl<'a> Window<'a> {
     fn read(plan: Plan<'a>, index: usize) -> Result<Self, Failure> {
         let (facts, question, reply) = if let Some(lesson) = plan.lessons.get(index) {
@@ -314,7 +320,12 @@ impl<'a> Window<'a> {
         Ok(window)
     }
 
-    fn resolve(&self, row: &[Word<'_>], rule: &Rule) -> Option<(usize, Opposite, usize, usize)> {
+    fn resolve(
+        &self,
+        row: &[Word<'_>],
+        rule: &Rule,
+        mode: Mode,
+    ) -> Option<(usize, Opposite, usize, usize)> {
         let at = single(row, self.question.get(rule.pivot)?.text)?;
         let left = matches!(rule.interval.side, Side::Left);
         let near = if left {
@@ -341,13 +352,18 @@ impl<'a> Window<'a> {
             Operand::Contact { slot, inset } => {
                 let q = self.question.get(*slot)?;
                 let i = single(row, q.text)?;
-                (
-                    i.checked_sub(*inset)?,
-                    Opposite::Contact {
-                        query: q.site,
-                        anchor: row[i].site,
-                    },
-                )
+                let contact = Opposite::Contact {
+                    query: q.site,
+                    anchor: row[i].site,
+                };
+                // The caller cannot choose a direction. The two unique physical
+                // words fix it, and each inset stays with its own contact.
+                if mode == Mode::ReflectedPair && i < at {
+                    let lo = i + 1 + *inset;
+                    let hi = at.checked_sub(rule.interval.inset)?;
+                    return (lo < hi).then_some((at, contact, lo, hi));
+                }
+                (i.checked_sub(*inset)?, contact)
             }
             Operand::Literal { word } => {
                 if self
@@ -375,6 +391,7 @@ fn walk(
     plan: Plan<'_>,
     approved: [u8; 32],
     evidence: Option<Evidence<'_>>,
+    mode: Mode,
 ) -> Result<Checked, Failure> {
     if plan.pin()? != approved || evidence.is_some_and(|e| e.pin != approved) {
         return Err(Approval);
@@ -403,12 +420,22 @@ fn walk(
             Rule::parse(p.rule_json)
         })
         .collect::<Result<Box<[_]>, _>>()?;
+    if mode == Mode::ReflectedPair
+        && (rules.len() != 1
+            || owners[..2].contains(&owners[2])
+            || !matches!(&rules[0].interval.opposite, Operand::Contact { .. }))
+    {
+        return Err(Unsupported);
+    }
     let mut total = 0;
     let mut scene_paths = 0;
     let mut agreement = Agreement::SingleAddress;
     let mut first_width = 0;
     for window in 0..3 {
         let w = Window::read(plan, window)?;
+        if mode == Mode::ReflectedPair && window < 2 && w.facts.iter().any(|word| word.row != 0) {
+            return Err(Unsupported);
+        }
         if window == 0 {
             first_width = w.reply.len();
         } else if window == 1 && w.reply.len() == first_width {
@@ -421,12 +448,21 @@ fn walk(
             for row in w.facts.chunk_by(|a, b| a.row == b.row) {
                 let offset = base;
                 base += row.len();
+                // Exactly two contacts in every fact row. No unregistered
+                // rows, partial demand, extra question words or aliases.
+                if mode == Mode::ReflectedPair
+                    && (!w.sites[row[0].row]
+                        || w.forbidden[offset..base].iter().filter(|&&hit| hit).count() != 2)
+                {
+                    return Err(Uncovered { window, program });
+                }
                 if !w.sites[row[0].row] {
                     continue;
                 }
                 found = true;
-                let (at, opposite, lo, hi) =
-                    w.resolve(row, rule).ok_or(Uncovered { window, program })?;
+                let (at, opposite, lo, hi) = w
+                    .resolve(row, rule, mode)
+                    .ok_or(Uncovered { window, program })?;
                 if w.forbidden[offset + lo..offset + hi].contains(&true) {
                     return Err(Uncovered { window, program });
                 }
@@ -498,7 +534,7 @@ fn walk(
 /// Check lessons, both endpoints on each full site and complete execution
 /// before reading any paths. A freeze issues no consensus or reply.
 pub fn freeze(plan: Plan<'_>, approved: [u8; 32]) -> Result<(), Failure> {
-    walk(plan, approved, None).map(|_| ())
+    walk(plan, approved, None, Mode::Fixed).map(|_| ())
 }
 
 /// Require the exact path sequence, including conflicting or repeated copies.
@@ -507,5 +543,121 @@ pub fn verify(
     approved: [u8; 32],
     evidence: Evidence<'_>,
 ) -> Result<Checked, Failure> {
-    walk(plan, approved, Some(evidence))
+    walk(plan, approved, Some(evidence), Mode::Fixed)
+}
+
+/// Opt-in signed application of one fixed, direct two-contact program.
+/// Absolute question slots and the two independent insets retain their
+/// meaning in either physical order. No orientation is learned from replies.
+pub mod reflected {
+    use super::{Agreement, Mode, Opposite, Path, walk};
+
+    pub const PROFILE: &str = "verum-ascii-reflected-variable-interval/1";
+
+    #[derive(Clone, Copy)]
+    pub struct Plan<'a> {
+        pub closed: bool,
+        pub interval: super::Plan<'a>,
+    }
+
+    #[derive(Clone, Copy)]
+    pub struct Evidence<'a> {
+        pub closed: bool,
+        pub pin: [u8; 32],
+        pub paths: &'a [Path<'a>],
+        /// One sign per path, including both lessons.
+        pub signs: &'a [i8],
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub enum Failure {
+        Open,
+        Approval,
+        Interval(super::Failure),
+        MissingSign(usize),
+        ExtraSign(usize),
+        Sign(usize),
+    }
+    use Failure::*;
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub struct Checked {
+        pub pin: [u8; 32],
+        pub scene_paths: usize,
+        pub reflected_scene_paths: usize,
+        pub agreement: Agreement,
+    }
+
+    impl Plan<'_> {
+        fn bind(self) -> Result<([u8; 32], [u8; 32]), Failure> {
+            if !self.closed {
+                return Err(Open);
+            }
+            let root = self.interval.pin().map_err(Interval)?;
+            Ok((blake3::derive_key(PROFILE, &root), root))
+        }
+
+        /// Commits the original literal program and all windows, not a path.
+        pub fn pin(self) -> Result<[u8; 32], Failure> {
+            self.bind().map(|(pin, _)| pin)
+        }
+    }
+
+    pub struct Frozen<'a> {
+        plan: super::Plan<'a>,
+        pin: [u8; 32],
+        root: [u8; 32],
+    }
+
+    pub fn freeze<'a>(plan: Plan<'a>, approved: [u8; 32]) -> Result<Frozen<'a>, Failure> {
+        let (pin, root) = plan.bind()?;
+        if approved != pin {
+            return Err(Approval);
+        }
+        walk(plan.interval, root, None, Mode::ReflectedPair).map_err(Interval)?;
+        Ok(Frozen {
+            plan: plan.interval,
+            pin,
+            root,
+        })
+    }
+
+    impl Frozen<'_> {
+        pub fn verify(self, e: Evidence<'_>) -> Result<Checked, Failure> {
+            if e.pin != self.pin {
+                return Err(Approval);
+            }
+            if !e.closed {
+                return Err(Open);
+            }
+            let paths = super::Evidence {
+                pin: self.root,
+                paths: e.paths,
+            };
+            let checked =
+                walk(self.plan, self.root, Some(paths), Mode::ReflectedPair).map_err(Interval)?;
+            // Only now are both contact addresses independently checked
+            // against the same row. Signs never influence interval selection.
+            let mut reflected_scene_paths = 0;
+            for (i, path) in e.paths.iter().enumerate() {
+                let Opposite::Contact { anchor, .. } = path.opposite else {
+                    return Err(Interval(super::Failure::OppositeMismatch(i)));
+                };
+                let negative = anchor.start < path.anchor.start;
+                if *e.signs.get(i).ok_or(MissingSign(i))? != if negative { -1 } else { 1 } {
+                    return Err(Sign(i));
+                }
+                reflected_scene_paths += usize::from(negative && path.window == 2);
+            }
+            if e.signs.len() != checked.paths {
+                return Err(ExtraSign(checked.paths));
+            }
+            Ok(Checked {
+                pin: self.pin,
+                scene_paths: checked.scene_paths,
+                reflected_scene_paths,
+                agreement: checked.agreement,
+            })
+        }
+    }
 }

@@ -383,3 +383,385 @@ fn right_pivot_keeps_physical_word_order_and_rejects_mixed_encodings() {
         assert_eq!(freeze(changed, changed.pin().unwrap()), Err(Unsupported));
     }
 }
+
+mod reflected {
+    use super::*;
+    use r::Failure::{ExtraSign, Interval, MissingSign, Sign};
+    use verum_proof::paid_provenance::variable_interval::reflected as r;
+
+    const BOTH: Plan<'static> = Plan {
+        facts: "X D E F Y. Y D E F X.",
+        ..BASE
+    };
+    const D: Path<'static> = Path {
+        anchor: s(19, 20),
+        event: s(11, 20),
+        context: s(11, 20),
+        opposite: Opposite::Contact {
+            query: s(6, 7),
+            anchor: s(11, 12),
+        },
+        mention: s(13, 18),
+        source: s(13, 18),
+        ..C
+    };
+
+    fn register(interval: Plan<'_>) -> r::Plan<'_> {
+        r::Plan {
+            closed: true,
+            interval,
+        }
+    }
+
+    fn replay(
+        interval: Plan<'_>,
+        paths: &[Path<'_>],
+        signs: &[i8],
+    ) -> Result<r::Checked, r::Failure> {
+        let plan = register(interval);
+        let pin = blake3::derive_key(r::PROFILE, &interval.pin().unwrap());
+        assert_eq!(plan.pin(), Ok(pin));
+        r::freeze(plan, pin)?.verify(r::Evidence {
+            closed: true,
+            pin,
+            paths,
+            signs,
+        })
+    }
+
+    #[test]
+    fn contact_reversal_is_explicit_and_requires_both_complete_witnesses() {
+        let direct = BOTH.pin().unwrap();
+        assert_eq!(
+            freeze(BOTH, direct),
+            Err(Uncovered {
+                window: 2,
+                program: 0
+            })
+        );
+        let plan = register(BOTH);
+        assert_eq!(r::freeze(plan, direct).err(), Some(r::Failure::Approval));
+        let pin = plan.pin().unwrap();
+        assert_eq!(freeze(BOTH, pin), Err(Approval));
+        let paths = [A, B, C, D];
+        let signs = [1, 1, 1, -1];
+        let ok = replay(BOTH, &paths, &signs).unwrap();
+        assert_eq!(
+            (ok.scene_paths, ok.reflected_scene_paths, ok.agreement),
+            (2, 1, CompetingAddresses)
+        );
+        assert_eq!(replay(BOTH, &paths, &[1; 4]), Err(Sign(3)));
+        assert_eq!(replay(BOTH, &paths, &signs[..3]), Err(MissingSign(3)));
+        assert_eq!(replay(BOTH, &paths, &[1, 1, 1, -1, 1]), Err(ExtraSign(4)));
+        assert_eq!(
+            replay(BOTH, &paths[..3], &signs[..3]),
+            Err(Interval(Missing(3)))
+        );
+        assert_eq!(
+            replay(BOTH, &[A, B, D, C], &[1, 1, -1, 1]),
+            Err(Interval(Position(2)))
+        );
+        let tail = |d| replay(BOTH, &[A, B, C, d], &signs);
+        for opposite in [
+            C.opposite,
+            Opposite::Contact {
+                query: C.query,
+                anchor: s(11, 12),
+            },
+        ] {
+            assert_eq!(
+                tail(Path { opposite, ..D }),
+                Err(Interval(OppositeMismatch(3)))
+            );
+        }
+        assert_eq!(
+            tail(Path {
+                source: C.source,
+                ..D
+            }),
+            Err(Interval(CopyMismatch(3)))
+        );
+        assert_eq!(
+            tail(Path {
+                value: &["f", "e", "d"],
+                ..D
+            }),
+            Err(Interval(CopyMismatch(3)))
+        );
+        let packet = r::Evidence {
+            closed: true,
+            pin,
+            paths: &paths,
+            signs: &signs,
+        };
+        let frozen = || r::freeze(plan, pin).unwrap();
+        assert_eq!(
+            frozen().verify(r::Evidence {
+                closed: false,
+                ..packet
+            }),
+            Err(r::Failure::Open)
+        );
+        assert_eq!(
+            frozen().verify(r::Evidence {
+                pin: direct,
+                ..packet
+            }),
+            Err(r::Failure::Approval)
+        );
+        let moved = register(Plan {
+            facts: "X D E F Y.  Y D E F X.",
+            ..BASE
+        });
+        assert_eq!(r::freeze(moved, pin).err(), Some(r::Failure::Approval));
+        assert_eq!(
+            replay(moved.interval, &paths, &signs),
+            Err(Interval(Position(3)))
+        );
+    }
+
+    #[test]
+    fn asymmetric_inset_follows_the_pivot_and_values_keep_physical_order() {
+        let mut p = BASE;
+        p.lessons[0].text = "X P A Y. Ask X Y? A.";
+        p.lessons[1].text = "Y B C P X. Ask X Y? B C.";
+        p.programs = &[Program {
+            id: "pair",
+            rule_json: r#"{"pivot":1,"via":null,"interval":{"side":"left","inset":1,"opposite":{"kind":"contact","slot":2,"inset":0}}}"#,
+        }];
+        p.facts = "Y D E F P X.";
+        let a = Path {
+            event: s(0, 7),
+            context: s(0, 7),
+            query: s(13, 14),
+            source: s(4, 5),
+            mention: s(4, 5),
+            opposite: Opposite::Contact {
+                query: s(15, 16),
+                anchor: s(6, 7),
+            },
+            ..A
+        };
+        let b = Path {
+            event: s(0, 9),
+            context: s(0, 9),
+            query: s(15, 16),
+            anchor: s(8, 9),
+            opposite: Opposite::Contact {
+                query: s(17, 18),
+                anchor: s(0, 1),
+            },
+            ..B
+        };
+        let c = Path {
+            event: s(0, 11),
+            context: s(0, 11),
+            anchor: s(10, 11),
+            opposite: Opposite::Contact {
+                query: s(6, 7),
+                anchor: s(0, 1),
+            },
+            ..C
+        };
+        let signs = [1, -1, -1];
+        let ok = replay(p, &[a, b, c], &signs).unwrap();
+        assert_eq!(ok.reflected_scene_paths, 1);
+        let wrong = Path {
+            source: s(4, 9),
+            mention: s(4, 9),
+            value: &["e", "f", "p"],
+            ..c
+        };
+        assert_eq!(
+            replay(p, &[a, b, wrong], &signs),
+            Err(Interval(CopyMismatch(2)))
+        );
+        p.programs = &[Program {
+            id: "pair",
+            rule_json: r#"{"pivot":1,"via":null,"interval":{"side":"left","inset":0,"opposite":{"kind":"contact","slot":2,"inset":1}}}"#,
+        }];
+        assert_eq!(
+            r::freeze(register(p), ok.pin).err(),
+            Some(r::Failure::Approval)
+        );
+        assert_eq!(
+            replay(p, &[a, b, wrong], &signs),
+            Err(Interval(LessonMismatch {
+                window: 0,
+                program: 0
+            }))
+        );
+    }
+
+    #[test]
+    fn no_skipped_row_or_choice_by_sign() {
+        for facts in [
+            "Y X.",
+            "Y D E X. X Y.",
+            "Y D X X.",
+            "Y Y E X.",
+            "X D. F Y.",
+            "Y Ask X.",
+            "X A Y. Y.",
+        ] {
+            let p = register(Plan { facts, ..BASE });
+            assert_eq!(
+                r::freeze(p, p.pin().unwrap()).err(),
+                Some(Interval(Uncovered {
+                    window: 2,
+                    program: 0
+                })),
+                "{facts}"
+            );
+        }
+        let edge = Program {
+            id: "edge",
+            rule_json: r#"{"pivot":1,"via":null,"interval":{"side":"left","inset":0,"opposite":{"kind":"edge","inset":1}}}"#,
+        };
+        for programs in [&[edge][..], &[CONTACT, edge][..]] {
+            let plan = Plan { programs, ..BASE };
+            freeze(plan, plan.pin().unwrap()).unwrap();
+            let p = register(plan);
+            assert_eq!(
+                r::freeze(p, p.pin().unwrap()).err(),
+                Some(Interval(Unsupported))
+            );
+        }
+        let p = register(Plan { owner: "a", ..BASE });
+        assert_eq!(
+            r::freeze(p, p.pin().unwrap()).err(),
+            Some(Interval(Unsupported))
+        );
+    }
+
+    #[test]
+    fn mirrored_insertions_agree_with_fixed_copy_for_both_lesson_orders() {
+        // Each answer occurs at three physical addresses. The byte table
+        // specifies the copy before, between and after the two landmarks.
+        // Only the landmark labels move. No tokenizer or interval search.
+        let cases = [
+            (
+                ["D X D Y D.", "D Y D X D."],
+                2,
+                6,
+                [s(0, 1), s(4, 5), s(8, 9)],
+                &["d"][..],
+            ),
+            (
+                ["D E X D E Y D E.", "D E Y D E X D E."],
+                4,
+                10,
+                [s(0, 3), s(6, 9), s(12, 15)],
+                &["d", "e"][..],
+            ),
+            (
+                ["D E F X D E F Y D E F.", "D E F Y D E F X D E F."],
+                6,
+                14,
+                [s(0, 5), s(8, 13), s(16, 21)],
+                &["d", "e", "f"][..],
+            ),
+        ];
+        let contact = |i| Opposite::Contact {
+            query: s(6, 7),
+            anchor: s(i, i + 1),
+        };
+        let uncovered = Err(Uncovered {
+            window: 2,
+            program: 0,
+        });
+        for ([forward, reverse], left, right, [before, source, after], value) in cases {
+            let event = s(0, after.end);
+            for (facts, pivot, other, sign) in
+                [(forward, left, right, 1i8), (reverse, right, left, -1)]
+            {
+                let claim = Path {
+                    event,
+                    context: event,
+                    anchor: s(pivot, pivot + 1),
+                    source,
+                    mention: source,
+                    value,
+                    opposite: contact(other),
+                    ..C
+                };
+                for order in [0, 1] {
+                    let mut plan = Plan { facts, ..BASE };
+                    let mut paths = [A, B, claim];
+                    plan.lessons.swap(0, order);
+                    paths.swap(0, order);
+                    paths[0].window = 0;
+                    paths[1].window = 1;
+                    let signs = [1, 1, sign];
+                    let got = replay(plan, &paths, &signs).unwrap();
+                    assert_eq!((got.agreement, got.scene_paths), (SingleAddress, 1));
+                    assert_eq!(got.reflected_scene_paths, usize::from(sign < 0));
+                    let pin = plan.pin().unwrap();
+                    let direct = verify(plan, pin, Evidence { pin, paths: &paths });
+                    if sign == 1 {
+                        let fixed = direct.unwrap();
+                        assert_eq!(
+                            (fixed.agreement, fixed.scene_paths),
+                            (got.agreement, got.scene_paths)
+                        );
+                    } else {
+                        assert_eq!(direct, uncovered);
+                    }
+
+                    let reject = |last, why| {
+                        let mut bad = paths;
+                        bad[2] = last;
+                        assert_eq!(replay(plan, &bad, &signs), Err(Interval(why)));
+                    };
+                    for wrong in [
+                        before,
+                        after,
+                        s(source.start, source.start),
+                        s(source.end, source.start),
+                    ] {
+                        let wrong_copy = Path {
+                            source: wrong,
+                            mention: wrong,
+                            ..claim
+                        };
+                        reject(wrong_copy, CopyMismatch(2));
+                    }
+                    let bad_pivot = Path {
+                        anchor: s(other, other + 1),
+                        ..claim
+                    };
+                    let bad_reference = Path {
+                        opposite: contact(pivot),
+                        ..claim
+                    };
+                    reject(bad_pivot, Position(2));
+                    reject(bad_reference, OppositeMismatch(2));
+                    for false_sign in [0, -sign] {
+                        assert_eq!(replay(plan, &paths, &[1, 1, false_sign]), Err(Sign(2)));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn two_opposite_readings_of_the_same_word_cannot_determine_the_sign() {
+        // Each D lies between X and Y. Choosing the other occurrence
+        // would preserve the words and flip the sign. Refuse before any path is submitted.
+        let reject = |interval, window| {
+            let p = register(interval);
+            let error = Interval(Uncovered { window, program: 0 });
+            assert_eq!(r::freeze(p, p.pin().unwrap()).err(), Some(error));
+        };
+        for facts in ["X D Y D x.", "Y D X D y."] {
+            reject(Plan { facts, ..BASE }, 2);
+        }
+        // Exactly two physical hits cannot resolve equal query spellings.
+        let mut plan = BASE;
+        plan.question = "Ask X X?";
+        plan.lessons[0].text = "X A x. Ask X X? A.";
+        plan.lessons[1].text = "x B C X. Ask X X? B C.";
+        plan.facts = "X D x.";
+        reject(plan, 0);
+    }
+}
