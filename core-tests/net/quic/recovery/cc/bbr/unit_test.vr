@@ -1,34 +1,37 @@
 // =============================================================================
-// core-tests/net/quic/recovery/cc/bbr/unit_test.vr — BBR pacing/cwnd gains
+// core-tests/net/quic/recovery/cc/bbr/unit_test.vr — BBR congestion control
 // =============================================================================
-//
-// `core/net/quic/recovery/cc/bbr.vr`:
-//
-//   * BBR gain constants (Cardwell et al. / draft-cardwell-iccrg-bbr):
-//     HIGH_GAIN, DRAIN_GAIN, CRUISE_GAIN, PROBE_UP/DOWN, STARTUP thresholds.
-//   * (Duration-typed window constants are covered separately — NEWTYPE-UNBOX-1.)
+// Conformance tests for `core.net.quic.recovery.cc.bbr`:
+//   - BBR gain constants & ordering invariants
+//   - `BandwidthFilter` windowed max tracking & dominance pruning
+//   - `RttFilter` min-RTT tracking & validity transitions
+//   - `BbrPhase` / `ProbeBwPhase` state taxonomy
+//   - `Bbr.new()` / `CongestionCtrl` initial window, in-flight accounting,
+//     ACK pacing updates, and loss/PTO safety
 // =============================================================================
 
+mount core.prelude.*;
+mount core.time.duration.Duration;
+mount core.time.instant.Instant;
+mount core.net.quic.recovery.cc.CongestionCtrl;
 mount core.net.quic.recovery.cc.bbr.{
     HIGH_GAIN, DRAIN_GAIN, CRUISE_GAIN, PROBE_UP_GAIN, PROBE_DOWN_GAIN,
-    STARTUP_FULL_BW_THRESH, STARTUP_FULL_BW_COUNT
+    STARTUP_FULL_BW_THRESH, STARTUP_FULL_BW_COUNT,
+    BbrPhase, ProbeBwPhase, BandwidthFilter, RttFilter, Bbr,
 };
+
+const INIT_CWND: UInt32 = 12_000_u32;
+const MIN_CWND: UInt32 = 2_400_u32;
 
 // =============================================================================
 // Section 1: gain constants
 // =============================================================================
 
 @test
-fn test_qbbr_high_gain_2_885() {
-    // 2/ln(2) ≈ 2.885 — the startup gain that doubles cwnd each RTT.
-    assert_eq(HIGH_GAIN, 2.885_f64);
-}
+fn test_qbbr_high_gain_2_885() { assert_eq(HIGH_GAIN, 2.885_f64); }
 
 @test
-fn test_qbbr_drain_gain_0_346() {
-    // 1/HIGH_GAIN ≈ 0.346 — drains the queue built during startup.
-    assert_eq(DRAIN_GAIN, 0.346_f64);
-}
+fn test_qbbr_drain_gain_0_346() { assert_eq(DRAIN_GAIN, 0.346_f64); }
 
 @test
 fn test_qbbr_cruise_gain_1() { assert_eq(CRUISE_GAIN, 1.0_f64); }
@@ -51,16 +54,88 @@ fn test_qbbr_startup_full_bw_count_3() { assert_eq(STARTUP_FULL_BW_COUNT, 3_u32)
 
 @test
 fn test_qbbr_high_gain_above_cruise() {
-    // Startup probes aggressively (HIGH > CRUISE > DRAIN).
     assert(HIGH_GAIN > CRUISE_GAIN);
     assert(CRUISE_GAIN > DRAIN_GAIN);
 }
 
 @test
 fn test_qbbr_probe_gains_straddle_unity() {
-    // ProbeBW cycles above and below the cruise rate.
     assert(PROBE_UP_GAIN > 1.0_f64);
     assert(PROBE_DOWN_GAIN < 1.0_f64);
 }
 
-fn main() {}
+// =============================================================================
+// Section 3: BandwidthFilter & RttFilter
+// =============================================================================
+
+@test
+fn test_bbr_bandwidth_filter_tracks_windowed_max() {
+    let mut f = BandwidthFilter.new();
+    let t0 = Instant.now();
+    assert_eq(f.value(), 0.0_f64);
+
+    f.update(100_000.0_f64, t0);
+    assert_eq(f.value(), 100_000.0_f64);
+
+    // Larger sample dominates and raises the filter max.
+    f.update(250_000.0_f64, t0);
+    assert_eq(f.value(), 250_000.0_f64);
+
+    // Smaller subsequent sample retains peak max.
+    f.update(180_000.0_f64, t0);
+    assert_eq(f.value(), 250_000.0_f64);
+}
+
+@test
+fn test_bbr_rtt_filter_tracks_min_rtt() {
+    let mut f = RttFilter.new();
+    let t0 = Instant.now();
+    assert(!f.valid());
+
+    f.update(Duration.from_millis(45), t0);
+    assert(f.valid());
+    assert_eq(f.value().as_millis(), 45);
+
+    // Smaller RTT lowers min_rtt.
+    f.update(Duration.from_millis(20), t0);
+    assert_eq(f.value().as_millis(), 20);
+
+    // Larger RTT within the window does not raise min_rtt.
+    f.update(Duration.from_millis(80), t0);
+    assert_eq(f.value().as_millis(), 20);
+}
+
+// =============================================================================
+// Section 4: BbrPhase taxonomy & CongestionCtrl runtime behavior
+// =============================================================================
+
+@test
+fn test_bbr_phase_variants_and_controller_lifecycle() {
+    let p1 = BbrPhase.Startup;
+    let p2 = BbrPhase.Drain;
+    let p3 = BbrPhase.ProbeBw(ProbeBwPhase.Cruise(4_u32));
+    assert(p1 is BbrPhase.Startup);
+    assert(p2 is BbrPhase.Drain);
+    assert(p3 is BbrPhase.ProbeBw);
+
+    let mut cc = Bbr.new();
+    assert_eq(cc.window(), INIT_CWND);
+    assert_eq(cc.bytes_in_flight(), 0_u32);
+
+    let t0 = Instant.now();
+    let rtt = Duration.from_millis(25);
+    cc.on_packet_sent(3600_u32);
+    assert_eq(cc.bytes_in_flight(), 3600_u32);
+
+    cc.on_ack_received(1200_u32, rtt, t0);
+    assert_eq(cc.bytes_in_flight(), 2400_u32);
+    assert(cc.window() >= MIN_CWND);
+
+    cc.on_packets_lost(1200_u32, t0);
+    assert_eq(cc.bytes_in_flight(), 1200_u32);
+    assert(cc.window() >= MIN_CWND);
+
+    cc.exit_recovery_if_appropriate(t0);
+    cc.on_pto(t0);
+    assert(cc.window() >= MIN_CWND);
+}

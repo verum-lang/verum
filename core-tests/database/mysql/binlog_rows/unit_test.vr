@@ -1,14 +1,141 @@
 // =============================================================================
-// core-tests/database/mysql/binlog_rows/unit_test.vr — MySQL column type codes
+// core-tests/database/mysql/binlog_rows/unit_test.vr — MySQL binlog rows codec
+// =============================================================================
+// Conformance tests for `core.database.mysql.binlog_rows`:
+//   - MySQL column-type constants (`COL_TYPE_*`) and TABLE_MAP metadata tags
+//   - `RowEventKind` 4-variant and `JsonDiffOp` 3-variant taxonomies
+//   - Synthetic wire `TABLE_MAP_EVENT` decoding via `decode_table_map_body`
+//   - `TableMapCache` (`new`, `record`, `lookup`, update-in-place, `len`)
+//   - Truncated `TABLE_MAP_EVENT` rejection
 // =============================================================================
 
+mount core.base.maybe.Maybe;
+mount core.base.result.Result;
+mount core.collections.list.List;
 mount core.database.mysql.binlog_rows.{
-    COL_TYPE_DECIMAL, COL_TYPE_TINY, COL_TYPE_SHORT,
+    COL_TYPE_DECIMAL, COL_TYPE_TINY, COL_TYPE_SHORT, COL_TYPE_LONG,
+    COL_TYPE_FLOAT, COL_TYPE_DOUBLE, COL_TYPE_NULL, COL_TYPE_LONGLONG,
+    COL_TYPE_VARCHAR, COL_TYPE_JSON, COL_TYPE_NEWDECIMAL, COL_TYPE_BLOB,
+    COL_TYPE_VAR_STRING, COL_TYPE_STRING, COL_TYPE_GEOMETRY,
+    TM_META_SIGNEDNESS, TM_META_COLUMN_NAME, TM_META_SIMPLE_PRIMARY_KEY,
+    RowEventKind, JsonDiffOp, TableMapCache, decode_table_map_body,
 };
 
+fn push_ascii(buf: &mut List<Byte>, s: &Text) {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        buf.push(b[i]);
+        i = i + 1;
+    }
+}
+
+fn build_table_map_body(table_id: Int, schema: &Text, table: &Text) -> List<Byte> {
+    let mut buf: List<Byte> = List.new();
+    // table_id: u48 LE
+    let mut k = 0;
+    while k < 6 {
+        buf.push(((table_id >> (k * 8)) & 0xFF) as Byte);
+        k = k + 1;
+    }
+    // flags: u16 LE = 0
+    buf.push(0x00 as Byte);
+    buf.push(0x00 as Byte);
+    // schema: u8 len + bytes + NUL
+    buf.push(schema.len() as Byte);
+    push_ascii(&mut buf, schema);
+    buf.push(0x00 as Byte);
+    // table: u8 len + bytes + NUL
+    buf.push(table.len() as Byte);
+    push_ascii(&mut buf, table);
+    buf.push(0x00 as Byte);
+    // column_count = 2 (lenenc)
+    buf.push(0x02 as Byte);
+    // column_types: LONG (0x03), TINY (0x01) — neither carries extra metadata bytes
+    buf.push(COL_TYPE_LONG as Byte);
+    buf.push(COL_TYPE_TINY as Byte);
+    // metadata_length = 0 (lenenc)
+    buf.push(0x00 as Byte);
+    // null_bitmap: 1 byte (col 0 not-null, col 1 nullable => 0b0000_0010)
+    buf.push(0x02 as Byte);
+    buf
+}
+
 @test
-fn test_mysql_binlog_rows_column_type_constants() {
+fn test_mysql_binlog_rows_column_type_and_meta_constants() {
     assert_eq(COL_TYPE_DECIMAL, 0x00);
     assert_eq(COL_TYPE_TINY, 0x01);
     assert_eq(COL_TYPE_SHORT, 0x02);
+    assert_eq(COL_TYPE_LONG, 0x03);
+    assert_eq(COL_TYPE_FLOAT, 0x04);
+    assert_eq(COL_TYPE_DOUBLE, 0x05);
+    assert_eq(COL_TYPE_NULL, 0x06);
+    assert_eq(COL_TYPE_LONGLONG, 0x08);
+    assert_eq(COL_TYPE_VARCHAR, 0x0F);
+    assert_eq(COL_TYPE_JSON, 0xF5);
+    assert_eq(COL_TYPE_NEWDECIMAL, 0xF6);
+    assert_eq(COL_TYPE_BLOB, 0xFC);
+    assert_eq(COL_TYPE_VAR_STRING, 0xFD);
+    assert_eq(COL_TYPE_STRING, 0xFE);
+    assert_eq(COL_TYPE_GEOMETRY, 0xFF);
+
+    assert_eq(TM_META_SIGNEDNESS, 1);
+    assert_eq(TM_META_COLUMN_NAME, 4);
+    assert_eq(TM_META_SIMPLE_PRIMARY_KEY, 8);
+}
+
+@test
+fn test_row_event_kind_and_json_diff_op_variants() {
+    let w = RowEventKind.RkWrite;
+    let u = RowEventKind.RkUpdate;
+    let d = RowEventKind.RkDelete;
+    let p = RowEventKind.RkPartialUpdate;
+    assert(w is RowEventKind.RkWrite && !(w is RowEventKind.RkDelete));
+    assert(u is RowEventKind.RkUpdate && !(u is RowEventKind.RkPartialUpdate));
+    assert(d is RowEventKind.RkDelete);
+    assert(p is RowEventKind.RkPartialUpdate);
+
+    let r = JsonDiffOp.JdoReplace;
+    let ins = JsonDiffOp.JdoInsert;
+    let rem = JsonDiffOp.JdoRemove;
+    assert(r is JsonDiffOp.JdoReplace && !(r is JsonDiffOp.JdoInsert));
+    assert(ins is JsonDiffOp.JdoInsert && !(ins is JsonDiffOp.JdoRemove));
+    assert(rem is JsonDiffOp.JdoRemove);
+}
+
+@test
+fn test_decode_table_map_body_and_table_map_cache() {
+    let body = build_table_map_body(108, &"shop", &"orders");
+    let tm = match decode_table_map_body(body.as_slice()) {
+        Result.Ok(ev) => ev,
+        Result.Err(e) => panic(f"decode_table_map_body failed: {e}"),
+    };
+
+    let mut cache = TableMapCache.new();
+    assert_eq(cache.len(), 0);
+    assert(cache.lookup(108) is Maybe.None);
+
+    cache.record(tm);
+    assert_eq(cache.len(), 1);
+    assert(cache.lookup(108) is Maybe.Some(_));
+    assert(cache.lookup(999) is Maybe.None);
+
+    // Re-recording the same table_id replaces in place without growing len().
+    let body2 = build_table_map_body(108, &"shop", &"orders_v2");
+    let tm2 = decode_table_map_body(body2.as_slice()).unwrap();
+    cache.record(tm2);
+    assert_eq(cache.len(), 1);
+
+    // Recording a second distinct table_id grows cache.len() to 2.
+    let body3 = build_table_map_body(205, &"shop", &"users");
+    let tm3 = decode_table_map_body(body3.as_slice()).unwrap();
+    cache.record(tm3);
+    assert_eq(cache.len(), 2);
+    assert(cache.lookup(205) is Maybe.Some(_));
+}
+
+@test
+fn test_decode_table_map_body_rejects_truncated_input() {
+    let short: List<Byte> = [0x01 as Byte, 0x02 as Byte, 0x03 as Byte];
+    assert(decode_table_map_body(short.as_slice()) is Result.Err(_));
 }

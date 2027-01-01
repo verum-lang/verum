@@ -1,16 +1,62 @@
 // =============================================================================
-// core-tests/database/postgres/pipeline/unit_test.vr — PG pipeline bounds
+// core-tests/database/postgres/pipeline/unit_test.vr — PG pipeline conformance
+// =============================================================================
+// Conformance tests for `core.database.postgres.pipeline`:
+//   - Batching & adaptive RTT threshold constants
+//   - `PipelineConfig.{default, no_pipeline}`
+//   - `PipelineState` 3-variant equality & disjointness (`PsActive`, `PsAborting`, `PsClosed`)
+//   - `PipelineResultSink.new()` non-blocking `try_completion()` initial state
+//   - `PipelineMetrics.empty()` and `PgPipeline.{new, with_config}`
 // =============================================================================
 
+mount core.base.maybe.Maybe;
 mount core.database.postgres.pipeline.{
-    MAX_INFLIGHT, INITIAL_BATCH_SIZE, MAX_BATCH_SIZE,
+    MAX_INFLIGHT, INITIAL_BATCH_SIZE, MAX_BATCH_SIZE, MIN_BATCH_SIZE,
+    RTT_LOW_NS, RTT_HIGH_NS, RTT_SAMPLE_WINDOW,
+    PipelineConfig, PipelineState, PipelineResultSink, PipelineMetrics, PgPipeline,
 };
 
 @test
-fn test_postgres_pipeline_batch_constants() {
+fn test_postgres_pipeline_batch_and_rtt_constants() {
     assert_eq(MAX_INFLIGHT, 256);
     assert_eq(INITIAL_BATCH_SIZE, 16);
     assert_eq(MAX_BATCH_SIZE, 64);
+    assert_eq(MIN_BATCH_SIZE, 4);
+    assert(MIN_BATCH_SIZE <= INITIAL_BATCH_SIZE);
     assert(INITIAL_BATCH_SIZE <= MAX_BATCH_SIZE);
     assert(MAX_BATCH_SIZE <= MAX_INFLIGHT);
+
+    assert_eq(RTT_LOW_NS, 1_000_000);
+    assert_eq(RTT_HIGH_NS, 50_000_000);
+    assert(RTT_LOW_NS < RTT_HIGH_NS);
+    assert_eq(RTT_SAMPLE_WINDOW, 16);
+}
+
+@test
+fn test_pipeline_state_equality_and_disjointness() {
+    let a = PipelineState.PsActive;
+    let ab = PipelineState.PsAborting;
+    let c = PipelineState.PsClosed;
+
+    assert(a.equals(&PipelineState.PsActive));
+    assert(ab.equals(&PipelineState.PsAborting));
+    assert(c.equals(&PipelineState.PsClosed));
+
+    assert(!a.equals(&ab));
+    assert(!a.equals(&c));
+    assert(!ab.equals(&c));
+}
+
+@test
+fn test_pipeline_config_sink_metrics_and_constructors() {
+    let def_cfg = PipelineConfig.default();
+    let single_cfg = PipelineConfig.no_pipeline();
+
+    let sink = PipelineResultSink.new();
+    assert(sink.try_completion() is Maybe.None);
+
+    let _metrics = PipelineMetrics.empty();
+    let _p1 = PgPipeline.new();
+    let _p2 = PgPipeline.with_config(def_cfg);
+    let _p3 = PgPipeline.with_config(single_cfg);
 }

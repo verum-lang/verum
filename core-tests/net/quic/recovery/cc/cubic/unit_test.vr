@@ -1,14 +1,24 @@
 // =============================================================================
 // core-tests/net/quic/recovery/cc/cubic/unit_test.vr — RFC 9438 CUBIC
 // =============================================================================
-//
-// `core/net/quic/recovery/cc/cubic.vr`:
-//
-//   * CUBIC_C = 0.4 (scaling constant), CUBIC_BETA = 0.7 (multiplicative
-//     decrease), CUBIC_FAST_CONV_FACTOR = 0.85 (fast convergence).
+// Conformance tests for `core.net.quic.recovery.cc.cubic`:
+//   - RFC 9438 constants (CUBIC_C = 0.4, CUBIC_BETA = 0.7, FAST_CONV = 0.85)
+//   - `Cubic.new()` initial state and `CongestionCtrl` slow-start growth
+//   - Loss recovery multiplicative decrease (β = 0.7), recovery idempotence,
+//     and MIN_WINDOW_BYTES floor under repeated losses
+//   - Recovery exit, congestion avoidance, and PTO window preservation
 // =============================================================================
 
-mount core.net.quic.recovery.cc.cubic.{CUBIC_C, CUBIC_BETA, CUBIC_FAST_CONV_FACTOR};
+mount core.prelude.*;
+mount core.time.duration.Duration;
+mount core.time.instant.Instant;
+mount core.net.quic.recovery.cc.CongestionCtrl;
+mount core.net.quic.recovery.cc.cubic.{
+    Cubic, CUBIC_C, CUBIC_BETA, CUBIC_FAST_CONV_FACTOR,
+};
+
+const INIT_CWND: UInt32 = 12_000_u32;
+const MIN_CWND: UInt32 = 2_400_u32;
 
 // =============================================================================
 // Section 1: RFC 9438 constants
@@ -16,25 +26,21 @@ mount core.net.quic.recovery.cc.cubic.{CUBIC_C, CUBIC_BETA, CUBIC_FAST_CONV_FACT
 
 @test
 fn test_qcubic_c_0_4() {
-    // RFC 9438 §4.1: the CUBIC scaling constant C = 0.4.
     assert_eq(CUBIC_C, 0.4_f64);
 }
 
 @test
 fn test_qcubic_beta_0_7() {
-    // RFC 9438 §4.6: multiplicative decrease factor β = 0.7.
     assert_eq(CUBIC_BETA, 0.7_f64);
 }
 
 @test
 fn test_qcubic_fast_conv_0_85() {
-    // §4.7: fast-convergence factor = (1 + β)/2 = 0.85.
     assert_eq(CUBIC_FAST_CONV_FACTOR, 0.85_f64);
 }
 
 @test
 fn test_qcubic_beta_below_one() {
-    // β < 1 — a congestion event reduces the window.
     assert(CUBIC_BETA < 1.0_f64);
 }
 
@@ -45,11 +51,74 @@ fn test_qcubic_fast_conv_below_one() {
 
 @test
 fn test_qcubic_beta_below_fast_conv() {
-    // β (0.7) < fast-convergence factor (0.85). Regression for FLOATCONST-CMP-1:
-    // an ordered compare between two cross-module no-suffix Float consts must
-    // select CmpF (fixed by the const-return-type fallback in
-    // infer_expr_type_kind — registers/return_type_name).
     assert(CUBIC_BETA < CUBIC_FAST_CONV_FACTOR);
 }
 
-fn main() {}
+// =============================================================================
+// Section 2: RFC 9438 Cubic CongestionCtrl state machine
+// =============================================================================
+
+@test
+fn test_cubic_initial_and_slow_start() {
+    let mut cc = Cubic.new();
+    assert_eq(cc.window(), INIT_CWND);
+    assert_eq(cc.bytes_in_flight(), 0_u32);
+    assert(!cc.should_pace());
+    assert_eq(cc.pacing_rate(), 0_u64);
+
+    let t0 = Instant.now();
+    let rtt = Duration.from_millis(40);
+    cc.on_packet_sent(2400_u32);
+    assert_eq(cc.bytes_in_flight(), 2400_u32);
+
+    cc.on_ack_received(1200_u32, rtt, t0);
+    assert_eq(cc.bytes_in_flight(), 1200_u32);
+    assert_eq(cc.window(), INIT_CWND + 1200_u32);
+
+    // Over-ACK clamps bytes_in_flight cleanly at zero.
+    cc.on_ack_received(4000_u32, rtt, t0);
+    assert_eq(cc.bytes_in_flight(), 0_u32);
+}
+
+@test
+fn test_cubic_loss_recovery_beta_idempotence_and_min_floor() {
+    let mut cc = Cubic.new();
+    let t0 = Instant.now();
+    let rtt = Duration.from_millis(50);
+
+    // Grow window before loss so β=0.7 reduction is strictly above MIN_CWND.
+    cc.on_packet_sent(12_000_u32);
+    cc.on_ack_received(12_000_u32, rtt, t0);
+    let before_loss = cc.window();
+    assert(before_loss >= 24_000_u32);
+
+    cc.on_packet_sent(2400_u32);
+    cc.on_packets_lost(1200_u32, t0);
+    let after_first_loss = cc.window();
+    assert(after_first_loss < before_loss);
+    assert(after_first_loss >= MIN_CWND);
+
+    // Loss while already in recovery must NOT cut cwnd a second time.
+    cc.on_packets_lost(1200_u32, t0);
+    assert_eq(cc.window(), after_first_loss);
+
+    // ACK during recovery leaves cwnd unchanged.
+    cc.on_ack_received(1200_u32, rtt, t0);
+    assert_eq(cc.window(), after_first_loss);
+
+    // Exit recovery and verify PTO does not shrink cwnd.
+    cc.exit_recovery_if_appropriate(t0);
+    let before_pto = cc.window();
+    cc.on_pto(t0);
+    assert_eq(cc.window(), before_pto);
+
+    // Repeated recovery cycles must never drop below MIN_CWND.
+    let mut i = 0;
+    while i < 12 {
+        cc.exit_recovery_if_appropriate(t0);
+        cc.on_packets_lost(1200_u32, t0);
+        assert(cc.window() >= MIN_CWND);
+        i = i + 1;
+    }
+    assert_eq(cc.window(), MIN_CWND);
+}

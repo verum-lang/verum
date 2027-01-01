@@ -1,7 +1,84 @@
-mount core.term.layout.rect.Rect;
+// =============================================================================
+// core-tests/term/widget/block/unit_test.vr — Block widget & Borders conformance
+// =============================================================================
+// Conformance tests for `core.term.widget.block`:
+//   - `Borders` bitflag constants (`NONE`, `TOP`, `RIGHT`, `BOTTOM`, `LEFT`, `ALL`)
+//     and `.union(...)` algebra
+//   - `Block.inner(area)` geometry with no borders, all borders, partial borders,
+//     symmetric padding, and zero-area clamping
+//   - `BorderType.{Plain, Rounded, Double, Custom}` glyph rendering
+//   - `Block.title` rendering and `Alignment.Center`
+// =============================================================================
+
+mount core.term.layout.rect.{Rect, Margin};
 mount core.term.render.buffer.Buffer;
-mount core.term.widget.block.{Block, BorderChars, Borders, BorderType};
+mount core.term.widget.block.{Alignment, Block, BorderChars, Borders, BorderType};
 mount core.term.widget.protocol.Widget;
+
+@test
+fn test_borders_bitflags_and_union() {
+    let b_none: Borders = Borders.NONE;
+    assert(!b_none.has_top());
+    assert(!b_none.has_right());
+    assert(!b_none.has_bottom());
+    assert(!b_none.has_left());
+
+    let b_all: Borders = Borders.ALL;
+    assert(b_all.has_top());
+    assert(b_all.has_right());
+    assert(b_all.has_bottom());
+    assert(b_all.has_left());
+
+    let b_top: Borders = Borders.TOP;
+    let tb = b_top.union(Borders.BOTTOM);
+    assert(tb.has_top() && tb.has_bottom());
+    assert(!tb.has_left() && !tb.has_right());
+
+    let full = tb.union(Borders.LEFT).union(Borders.RIGHT);
+    assert(full.has_top() && full.has_right() && full.has_bottom() && full.has_left());
+}
+
+@test
+fn test_block_inner_geometry_with_borders_and_padding() {
+    let area = Rect.new(2, 3, 20, 10);
+
+    // No borders, no padding -> unchanged rect.
+    let bare = Block.new().borders(Borders.NONE).inner(area);
+    assert_eq(bare.left(), 2);
+    assert_eq(bare.top(), 3);
+    assert_eq(bare.width(), 20);
+    assert_eq(bare.height(), 10);
+
+    // All borders -> shrinks by 1 on each side.
+    let boxed = Block.new().borders(Borders.ALL).inner(area);
+    assert_eq(boxed.left(), 3);
+    assert_eq(boxed.top(), 4);
+    assert_eq(boxed.width(), 18);
+    assert_eq(boxed.height(), 8);
+
+    // Partial borders (top + left only).
+    let b_top: Borders = Borders.TOP;
+    let partial = Block.new().borders(b_top.union(Borders.LEFT)).inner(area);
+    assert_eq(partial.left(), 3);
+    assert_eq(partial.top(), 4);
+    assert_eq(partial.width(), 19);
+    assert_eq(partial.height(), 9);
+
+    // All borders + symmetric padding (horizontal=2, vertical=1).
+    let padded = Block.new()
+        .borders(Borders.ALL)
+        .padding(Margin.symmetric(2, 1))
+        .inner(area);
+    assert_eq(padded.left(), 5);
+    assert_eq(padded.top(), 5);
+    assert_eq(padded.width(), 14);
+    assert_eq(padded.height(), 6);
+
+    // Tiny area clamps cleanly to 0 width/height without underflow.
+    let tiny = Block.new().borders(Borders.ALL).inner(Rect.new(0, 0, 1, 1));
+    assert_eq(tiny.width(), 0);
+    assert_eq(tiny.height(), 0);
+}
 
 @test
 fn test_custom_border_writes_all_eight_glyphs() {
@@ -13,9 +90,30 @@ fn test_custom_border_writes_all_eight_glyphs() {
     let mut buffer = Buffer.new(3, 3);
     block.render(Rect.new(0, 0, 3, 3), &mut buffer);
     let rows = buffer.to_lines();
-    assert(rows[0] == "╔═╗");
-    assert(rows[1] == "│ ┃");
-    assert(rows[2] == "┗━┛");
+    assert_eq(rows[0], "╔═╗");
+    assert_eq(rows[1], "│ ┃");
+    assert_eq(rows[2], "┗━┛");
 }
 
-fn main() {}
+@test
+fn test_standard_border_types_and_title_alignment() {
+    let mut b_plain = Buffer.new(3, 3);
+    Block.new().borders(Borders.ALL).border_type(BorderType.Plain).render(Rect.new(0, 0, 3, 3), &mut b_plain);
+    assert_eq(b_plain.to_lines()[0], "┌─┐");
+
+    let mut b_round = Buffer.new(3, 3);
+    Block.new().borders(Borders.ALL).border_type(BorderType.Rounded).render(Rect.new(0, 0, 3, 3), &mut b_round);
+    assert_eq(b_round.to_lines()[0], "╭─╮");
+
+    let mut b_double = Buffer.new(3, 3);
+    Block.new().borders(Borders.ALL).border_type(BorderType.Double).render(Rect.new(0, 0, 3, 3), &mut b_double);
+    assert_eq(b_double.to_lines()[0], "╔═╗");
+
+    let mut b_title = Buffer.new(10, 3);
+    Block.new()
+        .borders(Borders.ALL)
+        .title("Hi".to_text())
+        .title_alignment(Alignment.Center)
+        .render(Rect.new(0, 0, 10, 3), &mut b_title);
+    assert(b_title.to_lines()[0].contains(&"Hi"));
+}

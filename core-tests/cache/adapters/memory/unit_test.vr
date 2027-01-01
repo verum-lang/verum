@@ -1,8 +1,19 @@
 // =============================================================================
 // core-tests/cache/adapters/memory/unit_test.vr — In-memory cache adapter
 // =============================================================================
+// Conformance tests for `core.cache.adapters.memory.MemoryCache`:
+//   - Empty lifecycle (`new`, `default`, `with_capacity`, `len`, `is_empty`,
+//     `capacity`, `purge_expired`, `clear`)
+//   - Full `CacheBackend` async operations: `ping`, `set`/`get` across
+//     `TextValue`/`Bytes`/`Counter`, `set_if_absent` (NX semantics),
+//     `delete` hit/miss counts, `mget` order preservation, `incr_by` atomic
+//     initialization and deltas, `expire`, and bounded-capacity eviction
+// =============================================================================
 
-mount core.cache.adapters.memory.{MemoryCache};
+mount core.prelude.*;
+mount core.collections.list.List;
+mount core.cache.types.{CacheBackend, CacheValue, CacheTtl, CacheError};
+mount core.cache.adapters.memory.MemoryCache;
 
 @test
 fn test_cache_memory_adapter_lifecycle() {
@@ -13,8 +24,103 @@ fn test_cache_memory_adapter_lifecycle() {
     assert_eq(unbounded.purge_expired(), 0);
     unbounded.clear();
 
+    let def = MemoryCache.default();
+    assert(def.is_empty());
+    assert(def.capacity().is_none());
+
     let bounded = MemoryCache.with_capacity(64);
     assert(bounded.is_empty());
     assert_eq(bounded.capacity(), Maybe.Some(64));
     assert_eq(bounded.purge_expired(), 0);
+}
+
+@test
+async fn test_cache_memory_set_get_delete_and_ping() {
+    let cache = MemoryCache.new();
+    assert(cache.ping().await.is_ok());
+
+    let k = "session:1".to_text();
+    assert(cache.get(&k).await.unwrap().is_none());
+
+    let val = CacheValue.TextValue("alice".to_text());
+    assert(cache.set(&k, &val, &CacheTtl.Persistent).await.is_ok());
+    assert_eq(cache.len(), 1);
+    assert(!cache.is_empty());
+
+    match cache.get(&k).await.unwrap() {
+        Maybe.Some(CacheValue.TextValue(s)) => assert_eq(s, "alice"),
+        _ => panic("expected TextValue('alice')"),
+    }
+
+    // Overwrite existing key with Bytes value and explicit TTL without increasing len().
+    let raw: List<Byte> = [0xDE as Byte, 0xAD as Byte];
+    let bval = CacheValue.Bytes(raw);
+    assert(cache.set(&k, &bval, &CacheTtl.Seconds(60)).await.is_ok());
+    assert_eq(cache.len(), 1);
+    match cache.get(&k).await.unwrap() {
+        Maybe.Some(CacheValue.Bytes(bs)) => {
+            assert_eq(bs.len(), 2);
+            assert_eq(bs[0], 0xDE as Byte);
+            assert_eq(bs[1], 0xAD as Byte);
+        }
+        _ => panic("expected Bytes([0xDE, 0xAD])"),
+    }
+
+    // delete returns 1 on hit, 0 on subsequent miss.
+    assert_eq(cache.delete(&k).await.unwrap(), 1);
+    assert_eq(cache.delete(&k).await.unwrap(), 0);
+    assert(cache.is_empty());
+    assert(cache.get(&k).await.unwrap().is_none());
+}
+
+@test
+async fn test_cache_memory_set_if_absent_mget_incr_and_expire() {
+    let cache = MemoryCache.new();
+    let k1 = "lock:job".to_text();
+    let v1 = CacheValue.TextValue("worker-1".to_text());
+    let v2 = CacheValue.TextValue("worker-2".to_text());
+
+    // set_if_absent succeeds once, rejects second attempt without overwriting.
+    assert(cache.set_if_absent(&k1, &v1, &CacheTtl.Persistent).await.unwrap());
+    assert(!cache.set_if_absent(&k1, &v2, &CacheTtl.Persistent).await.unwrap());
+    assert_eq(cache.get(&k1).await.unwrap(), Maybe.Some(v1.clone()));
+
+    // incr_by initializes missing key to delta and applies positive/negative deltas.
+    let ck = "hits:home".to_text();
+    assert_eq(cache.incr_by(&ck, 5).await.unwrap(), 5);
+    assert_eq(cache.incr_by(&ck, 3).await.unwrap(), 8);
+    assert_eq(cache.incr_by(&ck, -2).await.unwrap(), 6);
+    assert_eq(cache.get(&ck).await.unwrap(), Maybe.Some(CacheValue.Counter(6)));
+
+    // mget preserves exact requested key order including misses.
+    let keys: List<Text> = [k1.clone(), "missing".to_text(), ck.clone()];
+    let res = cache.mget(&keys).await.unwrap();
+    assert_eq(res.len(), 3);
+    assert_eq(res[0], Maybe.Some(v1));
+    assert(res[1].is_none());
+    assert_eq(res[2], Maybe.Some(CacheValue.Counter(6)));
+
+    // expire returns true for existing key and false for missing key.
+    assert(cache.expire(&k1, &CacheTtl.Seconds(300)).await.unwrap());
+    assert(!cache.expire(&"missing".to_text(), &CacheTtl.Seconds(300)).await.unwrap());
+}
+
+@test
+async fn test_cache_memory_bounded_capacity_evicts_and_clears() {
+    let cache = MemoryCache.with_capacity(2);
+    let c1 = CacheValue.Counter(1);
+    let c2 = CacheValue.Counter(2);
+    let c3 = CacheValue.Counter(3);
+    assert(cache.set(&"a".to_text(), &c1, &CacheTtl.Persistent).await.is_ok());
+    assert(cache.set(&"b".to_text(), &c2, &CacheTtl.Persistent).await.is_ok());
+    assert_eq(cache.len(), 2);
+
+    // Inserting a third key must keep len <= capacity (2).
+    assert(cache.set(&"c".to_text(), &c3, &CacheTtl.Persistent).await.is_ok());
+    assert(cache.len() <= 2);
+    assert_eq(cache.get(&"c".to_text()).await.unwrap(), Maybe.Some(CacheValue.Counter(3)));
+
+    cache.clear();
+    assert(cache.is_empty());
+    assert_eq(cache.len(), 0);
 }
