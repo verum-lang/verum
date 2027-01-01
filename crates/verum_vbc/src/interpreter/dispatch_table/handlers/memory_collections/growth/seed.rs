@@ -115,7 +115,7 @@ impl Seed {
                 return None;
             }
             let final_len = usize::try_from(bound.try_as_i64()?).ok()?;
-            if final_len <= capacity {
+            if final_len == 0 {
                 return None;
             }
             let due = state
@@ -165,6 +165,12 @@ impl Seed {
             );
         }
         Some(visit)
+    }
+
+    fn publish(&self, state: &mut InterpreterState) {
+        for &(dst, word) in &self.writes[..self.count] {
+            state.set_reg(dst, word);
+        }
     }
 
     fn record(&mut self, dst: Reg, value: Value) {
@@ -240,6 +246,15 @@ impl Growth {
         let mut start = seed
             .as_mut()
             .and_then(|prefix| Self::prepare(state, list, initial, Some(prefix)));
+        // The limit is a live input. Even the same cached plan may alternate
+        // between a fill in place and a replacement on successive calls.
+        // Never issue a growth ticket for a push that will not happen.
+        let reserved = start.take_if(|s| {
+            s.visit
+                .repeat
+                .as_ref()
+                .is_some_and(|r| r.final_len <= initial)
+        });
         let mut complete = None;
         let (owner, backing) =
             super::super::Storage::List.allocate_with(state, initial, |state| {
@@ -300,17 +315,44 @@ impl Growth {
                 let seed = seed
                     .as_ref()
                     .expect("a committed fill requires an exact seed");
-                for &(dst, word) in &seed.writes[..seed.count] {
-                    state.set_reg(dst, word);
-                }
+                seed.publish(state);
                 producer.commit(state, &backing, capacity, fill);
             } else {
                 state.transient.growth = Some(producer);
             }
         } else {
-            Locals::builder(state, list, initial, &owner, &backing, retired);
+            // Both ownership proofs must see the original after-NewList PC
+            // and the ordinary LIST backing. A builder observes each append.
+            let builder = Locals::builder(state, list, initial, &owner, &backing, retired);
             if state.call_stack.depth() > 1 {
                 Locals::return_candidate(state, list, initial, &owner, &backing);
+            }
+            if !overlap
+                && builder.is_none()
+                && let (Some(start), Some(seed)) = (reserved, seed.as_ref())
+                && let Some(value) = seed.value
+                && let Some(fill) = start.visit.window(state, initial, value, false)
+                && fill.len <= initial
+                && super::slot_generation(state, start.base, list) == Some(start.slot)
+                && !state.transient.observes_branch()
+                && super::may_publish(state, state.global_instruction_count, fill.end)
+            {
+                // SAFETY: allocate_with just returned a fresh three-slot LIST
+                // and its zeroed, Value-aligned initial-slot backing. Ownership
+                // checks run without guest callbacks. No replacement, projection
+                // or release intervenes. Preserve the tail and negative zero.
+                unsafe {
+                    if value.to_bits() != 0 {
+                        let slots = backing.data_ptr().cast::<Value>();
+                        std::slice::from_raw_parts_mut(slots, fill.len).fill(value);
+                    }
+                    owner
+                        .data_ptr()
+                        .cast::<Value>()
+                        .write(Value::from_i64(fill.len as i64));
+                }
+                seed.publish(state);
+                fill.publish(state, start.visit.after_push);
             }
         }
         Ok(())

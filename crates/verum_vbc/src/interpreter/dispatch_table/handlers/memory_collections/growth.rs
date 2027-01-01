@@ -69,6 +69,8 @@ struct Start {
 
 struct Visit {
     after_push: u32,
+    // Count at the first replacement, extrapolated on the same cadence
+    // for a seed that fits. Only a real replacement may reach Growth.
     due: u64,
     // In a counted loop, one push per iteration until the final length.
     repeat: Maybe<Repeat>,
@@ -289,7 +291,9 @@ fn schedule(
                 }
                 let count = usize::try_from(bound.try_as_i64()?).ok()?;
                 let final_len = len.checked_add(count)?;
-                if final_len <= cap {
+                // A fresh, nonempty counted prefix can also fill an existing
+                // reservation. No later push can retire a backing in this case.
+                if final_len <= cap && (seed.is_none() || len != 0 || count == 0) {
                     return None;
                 }
                 let I::JmpNot { cond, offset } = next(code, &mut pc)? else {
@@ -377,6 +381,14 @@ struct Fill {
     counter: Reg,
     len: usize,
     end: u64,
+}
+
+impl Fill {
+    fn publish(&self, state: &mut InterpreterState, after_push: u32) {
+        state.set_reg(self.counter, Value::from_i64((self.len - 1) as i64));
+        state.set_pc(after_push);
+        state.global_instruction_count = self.end;
+    }
 }
 
 impl Visit {
@@ -520,9 +532,7 @@ impl Growth {
     }
 
     fn commit(self, state: &mut InterpreterState, backing: &Object, capacity: usize, fill: Fill) {
-        state.set_reg(fill.counter, Value::from_i64((fill.len - 1) as i64));
-        state.set_pc(self.visit.after_push);
-        state.global_instruction_count = fill.end;
+        fill.publish(state, self.visit.after_push);
         Locals::track(state, self, backing, capacity, fill.len);
     }
 

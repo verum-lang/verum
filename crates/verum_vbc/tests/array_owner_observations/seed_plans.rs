@@ -204,3 +204,106 @@ fn a_full_width_seed_rechecks_the_first_and_last_literal_after_each_call() {
         }
     }
 }
+
+#[cfg(feature = "dispatch_samples")]
+#[test]
+fn a_fitting_seed_reaches_the_last_push_from_the_constructor() {
+    use verum_vbc::interpreter::samples;
+
+    for mut vm in module_machines(body(73)).into_iter().skip(1) {
+        vm.state.config.jit_policy = JitPolicy::Disabled;
+        vm.state.config.timeout_ms = 0;
+        vm.state.config.max_instructions = 0;
+        for n in [7, 16, 0, 49, 7] {
+            let before = vm.state.heap.stats().elided_allocs;
+            let (data, report) = samples::observe(1, 1, || call(&mut vm, n)).unwrap();
+            if n == 49 {
+                assert_contents(&vm, data, 64, 49);
+                assert_eq!(vm.state.heap.stats().elided_allocs - before, 2);
+                continue;
+            }
+            assert_eq!(vm.state.heap.stats().elided_allocs, before);
+            assert_eq!(
+                vm.state.heap.get_object(data).unwrap().type_id(),
+                TypeId::LIST
+            );
+            assert_contents(&vm, data, 16, n as usize);
+            if n > 0 {
+                // One constructor through the final push, then at most
+                // Inc, Jmp, comparison, exit branch, GetF and Ret.
+                let report = serde_json::to_value(report).unwrap();
+                assert!(report["physical_steps"].as_u64().unwrap() <= 7);
+            }
+        }
+    }
+}
+
+#[test]
+fn an_interrupted_reserved_fill_exposes_only_the_paid_prefix() {
+    // First push at step 8, seventh at 44. A failed CloneTyped precedes both.
+    for (fuel, work, steps, length) in [(43, 1, 44, 6), (44, 1, 45, 7), (0, 0, 7, 0)] {
+        for mut vm in module_machines(body(73)).into_iter().skip(1) {
+            let old = warm(&mut vm);
+            vm.state.global_instruction_count = 0;
+            vm.state.config.max_instructions = fuel;
+            vm.state.config.typed_copy_limits.max_work = work;
+            let error = vm
+                .execute_function_with_args(ID, &[Value::from_i64(7)])
+                .unwrap_err();
+            if work == 0 {
+                assert!(matches!(error, InterpreterError::InvalidOperand { .. }));
+            } else {
+                assert!(
+                    matches!(error, InterpreterError::InstructionLimitExceeded { count, .. } if count == steps)
+                );
+            }
+            assert_eq!(vm.state.global_instruction_count, steps);
+            let data = observe_backing(&vm, length);
+            assert_contents(&vm, data, 16, length as usize);
+            let buffer = vm.state.heap.get_object(data).unwrap();
+            assert_eq!(buffer.type_id(), TypeId::LIST);
+            assert!(
+                buffer.data_slice()[length as usize * size_of::<Value>()..]
+                    .iter()
+                    .all(|b| *b == 0)
+            );
+            assert_contents(&vm, old, 64, 49);
+            assert_eq!(vm.state.heap.stats().elided_allocs, 2);
+        }
+    }
+}
+
+#[test]
+fn filling_in_place_preserves_only_proven_return_tickets() {
+    for (case, frees) in [(ReturnedArray::Plain, 6), (ReturnedArray::CallerAlias, 0)] {
+        let mut m = returned_module(case, &[], &[]);
+        let producer = FunctionId(1);
+        let offset = m.get_function(producer).unwrap().bytecode_offset as usize;
+        m.bytecode.truncate(offset);
+        let mut ops = repeat_ops(2, 0);
+        ops.truncate(ops.len() - 2);
+        ops.extend([
+            I::Mov {
+                dst: Reg(3),
+                src: ARRAY,
+            },
+            I::Ret { value: Reg(3) },
+        ]);
+        encode_instructions_with_fixup(&ops, &mut m.bytecode);
+        let len = m.bytecode.len() - offset;
+        m.get_function_mut(producer).unwrap().bytecode_length = len as u32;
+        for mut vm in module_machines(m).into_iter().skip(1) {
+            vm.state.config.jit_policy = JitPolicy::Disabled;
+            vm.state.config.timeout_ms = 0;
+            vm.state.config.max_instructions = 0;
+            for _ in 0..2 {
+                let before = vm.state.heap.stats().clone();
+                assert_eq!(vm.execute_function(ID).unwrap().try_as_i64(), Some(73));
+                let after = vm.state.heap.stats();
+                assert_eq!(after.total_allocs - before.total_allocs, 6);
+                assert_eq!(after.total_frees - before.total_frees, frees);
+                assert_eq!(after.elided_allocs, before.elided_allocs);
+            }
+        }
+    }
+}
