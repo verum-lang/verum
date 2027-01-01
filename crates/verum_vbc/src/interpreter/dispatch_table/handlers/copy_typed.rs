@@ -1042,13 +1042,16 @@ impl Transaction {
             }
             Operation::Object(copy) => self.object(state, *copy),
             Operation::PackedArray { data, bytes, owner } => {
-                let output = self.managed(state, *owner, *bytes)?;
-                if *bytes != 0 {
-                    // SAFETY: preflight checked this initialized range. The new
-                    // allocation is disjoint, and no callback can retire the view.
-                    unsafe { std::ptr::copy_nonoverlapping(*data, output.fields.cast(), *bytes) };
-                }
-                Ok(output)
+                let prefix = if *bytes == 0 {
+                    &[][..]
+                } else {
+                    // SAFETY: preflight proved this exact initialized view.
+                    // No callback or retirement can intervene during preparation.
+                    unsafe { std::slice::from_raw_parts(*data, *bytes) }
+                };
+                self.managed_with(state, |heap| {
+                    heap.alloc_sequence(*owner, *bytes, heap::SequenceInit::Prefix(prefix))
+                })
             }
             Operation::Retained {
                 source,
@@ -1069,18 +1072,22 @@ impl Transaction {
                 let backing = if shape.capacity == 0 {
                     Value::from_i64(0)
                 } else {
-                    let buffer =
-                        self.managed(state, shape.encoding, shape.capacity * shape.width)?;
+                    let prefix = if shape.len == 0 {
+                        &[][..]
+                    } else {
+                        // SAFETY: preflight checked the live extent and stride.
+                        // Shared views may overlap. Only their initialized
+                        // prefix is borrowed, until this allocation returns.
+                        unsafe { std::slice::from_raw_parts(shape.data, shape.len * shape.width) }
+                    };
+                    let buffer = self.managed_with(state, |heap| {
+                        heap.alloc_sequence(
+                            shape.encoding,
+                            shape.capacity * shape.width,
+                            heap::SequenceInit::Prefix(prefix),
+                        )
+                    })?;
                     output.elements = buffer.fields;
-                    // SAFETY: checked initialized prefix, equal backing extent;
-                    // unused capacity is neither inspected nor recursively copied.
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            shape.data,
-                            buffer.fields.cast::<u8>(),
-                            shape.len * shape.width,
-                        );
-                    }
                     buffer.value
                 };
                 // SAFETY: the journal owns the complete three-field wrapper.

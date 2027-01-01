@@ -27,6 +27,197 @@ fn a_packed_array_requires_its_declared_length_and_scalar_encoding() {
     assert_eq!(vm.state.heap.stats().total_allocs, before + 1);
 }
 
+#[test]
+fn typed_array_copies_only_live_slots_and_charges_the_reserved_capacity() {
+    let mut vm = Interpreter::new(VbcModule::new("copy_prefix".into()).into());
+    let slots = [-0.0, 3.5, 7.25, -4.0].map(Value::from_f64);
+    let backing = record(&mut vm, TypeId::LIST, &slots);
+    let cap = slots.len();
+    let bytes = (3 + cap) * size_of::<Value>();
+    // Keep the source live in the same small size class as the destination.
+    // The three-word wrappers use a separate class.
+
+    for len in [cap, 2, 0, 3] {
+        let source = record(
+            &mut vm,
+            TypeId::LIST,
+            &[Value::from_i64(len as i64), Value::from_i64(cap as i64), backing],
+        );
+        let ty = TypeRef::Array {
+            element: Box::new(TypeRef::Concrete(TypeId::FLOAT)),
+            length: len as u64,
+        };
+        let plan = copy_plan::build(&vm.state.module, &ty).unwrap();
+        let dirty = vm
+            .state
+            .heap
+            .alloc_with_init(TypeId::U8, cap * size_of::<Value>(), |p| p.fill(0xad))
+            .unwrap();
+        let old = (dirty.as_ptr(), dirty.generation(), dirty.epoch());
+        // SAFETY: the fixture owns the only reference to this slot.
+        unsafe { vm.state.heap.free(dirty) };
+        let live = vm.state.heap.allocated();
+        let before = vm.state.heap.stats().total_allocs;
+        let limits = CopyLimits { max_work: 1, max_allocation_bytes: bytes };
+        let short = CopyLimits { max_allocation_bytes: bytes - 1, ..limits };
+        let error = execute(&mut vm.state, source, &plan, short).unwrap_err();
+        assert!(error.to_string().contains(CopyFailure::AllocationLimit.message()));
+        assert_eq!(vm.state.heap.stats().total_allocs, before);
+
+        let copied = execute(&mut vm.state, source, &plan, limits).unwrap();
+        assert_eq!(vm.state.heap.stats().total_allocs, before + 2);
+        assert_eq!(vm.state.heap.allocated() - live, bytes + 2 * heap::OBJECT_HEADER_SIZE);
+        assert_eq!(field(copied, 0).as_i64(), len as i64);
+        assert_eq!(field(copied, 1).as_i64(), cap as i64);
+        let buffer = field(copied, 2);
+        assert_ne!(buffer.to_bits(), backing.to_bits());
+        let object = vm
+            .state
+            .heap
+            .get_object(buffer.as_ptr::<u8>().wrapping_add(heap::OBJECT_HEADER_SIZE))
+            .unwrap();
+        assert_eq!(object.type_id(), TypeId::LIST);
+        assert!(!object.header().flags.contains(heap::ObjectFlags::HAS_REFS));
+        assert_eq!(object.as_ptr(), old.0);
+        assert_ne!(object.generation(), old.1);
+        assert!(vm.state.heap.validate_reference(&object, old.1, old.2).is_err());
+        vm.state.heap.validate_reference(&object, object.generation(), object.epoch()).unwrap();
+        for (i, word) in slots.iter().enumerate() {
+            let expected = if i < len { word.to_bits() } else { 0 };
+            assert_eq!(field(buffer, i).to_bits(), expected);
+            assert_eq!(field(backing, i).to_bits(), word.to_bits());
+        }
+        free(&mut vm, copied);
+        free(&mut vm, buffer);
+        free(&mut vm, source);
+    }
+    free(&mut vm, backing);
+}
+
+#[test]
+fn array_preflight_checks_allocator_extent_for_direct_and_borrowed_storage() {
+    use crate::value::{Capabilities, FatRef};
+    let mut vm = Interpreter::new(VbcModule::new("physical_prefix".into()).into());
+    // A rounded page slot and a standalone allocation. Neither limit
+    // includes the header or spare bytes at the end of a size class.
+    for n in [17usize, 513] {
+        let raw = vm.state.heap.alloc(TypeId::U8, n).unwrap();
+        let ptr = raw.as_ptr();
+        let direct = Value::from_ptr(ptr.cast::<u8>());
+        let mut view = FatRef::slice(
+            raw.data_ptr(), raw.generation(), raw.epoch(), Capabilities::READ_ONLY, n as u64,
+        );
+        view.offset = heap::OBJECT_HEADER_SIZE as u32;
+        view.reserved = 1;
+        let borrowed = Value::from_fat_ref(view);
+        let array = |length| TypeRef::Array {
+            element: Box::new(TypeRef::Concrete(TypeId::U8)),
+            length,
+        };
+        let exact = copy_plan::build(&vm.state.module, &array(n as u64)).unwrap();
+        let larger = copy_plan::build(&vm.state.module, &array(n as u64 + 1)).unwrap();
+        let limits = copy_plan::DEFAULT_COPY_LIMITS;
+        let before = vm.state.heap.stats().total_allocs;
+        for source in [direct, borrowed] {
+            preflight(&mut vm.state, source, &exact, limits).unwrap();
+        }
+        // SAFETY: exclusive test fixture. Perturb only metadata. Preflight
+        // on packed U8 records geometry without reading any payload bytes.
+        // Restore the header before assertions or allocation.
+        unsafe { (*ptr).size += 1 };
+        let direct_error = preflight(&mut vm.state, direct, &larger, limits).is_err();
+        let view_error = preflight(&mut vm.state, borrowed, &exact, limits).is_err();
+        // SAFETY: the same allocation remains exclusively held by this test.
+        unsafe { (*ptr).size = n as u32 };
+        assert!(direct_error && view_error, "physical bound {n}");
+        assert_eq!(vm.state.heap.stats().total_allocs, before);
+        free(&mut vm, direct);
+    }
+}
+
+#[test]
+fn packed_array_copies_all_bytes_and_rolls_back_a_late_failure() {
+    let mut vm = Interpreter::new(VbcModule::new("packed_bytes".into()).into());
+    for bytes in [&[0xff, 0x80, 0x01, 0x42, 0x00][..], &[][..]] {
+        let raw = vm
+            .state
+            .heap
+            .alloc_with_init(TypeId::U8, bytes.len(), |dst| dst.copy_from_slice(bytes))
+            .unwrap();
+        let source = Value::from_ptr(raw.as_ptr().cast::<u8>());
+        let ty = TypeRef::Array {
+            element: Box::new(TypeRef::Concrete(TypeId::U8)),
+            length: bytes.len() as u64,
+        };
+        let plan = copy_plan::build(&vm.state.module, &ty).unwrap();
+        let limits = CopyLimits { max_work: 1, max_allocation_bytes: bytes.len() };
+        let schedule = preflight(&mut vm.state, source, &plan, limits).unwrap();
+        let live = vm.state.heap.allocated();
+        let error = transact(&mut vm.state, 1, |tx, state| {
+            tx.prepare(state, &schedule.steps[0].operation)?;
+            tx.room()
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("reserved journal"));
+        assert_eq!(vm.state.heap.allocated(), live);
+        let copied = execute(&mut vm.state, source, &plan, limits).unwrap();
+        free(&mut vm, source);
+        let object = vm
+            .state
+            .heap
+            .get_object(copied.as_ptr::<u8>().wrapping_add(heap::OBJECT_HEADER_SIZE))
+            .unwrap();
+        assert_eq!(object.type_id(), TypeId::U8);
+        assert_eq!(object.size() as usize, bytes.len());
+        assert_eq!(object.data_slice(), bytes);
+        free(&mut vm, copied);
+    }
+}
+
+#[test]
+fn overlapping_shared_array_views_copy_independently_and_respect_revocation() {
+    use crate::value::Capabilities;
+    let mut vm = Interpreter::new(VbcModule::new("copy_views".into()).into());
+    let backing = record(&mut vm, TypeId::LIST, &[1, 2, 3].map(Value::from_i64));
+    let owner = record(&mut vm, TypeId::LIST, &[Value::from_i64(3), Value::from_i64(3), backing]);
+    let address = owner.as_ptr::<u8>().addr();
+    let data = backing.as_ptr::<u8>().wrapping_add(heap::OBJECT_HEADER_SIZE);
+    let view = vm
+        .state
+        .heap
+        .project_sequence(
+            address,
+            2,
+            backing,
+            data,
+            None,
+            3,
+            heap::ProjectionEncoding::Value,
+            Capabilities::READ_ONLY,
+        )
+        .unwrap();
+    let left = vm.state.heap.project_subsequence(view, 0, 2, Capabilities::READ_ONLY).unwrap();
+    let right = vm.state.heap.project_subsequence(view, 1, 2, Capabilities::READ_ONLY).unwrap();
+    let ty = TypeRef::Array { element: Box::new(TypeRef::Concrete(TypeId::INT)), length: 2 };
+    let copies = copy_captures(&mut vm.state, &[left, right], &[ty.clone(), ty.clone()]).unwrap();
+    let a = field(copies[0], 2);
+    let b = field(copies[1], 2);
+    assert_ne!(a.to_bits(), b.to_bits());
+    assert_ne!(a.to_bits(), backing.to_bits());
+    assert_ne!(b.to_bits(), backing.to_bits());
+    vm.state.heap.revoke_projections(address);
+    let before = vm.state.heap.stats().total_allocs;
+    assert!(copy_declared(&mut vm.state, right, &ty).is_err());
+    assert_eq!(vm.state.heap.stats().total_allocs, before);
+    free(&mut vm, owner);
+    free(&mut vm, backing);
+    assert_eq!([field(a, 0).as_i64(), field(a, 1).as_i64()], [1, 2]);
+    assert_eq!([field(b, 0).as_i64(), field(b, 1).as_i64()], [2, 3]);
+    for value in [copies[0], copies[1], a, b] {
+        free(&mut vm, value);
+    }
+}
+
 fn fixture() -> Interpreter {
     let mut protocols = Parser::new(include_str!("../../../../core/base/protocols.vr"))
         .parse_module()

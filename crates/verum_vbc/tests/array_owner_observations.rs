@@ -138,6 +138,110 @@ fn exported_list_backing_preserves_the_original_values_across_replacement() {
 }
 
 #[test]
+fn packed_broadcast_preserves_raw_seed_bits_across_calls_and_images() {
+    for (format, kind) in [
+        (0, TypeId::U8),
+        (1, TypeId::U8),
+        (2, TypeId::U16),
+        (4, TypeId::U32),
+        (8, TypeId::U64),
+        (0x84, TypeId::F32),
+        (0x88, TypeId::F64),
+    ] {
+        // Use the byte producer for 0, and every valid typed format otherwise.
+        let width = (format & 0x7f).max(1);
+        let (allocate, expose) = if format == 0 {
+            (
+                I::MemExtended { sub_op: Mem::NewByteArray.to_byte(), operands: vec![1, 2, 0] },
+                I::MemExtended {
+                    sub_op: Mem::ByteArrayElementAddr.to_byte(),
+                    operands: vec![5, 1, 2],
+                },
+            )
+        } else {
+            (
+                I::MemExtended {
+                    sub_op: Mem::NewTypedArray.to_byte(),
+                    operands: vec![1, 2, format, 0],
+                },
+                I::MemExtended {
+                    sub_op: Mem::TypedArrayElementAddr.to_byte(),
+                    operands: vec![5, 1, 2, width],
+                },
+            )
+        };
+        let mut module = VbcModule::new("packed_seed".into());
+        let mut f = FunctionDescriptor::new(module.intern_string("seed"));
+        f.id = ID;
+        f.register_count = 6;
+        f.params.push(ParamDescriptor {
+            name: module.intern_string("bits"),
+            type_ref: TypeRef::Concrete(TypeId::INT),
+            ..Default::default()
+        });
+        f.return_type = TypeRef::Concrete(TypeId::PTR);
+        let ops = [
+            I::LoadI { dst: Reg(2), value: 5 },
+            allocate,
+            I::LoadI { dst: Reg(2), value: 0 },
+            expose,
+            I::Ret { value: Reg(5) },
+        ];
+        f.bytecode_length = encode_instructions_with_fixup(&ops, &mut module.bytecode) as u32;
+        module.add_function(f);
+        for mut vm in module_machines(module) {
+            for seed in [-0x10203i64, 0, i64::from(i32::MIN), 0] {
+                let before = vm.state.heap.stats().total_allocs;
+                let address = vm.execute_function_with_args(ID, &[Value::from_i64(seed)]).unwrap();
+                let object = vm.state.heap.get_object(address.as_ptr()).unwrap();
+                assert_eq!(vm.state.heap.stats().total_allocs, before + 1);
+                assert_eq!(object.type_id(), kind);
+                assert_eq!(object.size(), 5 * u32::from(width));
+                for lane in object.data_slice().chunks_exact(usize::from(width)) {
+                    match width {
+                        1 => assert_eq!(lane, (seed as u8).to_ne_bytes()),
+                        2 => assert_eq!(lane, (seed as u16).to_ne_bytes()),
+                        4 => assert_eq!(lane, (seed as u32).to_ne_bytes()),
+                        8 => assert_eq!(lane, seed.to_ne_bytes()),
+                        _ => unreachable!(),
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn refused_packed_broadcast_leaves_no_allocation() {
+    for bytes in [false, true] {
+        let allocate = if bytes {
+            I::MemExtended { sub_op: Mem::NewByteArray.to_byte(), operands: vec![1, 2, 0] }
+        } else {
+            I::MemExtended { sub_op: Mem::NewTypedArray.to_byte(), operands: vec![1, 2, 0x88, 0] }
+        };
+        let ops = [
+            I::LoadI { dst: Reg(0), value: 7 },
+            I::LoadI { dst: Reg(2), value: -1 },
+            allocate,
+            I::Ret { value: Reg(0) },
+        ];
+        for mut vm in machines(&ops, TypeId::INT) {
+            let before = vm.state.heap.stats().total_allocs;
+            let error = vm.execute_function(ID).unwrap_err();
+            if bytes {
+                assert!(matches!(
+                    error,
+                    InterpreterError::OutOfMemory { requested: usize::MAX, .. }
+                ));
+            } else {
+                assert!(matches!(error, InterpreterError::InvalidOperand { .. }));
+            }
+            assert_eq!(vm.state.heap.stats().total_allocs, before);
+        }
+    }
+}
+
+#[test]
 fn a_packed_element_address_is_an_escape_even_without_an_extra_owner_register() {
     let mut v = pair(true);
     v.push(I::MemExtended {

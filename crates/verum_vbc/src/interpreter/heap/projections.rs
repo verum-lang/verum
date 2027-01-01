@@ -370,10 +370,8 @@ impl Heap {
         let offset = slice.offset as usize;
         if offset < OBJECT_HEADER_SIZE { return Err(invalid("array view requires its allocation owner")); }
         let owner = pointer.checked_sub(offset).ok_or_else(stale)?;
-        let owner = self.objects.get(owner as *const ObjectHeader).ok_or_else(stale)?;
-        // SAFETY: get returns the allocator's pointer to this exact live header.
-        let header = unsafe { owner.as_ref() };
-        if header.generation != slice.generation() || header.epoch != slice.epoch() || !header.is_valid() {
+        let (owner, header) = self.checked_owner_header(owner).ok_or_else(stale)?;
+        if header.generation != slice.generation() || header.epoch != slice.epoch() {
             return Err(stale());
         }
         let encoding = ProjectionEncoding::inline_array(header.type_id)
@@ -426,19 +424,18 @@ impl Heap {
             let len = usize::try_from(view.len()).map_err(|_| invalid("array length overflow"))?;
             return Ok(Some((view.ptr(), len, encoding)));
         }
-        if !value.is_regular_ptr() || !self.contains(value.as_ptr()) {
+        if !value.is_regular_ptr() {
             return Err(invalid("typed copy requires a live owned object"));
         }
-        // SAFETY: exact membership establishes a live allocation header.
-        let header = unsafe { &*value.as_ptr::<ObjectHeader>() };
-        if !header.is_valid() { return Err(invalid("typed copy requires a live owned object")); }
+        let (owner, header) = self.checked_owner_header(value.as_ptr::<u8>().addr())
+            .ok_or_else(|| invalid("typed copy requires a live owned object"))?;
         let Some(encoding) = ProjectionEncoding::inline_array(header.type_id) else { return Ok(None); };
         if !(header.size as usize).is_multiple_of(encoding.width()) {
             return Err(invalid("invalid inline array storage extent"));
         }
         require(Capabilities(header.capabilities), Capabilities::READ)?;
         // SAFETY: the live allocation contains this entire inline payload.
-        let data = unsafe { value.as_ptr::<u8>().add(OBJECT_HEADER_SIZE) };
+        let data = unsafe { owner.as_ptr().cast::<u8>().add(OBJECT_HEADER_SIZE) };
         Ok(Some((data, header.size as usize / encoding.width(), encoding)))
     }
 
@@ -1236,18 +1233,18 @@ impl Heap {
         Ok(())
     }
 
-    /// Resolve only a live header. The directory also accepts payload
-    /// addresses, so verify the exact base and the allocator's byte limit
-    /// before any field access, even when reusing a cached ticket.
-    fn projection_header(&self, address: usize) -> Option<&ObjectHeader> {
-        let (ptr, physical) = self.objects.backing(address, 0)?;
-        if ptr.as_ptr().addr() != address {
-            return None;
-        }
-        // SAFETY: the allocator supplied the live, aligned header. Its
+    /// Require the exact live header and the allocator's own payload
+    /// bound before exposing an array prefix, even through a cached view.
+    fn checked_owner_header(&self, address: usize) -> Option<(NonNull<ObjectHeader>, &ObjectHeader)> {
+        let (ptr, physical) = self.objects.allocation(address as *const ObjectHeader)?;
+        // SAFETY: the directory supplied the live, aligned header. Its
         // lifetime is bounded by the shared borrow of this heap.
         let header = unsafe { ptr.as_ref() };
-        (header.is_valid() && header.size as usize <= physical).then_some(header)
+        (header.is_valid() && header.size as usize <= physical).then_some((ptr, header))
+    }
+
+    fn projection_header(&self, address: usize) -> Option<&ObjectHeader> {
+        self.checked_owner_header(address).map(|(_, header)| header)
     }
 
     fn resolve_slot(&self, slot: HeapSlotRef) -> InterpreterResult<ThinRef> {

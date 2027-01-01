@@ -48,6 +48,13 @@ use super::error::{CbgrViolationKind, InterpreterError, InterpreterResult};
 use crate::types::TypeId;
 use crate::value::Value;
 
+/// Only the initialized bytes of an owned sequence may be copied.
+/// Packed producers supply integer bits even for floating-point arrays.
+pub(super) enum SequenceInit<'a> {
+    Prefix(&'a [u8]),
+    Packed(i64),
+}
+
 /// Scratch owned by one shadow traversal of an immutably borrowed heap.
 /// Never persist it in the heap or reuse it after a mutation.
 #[derive(Default)]
@@ -1614,6 +1621,73 @@ impl Heap {
         // SAFETY: sole fresh owner of the initialized bucket array above.
         unsafe { object.header_mut() }.flags.insert(ObjectFlags::HASH_BUCKETS);
         Ok(object)
+    }
+
+    /// Initialize the whole backing before publication. The caller keeps
+    /// the source live. Reservation may move page metadata, but never moves
+    /// or retires a live source slot, even when both occupy the same page.
+    #[cfg_attr(feature = "heap_census", track_caller)]
+    pub(super) fn alloc_sequence(
+        &mut self,
+        kind: TypeId,
+        size: usize,
+        init: SequenceInit<'_>,
+    ) -> InterpreterResult<Object> {
+        let width = match init {
+            SequenceInit::Prefix(bytes) => {
+                if bytes.len() > size {
+                    return Err(InterpreterError::InvalidOperand {
+                        message: "copy prefix exceeds backing capacity".into(),
+                    });
+                }
+                if bytes.is_empty() {
+                    return self.alloc(kind, size);
+                }
+                1
+            }
+            SequenceInit::Packed(bits) => {
+                let (width, _) = typed_array_element_spec(kind)
+                    .filter(|&(width, _)| size.is_multiple_of(width))
+                    .ok_or_else(|| InterpreterError::InvalidOperand {
+                        message: "invalid packed array storage extent".into(),
+                    })?;
+                if bits == 0 || size == 0 {
+                    return self.alloc(kind, size);
+                }
+                if width == size_of::<Value>() {
+                    // Only U64/F64 use this width. Their raw lanes get no
+                    // UNIT/BYTE_LIST slot receipt. Preserve all seed bits.
+                    let lanes = size / width;
+                    return self.alloc_array_prefix(kind, lanes, lanes, Value::from_bits(bits as u64));
+                }
+                width
+            }
+        };
+        // SAFETY: the fresh Value-aligned payload is disjoint from live
+        // sources. Each arm covers the full checked extent exactly once,
+        // without forming a reference into uninitialized storage.
+        unsafe {
+            self.alloc_initialized(kind, size, false, |data| match init {
+                SequenceInit::Prefix(bytes) => {
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len());
+                    data.add(bytes.len()).write_bytes(0, size - bytes.len());
+                }
+                SequenceInit::Packed(bits) => match width {
+                    1 => data.write_bytes(bits as u8, size),
+                    2 => {
+                        for i in 0..size / 2 {
+                            data.cast::<u16>().add(i).write(bits as u16);
+                        }
+                    }
+                    4 => {
+                        for i in 0..size / 4 {
+                            data.cast::<u32>().add(i).write(bits as u32);
+                        }
+                    }
+                    _ => unreachable!("unexpected packed scalar width"),
+                },
+            })
+        }
     }
 
     /// Allocates an array of values. For a packed byte list, create the

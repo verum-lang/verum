@@ -1912,27 +1912,11 @@ unsafe {
             let [dst, size_reg, init_reg] = packed.regs;
 
             let size = state.get_reg(size_reg).as_i64() as usize;
-            let init_byte = state.get_reg(init_reg).as_i64() as u8;
-
-            // Allocate with TypeId::U8 to mark this as a byte array
-            let obj = state.heap.alloc(TypeId::U8, size)?;
+            let init = state.get_reg(init_reg).as_i64();
+            let obj = state.heap.alloc_sequence(
+                TypeId::U8, size, heap::SequenceInit::Packed(init),
+            )?;
             state.record_allocation();
-
-            // Initialize all bytes
-            // SAFETY: `obj.as_ptr()` was just returned from `state.heap.alloc()`,
-            // which yields a non-null pointer with `OBJECT_HEADER_SIZE + size`
-            // bytes of valid storage. Skipping past the header lands on the
-            // first data byte of the allocation, which stays valid until the
-            // object is freed.
-            let data_ptr = unsafe {
-                (obj.as_ptr() as *mut u8).add(super::super::super::heap::OBJECT_HEADER_SIZE)
-            };
-            // SAFETY: `data_ptr` points to `size` bytes of uninitialized storage
-            // inside the freshly allocated object. Writing `size` bytes stays in
-            // bounds and leaves every byte initialized to `init_byte`.
-            unsafe {
-                std::ptr::write_bytes(data_ptr, init_byte, size);
-            }
 
             // Return header pointer so GetE/SetE work correctly with byte arrays
             state.set_reg(dst, Value::from_ptr(obj.as_ptr() as *mut u8));
@@ -2122,55 +2106,11 @@ unsafe {
                 }
             };
 
-            // Allocate using heap.alloc which returns an Object
-            let obj = state.heap.alloc(type_id, total_size)?;
+            let obj = state.heap.alloc_sequence(
+                type_id, total_size, heap::SequenceInit::Packed(init_value),
+            )?;
             state.record_allocation();
-
-            // Get raw pointer for initialization
-            let ptr = obj.as_ptr() as *mut u8;
-
-            // Initialize elements
-            // SAFETY: `ptr` was just returned from `state.heap.alloc(type_id,
-            // total_size)` and has `OBJECT_HEADER_SIZE + total_size` bytes of
-            // valid storage. `total_size = count * elem_size` and was checked
-            // for overflow above. All subsequent writes iterate only `count`
-            // elements of `elem_size` each, so they stay in bounds.
-            unsafe {
-                let data_ptr = ptr.add(super::super::super::heap::OBJECT_HEADER_SIZE);
-                match elem_size {
-                    1 => {
-                        for i in 0..count {
-                            *data_ptr.add(i) = init_value as u8;
-                        }
-                    }
-                    2 => {
-                        let data_ptr = data_ptr as *mut u16;
-                        for i in 0..count {
-                            *data_ptr.add(i) = init_value as u16;
-                        }
-                    }
-                    4 => {
-                        let data_ptr = data_ptr as *mut u32;
-                        for i in 0..count {
-                            *data_ptr.add(i) = init_value as u32;
-                        }
-                    }
-                    8 => {
-                        let data_ptr = data_ptr as *mut u64;
-                        for i in 0..count {
-                            *data_ptr.add(i) = init_value as u64;
-                        }
-                    }
-                    _ => {
-                        // Byte-wise initialization for unknown sizes
-                        for i in 0..total_size {
-                            *data_ptr.add(i) = 0;
-                        }
-                    }
-                }
-            }
-
-            state.set_reg(dst, Value::from_ptr(ptr));
+            state.set_reg(dst, Value::from_ptr(obj.as_ptr().cast::<u8>()));
             Ok(DispatchResult::Continue)
         }
 
