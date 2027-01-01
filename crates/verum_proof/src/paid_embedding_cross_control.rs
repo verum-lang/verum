@@ -87,15 +87,25 @@ pub fn freeze<'a>(
     item: Submission<'a>,
     evidence: cross::Evidence<'a>,
 ) -> Result<Frozen<'a>, Error> {
+    let (mut replay, row) = cross::single(goal, item, evidence);
+    freeze_in(approved, registered, &mut replay, row)
+}
+
+pub(crate) fn freeze_in<'a>(
+    approved: [u8; 32],
+    registered: Registration<'a>,
+    replay: &mut cross::Replay<'a>,
+    row: cross::Row<'a, 'a>,
+) -> Result<Frozen<'a>, Error> {
     if approved != registered.pin()? {
         return Err(Error::Approval);
     }
     let bp = cross::pin(registered.choice, registered.joint);
-    let checked = cross::verify(bp, goal, item, evidence).map_err(Error::Cross)?;
+    let source = row.prior.sources[1];
+    let checked = cross::verify_in(bp, replay, row).map_err(Error::Cross)?;
     let [target, Record::Copy { value: control, .. }] = checked.copies else {
         return Err(Error::Unsupported);
     };
-    let source = goal.prior.sources[1];
     // Joint admission validated the ASCII fact and question fields. This
     // fixed profile prescribes exactly one intervening space and no synthesis.
     let context = suffix::Context {
@@ -103,7 +113,7 @@ pub fn freeze<'a>(
         pin: registered.offer,
         probe: registered.probe,
         fact: source.facts,
-        question: item.plan.right.text,
+        question: replay.question(),
         question_start: source.facts.len() + 1,
         synthesize: false,
     };

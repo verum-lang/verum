@@ -72,6 +72,61 @@ pub struct Checked<'a> {
     pub copies: [Record<'a>; 2],
 }
 
+/// Never shared across publications. The caller cannot replace the pair,
+/// lesson proof, extension or submission once replay has begun.
+pub(crate) struct Replay<'a> {
+    pair: model::Pair<'a>,
+    seeds: equal::Evidence<'a>,
+    lessons: Option<model::Frozen<'a>>,
+    extension: anchor::Replay<'a>,
+}
+
+pub(crate) struct Row<'g, 'e> {
+    pub program: usize,
+    pub prior: facts::Approval<'g>,
+    pub selection: anchor::Approval<'g>,
+    pub joint: joint::Evidence<'e>,
+    pub ledger: model::Evidence<'e>,
+}
+
+impl<'a> Replay<'a> {
+    pub(crate) fn new(
+        pair: model::Pair<'a>,
+        seeds: equal::Evidence<'a>,
+        extension: ext::Approval<'a>,
+        item: Submission<'a>,
+        shared: bool,
+    ) -> Self {
+        Self {
+            pair,
+            seeds,
+            lessons: None,
+            extension: anchor::Replay::new(extension, item, shared),
+        }
+    }
+
+    pub(crate) fn question(&self) -> &'a str {
+        self.extension.inputs().1.plan.right.text
+    }
+}
+
+pub(crate) fn single<'a, 'g: 'a, 'e: 'a>(
+    goal: Goal<'g>,
+    item: Submission<'a>,
+    evidence: Evidence<'e>,
+) -> (Replay<'a>, Row<'g, 'e>) {
+    (
+        Replay::new(goal.pair, evidence.seeds, goal.extension, item, false),
+        Row {
+            program: goal.program,
+            prior: goal.prior,
+            selection: goal.selection,
+            joint: evidence.joint,
+            ledger: evidence.ledger,
+        },
+    )
+}
+
 /// Both subproofs are replayed here. The registrar is responsible for
 /// authenticating the two stages and decoding the pinned files consistently.
 pub fn verify<'a>(
@@ -80,43 +135,56 @@ pub fn verify<'a>(
     item: Submission<'_>,
     evidence: Evidence<'a>,
 ) -> Result<Checked<'a>, Error> {
-    let ep = equal::pin(evidence.seeds.lessons.pin);
-    let jp = evidence.joint.pin;
-    if pin(choice(ep, goal.program), jp) != approved || evidence.ledger.pin != approved {
+    let (mut replay, row) = single(goal, item, evidence);
+    verify_in(approved, &mut replay, row)
+}
+
+pub(crate) fn verify_in<'a>(
+    approved: [u8; 32],
+    replay: &mut Replay<'_>,
+    row: Row<'_, 'a>,
+) -> Result<Checked<'a>, Error> {
+    let ep = equal::pin(replay.seeds.lessons.pin);
+    let jp = row.joint.pin;
+    if pin(choice(ep, row.program), jp) != approved || row.ledger.pin != approved {
         return Err(Error::Approval);
     }
-    let frozen = equal::verify(ep, goal.pair, evidence.seeds).map_err(Error::Equal)?;
-    let pivot = evidence
-        .seeds
-        .pivots
-        .get(goal.program)
-        .ok_or(Error::Program)?;
-    let joint = joint::verify(
+    // Stay lazy: a bad registration or ledger pin must still fail before
+    // shared lesson checks. Joint replay handles the extension likewise.
+    let frozen = match &mut replay.lessons {
+        Some(lessons) => lessons,
+        empty @ None => {
+            empty.insert(equal::verify(ep, replay.pair, replay.seeds).map_err(Error::Equal)?)
+        }
+    };
+    let pivot = replay.seeds.pivots.get(row.program).ok_or(Error::Program)?;
+    let joint = joint::verify_in(
         jp,
-        goal.prior,
-        goal.selection,
-        goal.extension,
-        item,
-        evidence.joint,
+        row.prior,
+        row.selection,
+        &mut replay.extension,
+        row.joint,
     )
     .map_err(Error::Joint)?;
+    let (x, item) = replay.extension.inputs();
 
     // The same physical lid can have a different rank in a larger slot list.
     // Require both the complete original list and the selected rule's rank.
-    if goal.selection.slots != goal.pair.slots {
+    if row.selection.slots != replay.pair.slots {
         return Err(Error::Slots);
     }
-    if goal.selection.pivot != pivot.rank || joint.facts.anchor.pivot.positions[0] != pivot.position
+    if row.selection.pivot != pivot.rank || joint.facts.anchor.pivot.positions[0] != pivot.position
     {
         return Err(Error::Pivot);
     }
-    let x = goal.extension;
-    if x.pattern.len() != goal.pair.pattern.len() {
-        return Err(Error::Pattern(x.pattern.len().min(goal.pair.pattern.len())));
+    if x.pattern.len() != replay.pair.pattern.len() {
+        return Err(Error::Pattern(
+            x.pattern.len().min(replay.pair.pattern.len()),
+        ));
     }
     // Restrict changes to precisely the registered singleton variables.
     // Extension already rules out insertions aliasing a retained word.
-    for (i, (&a, &b)) in goal.pair.pattern.iter().zip(x.pattern).enumerate() {
+    for (i, (&a, &b)) in replay.pair.pattern.iter().zip(x.pattern).enumerate() {
         match (a, b) {
             (Atom::Literal(l), Atom::Literal(r)) if l.eq_ignore_ascii_case(r) => {}
             (Atom::Variable(l), Atom::Variable(r)) if l == i && r == i => {}
@@ -126,13 +194,13 @@ pub fn verify<'a>(
     let axes = [item.plan.left, item.plan.right];
     let scenes = [0, 1].map(|i| model::Scene {
         owner: axes[i].owner,
-        facts: goal.prior.sources[i].facts,
+        facts: row.prior.sources[i].facts,
         question: axes[i].text,
         mask: x.slot.masks[i],
     });
     for (i, scene) in scenes.iter().enumerate() {
         if (i == 1 && scene.owner == scenes[0].owner)
-            || goal.pair.lessons.iter().any(|l| l.owner == scene.owner)
+            || replay.pair.lessons.iter().any(|l| l.owner == scene.owner)
         {
             return Err(Error::Owner(i));
         }
@@ -141,14 +209,14 @@ pub fn verify<'a>(
         }
     }
     frozen
-        .replay_selected(goal.program, scenes, x.embedding, approved, evidence.ledger)
+        .replay_selected(row.program, scenes, x.embedding, approved, row.ledger)
         .map_err(Error::Ledger)?;
 
     // The ordinary ledger permits a common source reached from two anchors.
     // Require anchor uniqueness here, only after checking the complete ledger.
     let mut copies = [None; 2];
     let mut side = 0;
-    for &record in evidence.ledger.records {
+    for &record in row.ledger.records {
         match record {
             Record::Row { window: 2, .. } => side = 0,
             Record::Row { window: 3, .. } => side = 1,

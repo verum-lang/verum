@@ -171,6 +171,22 @@ pub fn verify(
     item: Submission<'_>,
     evidence: Evidence<'_>,
 ) -> Result<Checked, Error> {
+    verify_in(
+        pin,
+        prior,
+        selection,
+        &mut anchor::Replay::new(extension, item, false),
+        evidence,
+    )
+}
+
+pub(crate) fn verify_in(
+    pin: [u8; 32],
+    prior: Approval<'_>,
+    selection: anchor::Approval<'_>,
+    replay: &mut anchor::Replay<'_>,
+    evidence: Evidence<'_>,
+) -> Result<Checked, Error> {
     if prior.pin()? != pin || evidence.pin != pin {
         return Err(Error::Approval);
     }
@@ -180,14 +196,9 @@ pub fn verify(
     if evidence.contacts.len() > RECORDS {
         return Err(Error::Limit);
     }
-    let anchor = anchor::verify(
-        prior.anchor_pin,
-        selection,
-        extension,
-        item,
-        evidence.anchor,
-    )
-    .map_err(Error::Anchor)?;
+    let anchor = anchor::verify_in(prior.anchor_pin, selection, replay, evidence.anchor)
+        .map_err(Error::Anchor)?;
+    let (extension, item) = replay.inputs();
     let Witness::Full(images) = item.evidence.earliest else {
         return Err(Error::Unsupported);
     };

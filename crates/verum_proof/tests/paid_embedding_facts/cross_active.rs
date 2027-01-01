@@ -932,3 +932,80 @@ fn one_journal_binds_every_control_and_the_ordered_survivors() {
         }
     });
 }
+
+#[test]
+fn shared_replay_is_local_lazy_and_checks_each_physical_row() {
+    use coverage::{Error as E, Registry, freeze_all};
+    use verum_proof::paid_embedding_slots::Failure as SlotError;
+
+    with_inputs(|input| {
+        let (prefix, second, mut scene, mut proofs) = batch(&input);
+        let mut pins = slots(input.goals, second.pin);
+        let run = |scene, proofs: &[coverage::Proof<'_>], slots: &[coverage::Slot]| {
+            let registry = Registry {
+                closed: true,
+                slots,
+            };
+            freeze_all(prefix, second, approval(slots), registry, scene, proofs).err()
+        };
+        let rejected = |local, cause| {
+            Some(E::Row {
+                local,
+                cause: Failure::Control(control::Error::Cross(cause)),
+            })
+        };
+        let fact_error = |reason| cross::Error::Joint(joint::Error::Facts(reason));
+
+        // Three controls share two lesson pivots. None may skip the second
+        // proof at the same pivot or substitute the other B's contacts.
+        assert_eq!(run(scene, &proofs, &pins), None);
+        let mut partial = proofs;
+        partial[2].joint.facts.contacts = &proofs[2].joint.facts.contacts[..9];
+        assert_eq!(
+            run(scene, &partial, &pins),
+            rejected(2, fact_error(facts::Error::Missing(9)))
+        );
+        let mut stale = scene;
+        stale.item.evidence.latest = Witness::Missing;
+        let replay_error = |cause| {
+            fact_error(facts::Error::Anchor(anchor::Error::Extension(
+                ext::Error::Replay(SlotError::Replay(0, cause)),
+            )))
+        };
+        assert_eq!(
+            run(stale, &proofs, &pins),
+            rejected(0, replay_error(path::Failure::Incomplete))
+        );
+        stale.seeds.closed = false;
+        assert_eq!(
+            run(stale, &proofs, &pins),
+            rejected(0, cross::Error::Equal(equal::Error::Open))
+        );
+        partial[0].ledger.pin[0] ^= 1;
+        assert_eq!(
+            run(stale, &partial, &pins),
+            rejected(0, cross::Error::Approval)
+        );
+
+        // The common witness visits six right words in each direction.
+        // Independently re-register every row with one step too few.
+        scene.extension.slot.budget = 11;
+        let mut goals = input.goals;
+        for (local, goal) in goals.iter_mut().enumerate() {
+            goal.extension = scene.extension;
+            goal.selection.extension_pin = scene.extension.pin().unwrap();
+            goal.prior.anchor_pin = goal.selection.pin().unwrap();
+            let proof = &mut proofs[local];
+            proof.joint.facts.anchor.pin = goal.prior.anchor_pin;
+            proof.joint.facts.pin = goal.prior.pin().unwrap();
+            proof.joint.pin = joint::pin(proof.joint.facts.pin);
+            let choice = cross::choice(equal::pin(scene.seeds.lessons.pin), local);
+            proof.ledger.pin = cross::pin(choice, proof.joint.pin);
+        }
+        pins = slots(goals, second.pin);
+        assert_eq!(
+            run(scene, &proofs, &pins),
+            rejected(0, replay_error(path::Failure::Budget))
+        );
+    });
+}

@@ -189,6 +189,22 @@ pub fn verify(
     item: Submission<'_>,
     evidence: Evidence<'_>,
 ) -> Result<Checked, Error> {
+    verify_in(
+        approved,
+        prior,
+        selection,
+        &mut anchor::Replay::new(extension, item, false),
+        evidence,
+    )
+}
+
+pub(crate) fn verify_in(
+    approved: [u8; 32],
+    prior: facts::Approval<'_>,
+    selection: anchor::Approval<'_>,
+    replay: &mut anchor::Replay<'_>,
+    evidence: Evidence<'_>,
+) -> Result<Checked, Error> {
     if approved != evidence.pin || pin(evidence.facts.pin) != approved {
         return Err(Error::Approval);
     }
@@ -196,15 +212,9 @@ pub fn verify(
         return Err(Error::Open);
     }
     validate_shape(evidence.rows)?;
-    let facts = facts::verify(
-        evidence.facts.pin,
-        prior,
-        selection,
-        extension,
-        item,
-        evidence.facts,
-    )
-    .map_err(Error::Facts)?;
+    let facts = facts::verify_in(evidence.facts.pin, prior, selection, replay, evidence.facts)
+        .map_err(Error::Facts)?;
+    let (extension, _) = replay.inputs();
     let mut next = 0;
     let mut coverage = [Coverage::Split; 2];
     for (side, status) in coverage.iter_mut().enumerate() {

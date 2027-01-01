@@ -82,6 +82,51 @@ impl Approval<'_> {
     }
 }
 
+/// One immutable approval and submission, including the raw files, both
+/// witnesses and the per-replay budget. Only this module can seed the cache.
+/// Each caller still checks its own selection, bindings and physical pivot.
+pub(crate) struct Replay<'a> {
+    extension: ext::Approval<'a>,
+    item: Submission<'a>,
+    shared: bool,
+    checked: Option<ext::Checked>,
+}
+
+impl<'a> Replay<'a> {
+    pub(crate) fn new(extension: ext::Approval<'a>, item: Submission<'a>, shared: bool) -> Self {
+        Self {
+            extension,
+            item,
+            shared,
+            checked: None,
+        }
+    }
+
+    pub(crate) fn inputs(&self) -> (ext::Approval<'a>, Submission<'a>) {
+        (self.extension, self.item)
+    }
+
+    fn extension(&mut self, pin: [u8; 32]) -> Result<ext::Checked, ext::Error> {
+        if !self.shared {
+            return ext::verify(pin, self.extension, self.item);
+        }
+        let result = match &mut self.checked {
+            Some(result) => result,
+            empty @ None => empty.insert(ext::verify(pin, self.extension, self.item)?),
+        };
+        if result.pin != pin {
+            return Err(ext::Error::Approval);
+        }
+        // An owned public result per row. Only the bounded insertion list
+        // is copied. The original two scan charges remain in embedding.steps.
+        Ok(ext::Checked {
+            pin: result.pin,
+            embedding: result.embedding,
+            inserted: result.inserted.clone(),
+        })
+    }
+}
+
 /// Replay the original extension once. Its two full extrema agree at every
 /// physical address, and both inventories and all multiplicities were checked.
 /// No caller-supplied Checked value is accepted as authority.
@@ -92,13 +137,30 @@ pub fn verify(
     item: Submission<'_>,
     evidence: Evidence<'_>,
 ) -> Result<Checked, Error> {
+    verify_in(
+        pin,
+        prior,
+        &mut Replay::new(extension, item, false),
+        evidence,
+    )
+}
+
+pub(crate) fn verify_in(
+    pin: [u8; 32],
+    prior: Approval<'_>,
+    replay: &mut Replay<'_>,
+    evidence: Evidence<'_>,
+) -> Result<Checked, Error> {
     if prior.pin()? != pin || evidence.pin != pin {
         return Err(Error::Approval);
     }
     if evidence.bindings.len() > MAX_SLOTS {
         return Err(Error::Limit);
     }
-    let checked = ext::verify(prior.extension_pin, extension, item).map_err(Error::Extension)?;
+    let checked = replay
+        .extension(prior.extension_pin)
+        .map_err(Error::Extension)?;
+    let (extension, item) = replay.inputs();
     let Witness::Full(images) = item.evidence.earliest else {
         return Err(Error::Extension(ext::Error::Open));
     };

@@ -114,8 +114,8 @@ impl<'a> Frozen<'a> {
     }
 }
 
-/// Verify the prefix once. Each existing control then checks its separate
-/// complete physical ledger and the common lessons, extension and scenes.
+/// Replay the prefix, lessons and extension once per publication. Every
+/// control still checks its own joint evidence, pivot and physical ledger.
 /// No token is available until the last world and prediction have passed.
 pub fn freeze_all<'a>(
     prefix: Prefix<'_>,
@@ -147,6 +147,13 @@ pub fn freeze_all<'a>(
     }
     let extension_pin = scene.extension.pin().map_err(Error::Extension)?;
     let equal_pin = equal::pin(scene.seeds.lessons.pin);
+    let mut replay = cross::Replay::new(
+        scene.pair,
+        scene.seeds,
+        scene.extension,
+        scene.item,
+        proofs.len() > 1,
+    );
     let rows = registry
         .slots
         .iter()
@@ -159,8 +166,7 @@ pub fn freeze_all<'a>(
                 offer: publication.pin,
                 probe: publication.probe,
             };
-            let goal = cross::Goal {
-                pair: scene.pair,
+            let request = cross::Row {
                 program: local,
                 prior: facts::Approval {
                     anchor_pin: proof.joint.facts.anchor.pin,
@@ -171,15 +177,11 @@ pub fn freeze_all<'a>(
                     slots: scene.pair.slots,
                     pivot: scene.seeds.pivots[local].rank,
                 },
-                extension: scene.extension,
-            };
-            let evidence = cross::Evidence {
-                seeds: scene.seeds,
                 joint: proof.joint,
                 ledger: proof.ledger,
             };
             let row = |cause| Error::Row { local, cause };
-            let token = control::freeze(slot.rpin, registration, goal, scene.item, evidence)
+            let token = control::freeze_in(slot.rpin, registration, &mut replay, request)
                 .map_err(|e| row(Failure::Control(e)))?;
             let copy =
                 super::prediction(publication, local, slot.original, proof.ledger).map_err(row)?;
