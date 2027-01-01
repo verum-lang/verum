@@ -15,9 +15,7 @@ JOINT = "verum-ascii-embedding-joint-rows/1"
 
 
 def packet(limit):
-    line = sys.stdin.buffer.readline(limit+1)
-    require(len(line) <= limit, "evidence", "resource_exhausted")
-    require(line.endswith(b"\n"), "evidence", "incomplete")
+    line = base.evidence_line(limit)
     return line, base.decode(line, "evidence")
 
 
@@ -90,7 +88,7 @@ def check(mode, stable, joint, root, rp, registered, digest, tmp):
     require(header == {"profile":PROFILE,"approval_sha256":digest},"evidence","approval_mismatch")
     x,sp = packet(base.MAX)
     y,jp = packet(base.MAX)
-    require(not sys.stdin.buffer.read(1), "evidence", "extra_packet")
+    base.require_eof("evidence")
     require(type(sp.get("anchor")) is dict and type(jp.get("facts")) is dict and
             base.encode(sp["anchor"]) == base.encode(jp["facts"].get("anchor")),
             "evidence","anchor_mismatch")

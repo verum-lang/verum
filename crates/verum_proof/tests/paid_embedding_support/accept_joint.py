@@ -63,8 +63,10 @@ def check(support, joint, directory, approved, jp, pair_path, tmp):
 
     # No joint evidence is read on a registration failure or incomplete pair.
     packet = sys.stdin.buffer.read(core.MAX+1)
+    require(packet is not None, "joint", "incomplete")
     require(len(packet) <= core.MAX, "joint", "resource_exhausted")
     require(packet.endswith(b"\n"), "joint", "incomplete")
+    core.require_eof("joint")
     proof = core.decode(packet, "joint")
     require(core.encode(proof.get("facts")) == core.encode(facts), "joint", "facts_mismatch")
     replay = core.invoke("joint", [j,"--replay",*args,jp], packet)

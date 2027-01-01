@@ -25,6 +25,24 @@ def require(ok, stage, reason, **fields):
         raise Unknown(dict(profile=PROFILE, outcome="unknown", stage=stage, reason=reason, **fields))
 
 
+def evidence_line(limit):
+    line = sys.stdin.buffer.readline(limit + 1)
+    require(line is not None, "evidence", "incomplete")
+    require(len(line) <= limit, "evidence", "resource_exhausted")
+    require(line.endswith(b"\n"), "evidence", "incomplete")
+    return line
+
+
+def require_eof(stage):
+    # On a nonblocking pipe None only means that no byte is ready yet.
+    try:
+        tail = sys.stdin.buffer.read(1)
+    except BlockingIOError:
+        tail = None
+    require(tail is not None, stage, "incomplete")
+    require(tail == b"", stage, "extra_packet")
+
+
 def pin(x):
     return isinstance(x, str) and re.fullmatch(r"[a-f0-9]{64}", x) is not None
 
@@ -137,13 +155,8 @@ def accept(support, joint, directory, approved, tmp):
     matches(jf, dict(facts, stage="sources", outcome="frozen"), "freeze_facts")
     matches(sf, dict(lessons, stage="support", outcome="frozen"), "freeze_support")
 
-    packets = []
-    for _ in range(2):
-        line = sys.stdin.buffer.readline(MAX+1)
-        require(len(line) <= MAX, "evidence", "resource_exhausted")
-        require(line.endswith(b"\n"), "evidence", "incomplete")
-        packets.append(line)
-    require(not sys.stdin.buffer.read(1), "evidence", "extra_packet")
+    packets = [evidence_line(MAX) for _ in range(2)]
+    require_eof("evidence")
     c, b = [decode(x, "evidence") for x in packets]
     require("anchor" in c and "anchor" in b and encode(c["anchor"]) == encode(b["anchor"]),
             "evidence", "anchor_mismatch")
