@@ -2340,8 +2340,12 @@ fn three_reader_windows_commit_two_edges_or_stop_at_the_first_unpaid_ref() {
 }
 
 // Keep the physical branch and view order visible in the guest wire.
-#[rustfmt::skip]
 fn float_suffix_image() -> (verum_common::List<u8>, [u32; 14]) {
+    float_suffix_program(false)
+}
+
+#[rustfmt::skip]
+fn float_suffix_program(looping: bool) -> (verum_common::List<u8>, [u32; 14]) {
     use super::tests::group;
     use crate::{
         instruction::{BinaryFloatOp, CompareOp},
@@ -2367,6 +2371,15 @@ fn float_suffix_image() -> (verum_common::List<u8>, [u32; 14]) {
         I::GetE { dst: Reg(3), arr: Reg(1), idx: Reg(2) },
     ]);
     let mut first = both.clone();
+    if looping {
+        // Reg(2) is still the zero index used by GetE.
+        first.extend([
+            I::LoadI { dst: Reg(4), value: 3 },
+            I::JmpCmp { op: CompareOp::Ge, a: Reg(2), b: Reg(4), offset: 3 },
+            I::UnaryI { op: UnaryIntOp::Inc, dst: Reg(2), src: Reg(2) },
+            I::Jmp { offset: -2 },
+        ]);
+    }
     first.push(I::Ret { value: Reg(3) });
     both.extend([
         I::GetF { dst: Reg(4), obj: Reg(0), field_idx: 2 },
@@ -2392,7 +2405,7 @@ fn float_suffix_image() -> (verum_common::List<u8>, [u32; 14]) {
     for id in [ROOT, WRAPPER] {
         m.functions[id.0 as usize].return_type = TypeRef::Concrete(TypeId::FLOAT);
     }
-    encode_extra_reader(m, WRAPPER, 4, &first)
+    encode_extra_reader(m, WRAPPER, if looping { 5 } else { 4 }, &first)
 }
 
 fn float_suffix_owner(vm: &mut Interpreter, x: f64, n: usize) -> Value {
@@ -2540,9 +2553,71 @@ fn float_reader_checks_the_third_view_only_on_the_taken_edge() {
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn reader_pair_charges_actual_head_backedges_before_an_unpaid_suffix() {
+    use crate::jit::borrowed_run::execute;
+
+    if !host_supports_native_jit() {
+        return;
+    }
+    let (bytes, pcs) = float_suffix_program(true);
+    let mut vm = machine(&bytes, JitPolicy::AllowNative);
+    for x in [1.5, 2.5, 3.5] {
+        let arg = float_suffix_owner(&mut vm, x, 2);
+        let result = vm.execute_function_with_args(ROOT, &[arg]).unwrap();
+        assert_eq!(result.as_f64(), x + 5.0);
+    }
+    let width = vm.state.module.get_function(ROOT).unwrap().register_count;
+    let base = vm.state.call_stack.push_frame(ROOT, width, 0, Reg(0)).unwrap();
+    vm.state.registers.push_frame(width);
+    vm.state.call_stack.current_mut().unwrap().parameter_convention_checked = true;
+    // Three backedges belong to A even when B never runs. A stale input,
+    // a scalar stop or a short right projection cannot lend fuel to B.
+    for (x, n, stop, due, refs) in [
+        (2.5, 2, 13, 13, 2),
+        (-1.5, 1, 5, 6, 1),
+        (6.5, 1, 9, 9, 1),
+        (4.5, 2, 13, 13, 2),
+    ] {
+        let input = float_suffix_owner(&mut vm, x, n);
+        let s = &mut vm.state;
+        s.registers.bump_generation(base);
+        let stamp = s.registers.get_generation(base);
+        s.set_reg(Reg(0), input);
+        s.set_reg(Reg(5), Value::unit());
+        s.set_pc(pcs[1]);
+        let attempts = |s: &crate::interpreter::InterpreterState| {
+            let g = s.baseline_jit().unwrap().borrowed_group(ROOT, pcs[1]).unwrap();
+            (g.paired_attempts(), g.suffix_attempts())
+        };
+        let pair = attempts(s);
+        let before = s.global_instruction_count;
+        let loans = s.stats.cbgr_stats.tier0_refs;
+        s.in_test_dispatch(|s| {
+            s.with_sealed_test_list(Reg(9), |s| {
+                assert!(execute(s, ROOT, pcs[1]).unwrap());
+            });
+        });
+        assert_eq!(attempts(s), (pair.0 + 1, pair.1 + u64::from(x > 0.0)));
+        assert_eq!((s.pc(), s.global_instruction_count), (pcs[stop], before + due));
+        assert_eq!(s.stats.cbgr_stats.tier0_refs, loans + refs);
+        assert_eq!(s.get_reg(Reg(0)).bits(), input.bits());
+        let loan = s.get_reg(ARG);
+        assert!(loan.is_cbgr_regref() && !loan.cbgr_regref_is_mut());
+        assert_eq!(loan.cbgr_regref_generation(), stamp);
+        assert_eq!(s.get_reg(Reg(4)).as_f64(), x);
+        if refs == 2 {
+            assert_eq!(s.get_reg(Reg(5)).as_f64(), x + 5.0);
+        } else {
+            assert!(s.get_reg(Reg(5)).is_unit());
+        }
+    }
+}
+
 #[test]
 fn reader_pair_proves_intervening_writes_against_the_live_list() {
-    use crate::jit::borrowed_run::execute;
+    use crate::jit::{NATIVE_FUEL, borrowed_run::execute};
 
     if !host_supports_native_jit() {
         return;
@@ -2568,19 +2643,26 @@ fn reader_pair_proves_intervening_writes_against_the_live_list() {
         .unwrap()
         .parameter_convention_checked = true;
     s.set_reg(Reg(0), input);
-    for (slot, stop, steps, loans) in [
-        (9, 13, 10, 2), // independent list
-        (4, 1, 0, 0),   // A result
-        (6, 5, 3, 1),   // intervening LoadK
-        (7, 5, 3, 1),   // intervening CmpF
-        (5, 9, 6, 1),   // B result
-        (9, 13, 10, 2), // no cached refusal
+    let exact = u64::MAX - NATIVE_FUEL;
+    // A's three pending wire operations, the three-instruction edge and
+    // four instructions for B. A's loop allowance is reserved before A.
+    let limit = exact - NATIVE_FUEL - 10;
+    for (slot, stop, steps, loans, count) in [
+        (9, 13, 10, 2, limit - 1), // final possible pair
+        (4, 1, 0, 0, 40), // A result
+        (6, 5, 3, 1, 50), // intervening LoadK
+        (7, 5, 3, 1, 60), // intervening CmpF
+        (5, 9, 6, 1, 70), // B result
+        (9, 13, 10, 2, limit), // separate entries, actual charge still fits
+        (9, 13, 10, 2, exact - 11),
+        (9, 9, 6, 1, exact - 10), // B must not publish
+        (9, 13, 10, 2, 80), // no cached grant or refusal
     ] {
         for r in [4, 5, 6, 7, 9] {
             s.set_reg(Reg(r), Value::unit());
         }
         s.set_pc(pcs[1]);
-        let count = s.global_instruction_count;
+        s.global_instruction_count = count;
         let refs = s.stats.cbgr_stats.tier0_refs;
         #[cfg(target_arch = "aarch64")]
         let attempts = |s: &crate::interpreter::InterpreterState| {
@@ -2603,7 +2685,7 @@ fn reader_pair_proves_intervening_writes_against_the_live_list() {
         assert_eq!(s.stats.cbgr_stats.tier0_refs - refs, loans);
         #[cfg(target_arch = "aarch64")]
         {
-            let admitted = u64::from(slot == 9);
+            let admitted = u64::from(slot == 9 && count < limit);
             assert_eq!(attempts(s), (before.0 + admitted, before.1 + admitted));
         }
         if stop >= 5 {
@@ -2611,6 +2693,8 @@ fn reader_pair_proves_intervening_writes_against_the_live_list() {
         }
         if stop == 13 {
             assert_eq!(s.get_reg(Reg(5)).as_f64(), 11.5);
+        } else if slot != 5 {
+            assert!(s.get_reg(Reg(5)).is_unit());
         }
     }
 }

@@ -134,7 +134,7 @@ impl Paired {
         caller: FunctionId,
         inputs: &ReaderInputs,
         first: &Admission,
-    ) -> Maybe<(&'a handlers::ReaderEdge, &'a Group)> {
+    ) -> Maybe<(&'a handlers::ReaderEdge, &'a Group, u64)> {
         let edge = a.edge.as_deref()?;
         let next = body.native_at(edge.next_pc, edge.next_index)?;
         let high = edge.native_due(
@@ -144,8 +144,10 @@ impl Paired {
             first.reference,
             first.charged.checked_add(NATIVE_FUEL)?,
         )?;
-        next.admit_from(state, caller, inputs, false, high)?;
-        Some((edge, next))
+        // Reserve the limit, never an amount to charge. The actual number
+        // of A's backedges is unknown until the wrapper returns.
+        let ceiling = next.admit_from(state, caller, inputs, false, high)?.charged;
+        Some((edge, next, ceiling))
     }
 
     #[inline(never)]
@@ -163,7 +165,7 @@ impl Paired {
         #[cfg(feature = "dispatch_samples")] physical: &mut super::super::NativeWindowReturns,
         #[cfg(feature = "dispatch_samples")] published: &mut ReaderPublications,
     ) -> InterpreterResult<Attempt<'a>> {
-        let Some((edge, b)) = self.eligible(a, body, state, caller, inputs, first) else {
+        let Some((edge, b, ceiling)) = self.eligible(a, body, state, caller, inputs, first) else {
             return Ok(Attempt::Separate);
         };
         let checks = b.views.windows[0].checks.as_slice();
@@ -222,9 +224,33 @@ impl Paired {
         {
             return Ok(Attempt::Resume(true));
         }
-        let Some(second) = b.admit(state, caller, inputs, false) else {
+        // Both children are read-only. The suffix can only inspect &state.
+        // A's writes and all edge writes (including each retirement) were
+        // independently admitted against every sealed slot and exclude the
+        // receiver. commit_values also excludes a pending or watched branch.
+        // Thus the same frame, binding and B permissions still hold here.
+        // B's admission at the upper count covers any smaller count. Its
+        // Ref is unpaid, so charge every wire operation at the actual edge.
+        let Some(charged) = state
+            .global_instruction_count
+            .checked_add(u64::from(b.operations))
+            .filter(|&n| n <= ceiling)
+        else {
             return Ok(Attempt::Resume(true));
         };
+        let second = Admission {
+            reference: first.reference,
+            charged,
+        };
+        debug_assert!(
+            handlers::borrowed_receiver(state, b.receiver)
+                .is_some_and(|loan| inputs.loan.same_binding(&loan))
+        );
+        debug_assert!(
+            b.admit(state, caller, inputs, false)
+                .is_some_and(|fresh| fresh.charged == charged
+                    && fresh.reference.bits() == second.reference.bits())
+        );
         #[cfg(test)]
         a.transfer_attempts
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);

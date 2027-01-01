@@ -202,11 +202,31 @@ uses the largest native register prefix of its members, including inlined
 temporaries. Deferred results start immediately after that prefix. A single
 call uses the ordinary result pointer. Admission still reserves the full
 guest frame depth and register capacity. The cache links static layouts
-once both entries belong to the same caller in the active image. It
-retains no receiver address across invocations. After a scalar branch, the
-second entry checks the owner and loan again before reusing a view.
-If admission fails after the first call and branch have committed, the
-VM resumes at the reference instruction and charges it exactly once.
+once both entries belong to the same caller in the active image. The
+[planner](../../crates/verum_vbc/src/jit/borrowed_calls.rs) keeps an
+unconfirmed loan in constant space. It commits the source offsets of the
+loan and forwarding moves only when a valid call consumes them. A long
+accepted prefix may require a second pass over its interior moves. These
+intervals are disjoint. A rejected prefix leaves no capacity in the plan.
+Changing metering mode releases the entire caller table, including cached
+rejections. [Lifetime tests](../../crates/verum_vbc/tests/interpreter/jit_borrowed_lifetime.rs)
+cover both discarded moves and retained source offsets.
+
+The [ARM64 pair](../../crates/verum_vbc/src/jit/borrowed_run/pair.rs)
+validates the current receiver, frame capacity and write permissions
+before entering either reader. It checks the first reader, the scalar
+edge and the second reader against every protected slot. These checks
+hold through the second publication only while the receiver is unchanged,
+both readers are read-only, and the edge cannot call guest code, replace a
+frame or mutate the heap. A new field is resolved only on the taken path.
+The admission expires on return to dispatch. No owner address is cached.
+
+The pair uses the maximum backedge count to check that the second
+reader fits. After committing the first result and the scalar edge it
+checks the actual PC, remaining allowance and exact charge against that
+ceiling. Only executed steps are charged. If the second result cannot be
+published, the VM resumes at the unpaid reference instruction. Tests
+cover [sealed slots and actual loop charges](../../crates/verum_vbc/tests/interpreter/jit_borrowed_fallback.rs).
 
 The [loop verifier](../../crates/verum_vbc/src/jit/verify/guarded_join.rs)
 can join two independently verified loops over the same read-only array
