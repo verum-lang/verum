@@ -8,6 +8,15 @@ use verum_proof::{
 };
 
 fn preflight(entries: &[Lessons<'_>]) -> Result<(), E> {
+    with_goal(entries, |approved, selection, x| {
+        support::freeze(approved, entries, selection, x).map(|_| ())
+    })
+}
+
+fn with_goal<T>(
+    entries: &[Lessons<'_>],
+    check: impl FnOnce(support::Approval<'_>, anchor::Approval<'_>, ext::Approval<'_>) -> T,
+) -> T {
     let pins: Box<[_]> = entries
         .iter()
         .map(|e| equal::pin(e.proof.lessons.pin))
@@ -50,7 +59,7 @@ fn preflight(entries: &[Lessons<'_>]) -> Result<(), E> {
         program: 0,
         anchor_pin: selection.pin().unwrap(),
     };
-    support::freeze(approved, entries, selection, x).map(|_| ())
+    check(approved, selection, x)
 }
 
 // 29 distinct question addresses share a literal. Their Cartesian product
@@ -200,4 +209,54 @@ fn account_for_every_registered_occurrence_even_if_the_mask_and_pin_repeat() {
     };
     assert_eq!(preflight(&[small; 128]), Ok(()));
     assert_eq!(preflight(&[small; 129]), Err(E::Limit));
+}
+
+#[test]
+fn retained_pair_charge_preserves_the_rule_limit_and_refusal_order() {
+    use verum_proof::{
+        paid_embedding_facts as facts, paid_embedding_joint as joint,
+        paid_embedding_stable as stable, paid_embedding_stable_joint as link,
+        paid_embedding_stable_rule as rule,
+    };
+    let check = |entries: &[Lessons<'_>], pair, owner: &str| {
+        with_goal(entries, |a, selection, extension| {
+            let registry = stable::Registry {
+                lesson_pins: a.lesson_pins,
+                closed: true,
+                pair,
+                program: 0,
+            };
+            let root = registry.pin().unwrap();
+            let facts = facts::Approval {
+                anchor_pin: a.anchor_pin,
+                sources: [owner, "long"].map(|owner| facts::Source {
+                    owner,
+                    facts: "A.",
+                    closed: true,
+                }),
+            };
+            let goal = link::Goal { selection, extension, facts };
+            let gp = stable::pin(root, a.anchor_pin);
+            let pin = rule::pin(link::pin(gp, joint::pin(facts.pin().unwrap())));
+            rule::freeze(root, pin, registry, entries, goal).err()
+        })
+    };
+    let full = Dense::new(70, 71, 0);
+    let half = Dense::new(35, 35, 11);
+    let plus = Dense::new(35, 35, 12);
+    let mut entries = [full.entry(); 17];
+    entries[14] = half.entry();
+    entries[15] = half.entry();
+    // 14 * 4096 + 2 * 2048 + 4096 for pair zero. Admission is inclusive.
+    assert_eq!(check(&entries[..16], 0, "short"), None);
+    entries[15] = plus.entry();
+    assert_eq!(check(&entries[..16], 0, "short"), Some(rule::Error::Limit));
+    assert_eq!(check(&entries[..16], 15, "short"), None);
+    // The extra charge is rule-only, after the owner check.
+    let linked = |e| Some(rule::Error::Link(e));
+    assert_eq!(check(&entries[..16], 0, "a"), linked(link::Error::Owner(0)));
+    // The roster itself now has 65,537 records. Its cap takes precedence
+    // over the invalid tail and owner. No selected token may escape.
+    entries[16].proof.closed = false;
+    assert_eq!(check(&entries, 0, "a"), linked(link::Error::Support(E::Limit)));
 }

@@ -81,7 +81,7 @@ pub fn freeze<'a>(
     selection: anchor::Approval<'a>,
     extension: ext::Approval<'a>,
 ) -> Result<Frozen<'a>, Error> {
-    let inner = support::stable_preflight(
+    let (inner, _) = support::stable_preflight(
         registered, approved, registry, entries, selection, extension,
     )?;
     Ok(Frozen { approved, inner })

@@ -5,7 +5,7 @@
 use crate::{
     paid_embedding_anchor as anchor, paid_embedding_extension as ext,
     paid_embedding_facts as facts, paid_embedding_joint as joint, paid_embedding_slots::Submission,
-    paid_embedding_stable as stable,
+    paid_embedding_stable as stable, paid_embedding_support as support,
 };
 
 pub const PROFILE: &str = "verum-ascii-embedding-stable-joint/1";
@@ -79,6 +79,7 @@ pub fn freeze<'a>(
         entries,
         goal,
     )
+    .map(|(frozen, _)| frozen)
 }
 
 // Only these two existing obligations can authorize this token. In
@@ -88,13 +89,13 @@ pub(crate) enum Expected {
     Rule([u8; 32]),
 }
 
-pub(crate) fn freeze_bound<'a>(
+pub(crate) fn freeze_bound<'a, 'l>(
     registered: [u8; 32],
     expected: Expected,
     registry: stable::Registry<'_>,
-    entries: &[stable::Lessons<'_>],
+    entries: &[stable::Lessons<'l>],
     goal: Goal<'a>,
-) -> Result<Frozen<'a>, Error> {
+) -> Result<(Frozen<'a>, support::Selected<'l>), Error> {
     let gp = stable::pin(registered, goal.facts.anchor_pin);
     let jp = joint::pin(goal.facts.pin().map_err(Error::Facts)?);
     let approved = pin(gp, jp);
@@ -107,7 +108,7 @@ pub(crate) fn freeze_bound<'a>(
     }
     // This checks R, G, the actual APIN, the complete roster and the
     // unique support. Keep those same immutable arguments for joint replay.
-    stable::freeze(
+    let (_, selected) = support::stable_preflight(
         registered,
         gp,
         registry,
@@ -131,12 +132,15 @@ pub(crate) fn freeze_bound<'a>(
             return Err(Error::Owner(side));
         }
     }
-    Ok(Frozen {
-        approved,
-        joint: jp,
-        goal,
-        prepared: None,
-    })
+    Ok((
+        Frozen {
+            approved,
+            joint: jp,
+            goal,
+            prepared: None,
+        },
+        selected,
+    ))
 }
 
 impl<'a> Frozen<'a> {

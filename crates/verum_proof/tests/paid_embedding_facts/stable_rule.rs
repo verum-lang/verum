@@ -158,6 +158,73 @@ fn check_both_absolute_slots_and_the_full_copy_ledger() {
 mod wire_tests;
 
 #[test]
+fn equal_support_must_retain_the_registered_pair_and_check_the_tail() {
+    with_stable_lesson(|entries, original, item, e| {
+        let first = entries[1];
+        let programs = [Program {
+            id: "other",
+            ..first.pair.programs[0]
+        }];
+        let mut other = first;
+        other.pair.programs = &programs;
+        let mut records = Box::<[_]>::from(first.proof.lessons.records);
+        for record in records.iter_mut() {
+            if let Record::Copy { program, .. } = record {
+                *program = "other";
+            }
+        }
+        other.proof.lessons.records = &records;
+        other.proof.lessons.pin = other.pair.pin().unwrap();
+        let lessons = [first, other, other];
+        let pins = lessons.map(|l| equal::pin(l.pair.pin().unwrap()));
+        let g = goal(original);
+        for pair in 0..3 {
+            let reg = stable::Registry {
+                pair,
+                ..registry(&pins)
+            };
+            let root = reg.pin().unwrap();
+            let lp = approve(root, g);
+            let pin = rule::pin(lp);
+            let token = rule::freeze(root, pin, reg, &lessons, g).unwrap();
+            let log = r::Evidence { pin, ..e.ledger };
+            let got = token.verify(item, proof_for(lp, g, e.joint), log);
+            if pair == 0 {
+                assert_eq!(got.unwrap().copies[0], log.records[3]);
+                let reject = |entries: &[Lessons<'_>], why| {
+                    assert_eq!(
+                        rule::freeze(root, pin, reg, entries, g).err(),
+                        Some(rule::Error::Link(Failure::Support(why)))
+                    );
+                };
+                let tail = |e| stable::Error::Lessons(2, e);
+                let mut bad = lessons;
+                bad[2].proof.closed = false;
+                reject(&bad, tail(equal::Error::Open));
+                // A valid pair with the same slots but the wrong registered ID.
+                bad[2] = first;
+                reject(&bad, tail(equal::Error::Approval));
+                reject(&[first, other, other, first], stable::Error::Count);
+
+                // Trailing ledger records are outside the pair pin. The last
+                // entry is a repeated pair and still needs a full replay.
+                let extra = records.iter().copied().chain([records[0]]).collect::<Box<[_]>>();
+                bad[2] = other;
+                bad[2].proof.lessons.records = &extra;
+                reject(&bad, tail(equal::Error::Lessons(r::Failure::Extra(records.len()))));
+                bad[2].proof.lessons.records = &records[..records.len() - 1];
+                reject(
+                    &bad,
+                    tail(equal::Error::Lessons(r::Failure::Missing(records.len() - 1))),
+                );
+            } else {
+                assert_eq!(got.err(), Some(rule::Error::Ledger(r::Failure::Mismatch(3))));
+            }
+        }
+    });
+}
+
+#[test]
 fn same_support_and_pivot_do_not_make_the_relative_rule_applicable() {
     with_stable_lesson(|entries, original, item, e| {
         // Moving the extra lesson contact to the end preserves query offsets.

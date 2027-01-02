@@ -6,7 +6,7 @@ use crate::{
     paid_embedding_extension as ext,
     paid_embedding_slots::Submission,
     paid_embedding_stable as stable,
-    paid_provenance::renaming::{Atom, Pair},
+    paid_provenance::renaming::{self as model, Atom, Pair},
 };
 
 /// Trusted receiver input. Pin all equal::pin(pair.pin()?) values in order
@@ -47,6 +47,13 @@ pub struct Frozen<'a> {
     pin: [u8; 32],
     selection: anchor::Approval<'a>,
     extension: ext::Approval<'a>,
+}
+
+// Only the rule consumer needs the selected lesson token. Its borrows
+// depend on the lessons, not on the lifetime of the proposed extension.
+pub(crate) struct Selected<'a> {
+    pub lessons: model::Frozen<'a>,
+    pub rule_budget: Option<usize>,
 }
 
 // Only the receiving API selects a policy, never a submitted pair, path
@@ -107,18 +114,19 @@ pub fn freeze<'a>(
         selection,
         extension,
     )
+    .map(|(frozen, _)| frozen)
 }
 
 // No crate-wide entry point accepts a caller-selected policy plus an
 // unverified registry. Only freeze() above owns the trusted /1 roster.
-pub(crate) fn stable_preflight<'a>(
+pub(crate) fn stable_preflight<'a, 'l>(
     registered: [u8; 32],
     approved: [u8; 32],
     registry: stable::Registry<'_>,
-    entries: &[Lessons<'_>],
+    entries: &[Lessons<'l>],
     selection: anchor::Approval<'a>,
     extension: ext::Approval<'a>,
-) -> Result<Frozen<'a>, Error> {
+) -> Result<(Frozen<'a>, Selected<'l>), Error> {
     preflight(
         Expected::Stable {
             registered,
@@ -131,13 +139,13 @@ pub(crate) fn stable_preflight<'a>(
     )
 }
 
-fn preflight<'a>(
+fn preflight<'a, 'l>(
     expected: Expected,
     registry: stable::Registry<'_>,
-    entries: &[Lessons<'_>],
+    entries: &[Lessons<'l>],
     selection: anchor::Approval<'a>,
     extension: ext::Approval<'a>,
-) -> Result<Frozen<'a>, Error> {
+) -> Result<(Frozen<'a>, Selected<'l>), Error> {
     match expected {
         Expected::Changed { .. } => registry.validate()?,
         Expected::Stable { registered, .. } => {
@@ -164,11 +172,15 @@ fn preflight<'a>(
         return Err(Error::Approval);
     }
     let mut remaining = crate::admission::MAX_NODES;
+    let mut selected = None;
     for (i, (&pin, entry)) in registry.lesson_pins.iter().zip(entries).enumerate() {
         remaining = remaining
             .checked_sub(entry.proof.lessons.records.len())
             .ok_or(Error::Limit)?;
-        equal::verify(pin, entry.pair, entry.proof).map_err(|e| Error::Lessons(i, e))?;
+        let token = equal::verify(pin, entry.pair, entry.proof).map_err(|e| Error::Lessons(i, e))?;
+        if i == registry.pair {
+            selected = Some(token);
+        }
     }
     let mut applicable = entries
         .iter()
@@ -221,11 +233,19 @@ fn preflight<'a>(
             return Err(Error::UnsupportedChoice);
         }
     }
-    Ok(Frozen {
-        pin: anchor_pin,
-        selection,
-        extension,
-    })
+    Ok((
+        Frozen {
+            pin: anchor_pin,
+            selection,
+            extension,
+        },
+        Selected {
+            lessons: selected.ok_or(Error::UnsupportedChoice)?,
+            // Keep the existing rule-only charge and error priority. Other
+            // consumers impose no additional bound on the selected pair.
+            rule_budget: remaining.checked_sub(chosen.proof.lessons.records.len()),
+        },
+    ))
 }
 
 impl Frozen<'_> {

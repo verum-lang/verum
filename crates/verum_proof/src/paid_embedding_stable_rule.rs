@@ -1,7 +1,6 @@
 //! A selected direct rule over the two confirmed physical masks of a /2
 //! goal. No search, alternative program, response or payment is admitted.
 use crate::{
-    admission::MAX_NODES,
     paid_embedding_slots::Submission,
     paid_embedding_stable as stable, paid_embedding_stable_joint as link,
     paid_provenance::renaming::{self as model, Record},
@@ -44,9 +43,8 @@ pub struct Checked<'a> {
     pub copies: [Record<'a>; 2],
 }
 
-/// Verify every prior entry under the retained-variable policy. The parent
-/// consumes its lesson tokens, so only the selected pair is reconstructed.
-/// Charge that additional walk to the same aggregate record budget.
+/// Verify the entire roster once and consume the selected pair from that
+/// same preflight. Keep the original rule-only record budget.
 pub fn freeze<'a>(
     registered: [u8; 32],
     approved: [u8; 32],
@@ -54,7 +52,7 @@ pub fn freeze<'a>(
     entries: &[stable::Lessons<'a>],
     goal: link::Goal<'a>,
 ) -> Result<Frozen<'a>, Error> {
-    let joint = link::freeze_bound(
+    let (joint, selected) = link::freeze_bound(
         registered,
         link::Expected::Rule(approved),
         registry,
@@ -65,24 +63,14 @@ pub fn freeze<'a>(
         link::Error::Approval => Error::Approval,
         other => Error::Link(other),
     })?;
-    let selected = entries.get(registry.pair).ok_or(Error::Approval)?;
-    let remaining = entries
-        .iter()
-        .chain([selected])
-        .try_fold(MAX_NODES, |n, e| {
-            n.checked_sub(e.proof.lessons.records.len())
-                .ok_or(Error::Limit)
-        })?;
-    let proof = selected.proof.lessons;
-    let lessons = model::freeze(selected.pair, proof.pin, proof).map_err(Error::Ledger)?;
     Ok(Frozen {
         registered,
         pair: registry.pair,
         approved,
         joint,
-        lessons,
+        lessons: selected.lessons,
         program: registry.program,
-        remaining,
+        remaining: selected.rule_budget.ok_or(Error::Limit)?,
     })
 }
 
