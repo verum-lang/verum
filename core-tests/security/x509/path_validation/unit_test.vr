@@ -27,3 +27,33 @@ fn test_x509_path_validation_empty_chain_and_errors() {
     assert(f"{e_ca}".contains("cA=TRUE"));
     assert(!f"{e_pol}".is_empty());
 }
+
+@test
+fn test_x509_path_validation_full_error_taxonomy_and_policy_sets() {
+    let any_clone = PolicySet.AnyPolicy.clone();
+    assert(any_clone is PolicySet.AnyPolicy);
+
+    let e_empty = PathError.EmptyChain;
+    let e_long = PathError.TooLong { length: 20, limit: 16 };
+    let e_nyv = PathError.NotYetValid { index: 2 };
+    let e_iss = PathError.IssuerMismatch { index: 1 };
+    let e_kcs = PathError.NoKeyCertSign { index: 1 };
+    let e_mpl = PathError.MaxPathLengthExceeded { index: 3 };
+    let e_crit = PathError.UnrecognisedCriticalExtension { index: 0, oid_text: "1.2.3.4".to_text() };
+    let e_perm = PathError.NameConstraintNotPermitted { index: 0, name_kind: "DNS".to_text(), name: "evil.example".to_text() };
+    let e_excl = PathError.NameConstraintExcluded { index: 0, name_kind: "DNS".to_text(), name: "blocked.example".to_text() };
+    let e_tree = PathError.PolicyTreeEmpty;
+    let e_alg = PathError.UnsupportedAlgorithm { index: 1 };
+
+    assert(f"{e_empty}".contains("empty chain"));
+    assert(f"{e_long}".contains("20") && f"{e_long}".contains("16"));
+    assert(f"{e_nyv}".contains("not yet valid"));
+    assert(f"{e_iss}".contains("issuer mismatch"));
+    assert(f"{e_kcs}".contains("keyCertSign"));
+    assert(f"{e_mpl}".contains("max-path-length"));
+    assert(f"{e_crit}".contains("1.2.3.4"));
+    assert(f"{e_perm}".contains("evil.example"));
+    assert(f"{e_excl}".contains("blocked.example"));
+    assert(f"{e_tree}".contains("policy tree empty"));
+    assert(f"{e_alg}".contains("unsupported signature algorithm"));
+}

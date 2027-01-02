@@ -23,3 +23,23 @@ fn test_x509_path_building_constants_and_errors() {
     assert(e2 is PathBuildError.EeNotProvided);
     assert(e4 is PathBuildError.CycleDetected);
 }
+
+@test
+fn test_x509_path_build_error_disjointness_and_debug_format() {
+    let no_paths = PathBuildError.NoPathsFound;
+    let no_ee = PathBuildError.EeNotProvided;
+    let cycle = PathBuildError.CycleDetected;
+
+    assert(!(no_paths is PathBuildError.EeNotProvided));
+    assert(!(no_paths is PathBuildError.CycleDetected));
+    assert(!(no_ee is PathBuildError.NoPathsFound));
+    assert(!(no_ee is PathBuildError.CycleDetected));
+    assert(!(cycle is PathBuildError.NoPathsFound));
+    assert(!(cycle is PathBuildError.EeNotProvided));
+
+    assert(f"{no_paths}".contains("trust anchor"));
+    assert(f"{no_ee}".contains("end-entity"));
+    assert(f"{cycle}".contains("cycle"));
+    assert_eq(f"{no_paths:?}", f"{no_paths}");
+    assert_eq(f"{cycle:?}", f"{cycle}");
+}

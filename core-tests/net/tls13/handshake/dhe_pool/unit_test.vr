@@ -6,10 +6,25 @@
 // =============================================================================
 
 mount core.prelude.*;
+mount core.net.tls13.error.TlsError;
 mount core.net.tls13.named_group.NamedGroup;
 mount core.net.tls13.handshake.dhe_pool.{
     DheKeyPair, DhePool, LocalDhePool, generate_client_keyshares,
 };
+
+type FixedX25519Pool is { seed: Byte };
+
+implement DhePool for FixedX25519Pool {
+    fn take(&mut self, group: NamedGroup) -> Result<DheKeyPair, TlsError> {
+        match group {
+            NamedGroup.X25519 => {
+                let raw: [Byte; 32] = [self.seed; 32];
+                Result.Ok(DheKeyPair.from_x25519_secret(&raw))
+            },
+            _ => Result.Err(TlsError.IllegalParameter),
+        }
+    }
+}
 
 @test
 fn test_dhe_pool_x25519_keypair_and_client_keyshares() {
@@ -22,4 +37,49 @@ fn test_dhe_pool_x25519_keypair_and_client_keyshares() {
     let (shares, privs) = generate_client_keyshares(&mut pool as &mut dyn DhePool, &groups).unwrap();
     assert_eq(shares.len(), 1);
     assert_eq(privs.len(), 1);
+    assert_eq(privs[0].0.to_u16(), NamedGroup.X25519.to_u16());
+    assert_eq(privs[0].1.len(), 32);
+}
+
+@test
+fn test_dhe_pool_multi_group_x25519_and_secp256r1() {
+    let mut pool = LocalDhePool.new();
+    assert(pool.take(NamedGroup.X25519).is_ok());
+    assert(pool.take(NamedGroup.Secp256r1).is_ok());
+    assert(pool.take(NamedGroup.X448) is Result.Err(TlsError.IllegalParameter));
+
+    let groups: List<NamedGroup> = [NamedGroup.X25519, NamedGroup.Secp256r1];
+    let (shares, privs) = generate_client_keyshares(&mut pool as &mut dyn DhePool, &groups).unwrap();
+    assert_eq(shares.len(), 2);
+    assert_eq(privs.len(), 2);
+
+    assert_eq(privs[0].0.to_u16(), NamedGroup.X25519.to_u16());
+    assert_eq(privs[0].1.len(), 32);
+    assert_eq(privs[1].0.to_u16(), NamedGroup.Secp256r1.to_u16());
+    assert_eq(privs[1].1.len(), 32);
+}
+
+@test
+fn test_dhe_pool_rejects_duplicates_unsupported_and_supports_custom_pool() {
+    let mut pool = LocalDhePool.new();
+
+    // Duplicate offered groups violate RFC 8446 §4.2.8.
+    let dup: List<NamedGroup> = [NamedGroup.X25519, NamedGroup.X25519];
+    assert(generate_client_keyshares(&mut pool as &mut dyn DhePool, &dup) is Result.Err(TlsError.IllegalParameter));
+
+    // Unsupported named group fails with IllegalParameter.
+    let unsupported: List<NamedGroup> = [NamedGroup.X448];
+    assert(generate_client_keyshares(&mut pool as &mut dyn DhePool, &unsupported) is Result.Err(TlsError.IllegalParameter));
+
+    // Custom deterministic DhePool produces identical clamped private keys for identical seeds.
+    let mut p1 = FixedX25519Pool { seed: 0x3C_u8 };
+    let mut p2 = FixedX25519Pool { seed: 0x3C_u8 };
+    let gs: List<NamedGroup> = [NamedGroup.X25519];
+    let (s1, k1) = generate_client_keyshares(&mut p1 as &mut dyn DhePool, &gs).unwrap();
+    let (s2, k2) = generate_client_keyshares(&mut p2 as &mut dyn DhePool, &gs).unwrap();
+    assert_eq(s1.len(), 1);
+    assert_eq(s2.len(), 1);
+    assert_eq(k1[0].1.len(), 32);
+    assert_eq(k1[0].1[0], k2[0].1[0]);
+    assert_eq(k1[0].1[31], k2[0].1[31]);
 }

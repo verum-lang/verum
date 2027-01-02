@@ -6,8 +6,14 @@
 // =============================================================================
 
 mount core.prelude.*;
+mount core.net.addr.{Ipv4Addr, SocketAddr};
 mount core.net.quic.frame.QuicFrame;
-mount core.net.quic.connection_sm.path_control.on_path_challenge;
+mount core.net.quic.path.{PathManager, QuicPath, TimerOutcome};
+mount core.net.quic.connection_sm.path_control.{
+    PathUpdate, on_inbound_bytes, on_outbound_bytes,
+    on_path_challenge, on_path_response, gate_outbound, on_timer,
+};
+mount core.time.instant.Instant;
 
 @test
 fn test_path_challenge_emits_matching_path_response() {
@@ -18,9 +24,61 @@ fn test_path_challenge_emits_matching_path_response() {
     let frame = on_path_challenge(&challenge);
     match frame {
         QuicFrame.PathResponse(echo) => {
-            assert_eq(echo[0], 0x10_u8);
-            assert_eq(echo[7], 0x80_u8);
+            let mut i: Int = 0;
+            while i < 8 {
+                assert_eq(echo[i], challenge[i]);
+                i = i + 1;
+            }
         }
         _ => panic("expected QuicFrame.PathResponse"),
     }
+}
+
+@test
+fn test_path_control_anti_amplification_budget_and_outbound_gate() {
+    let local = SocketAddr.new_v4(Ipv4Addr.new(127, 0, 0, 1), 4433);
+    let remote = SocketAddr.new_v4(Ipv4Addr.new(192, 0, 2, 10), 50000);
+    // Server-side path starts Unvalidated (RFC 9000 §21.1.1.3 3x limit).
+    let mut pm = PathManager.new(QuicPath.new(local, remote, false));
+    assert_eq(gate_outbound(pm.active(), 1200_u64), 0_u64);
+
+    // Receiving 1200 bytes unlocks 3600 bytes of outbound budget.
+    on_inbound_bytes(&mut pm, 1200_u64);
+    assert_eq(gate_outbound(pm.active(), 5000_u64), 3600_u64);
+    assert_eq(gate_outbound(pm.active(), 1000_u64), 1000_u64);
+
+    // Sending 2000 bytes leaves 1600 bytes remaining.
+    on_outbound_bytes(&mut pm, 2000_u64);
+    assert_eq(gate_outbound(pm.active(), 5000_u64), 1600_u64);
+}
+
+@test
+fn test_path_control_validation_standby_promotion_and_timer() {
+    let local1 = SocketAddr.new_v4(Ipv4Addr.new(127, 0, 0, 1), 4433);
+    let local2 = SocketAddr.new_v4(Ipv4Addr.new(127, 0, 0, 1), 4433);
+    let remote1 = SocketAddr.new_v4(Ipv4Addr.new(192, 0, 2, 10), 50000);
+    let remote2 = SocketAddr.new_v4(Ipv4Addr.new(192, 0, 2, 20), 50001);
+    let now = Instant.now();
+
+    let mut pm = PathManager.new(QuicPath.new(local1, remote1, false));
+    let ch1 = pm.active_mut().begin_validation(now.clone());
+
+    // Wrong challenge bytes yield NoChange; fresh timer tick yields NoAction.
+    let mut wrong = ch1;
+    wrong[0] = wrong[0] ^ 0xFF_u8;
+    assert(on_path_response(&mut pm, &wrong, now.clone()) is PathUpdate.NoChange);
+    assert(on_timer(&mut pm, now.clone()) is TimerOutcome.NoAction);
+
+    // Matching active challenge validates the active path.
+    assert(on_path_response(&mut pm, &ch1, now.clone()) is PathUpdate.ActiveValidated);
+    assert(pm.active().is_validated());
+
+    // Migration: register standby remote2, validate it, and observe promotion retiring remote1.
+    pm.on_new_remote(local2, remote2);
+    let ch2 = match pm.standby_mut() {
+        Maybe.Some(st) => st.begin_validation(now.clone()),
+        Maybe.None => panic("expected standby path after on_new_remote"),
+    };
+    assert(on_path_response(&mut pm, &ch2, now) is PathUpdate.StandbyPromoted { .. });
+    assert(pm.active().is_validated());
 }

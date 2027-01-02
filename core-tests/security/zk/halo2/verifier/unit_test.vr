@@ -23,3 +23,26 @@ fn test_halo2_verifier_error_variants_and_display() {
     assert(!f"{e4}".is_empty());
     assert(!f"{e5}".is_empty());
 }
+
+@test
+fn test_halo2_verifier_error_messages_debug_and_disjointness() {
+    let e1 = VerifierError.PublicInputArity { expected: 5, got: 3 };
+    let e2 = VerifierError.MalformedProof("bad header".to_text());
+    let e3 = VerifierError.MalformedPublicInput(7);
+    let e4 = VerifierError.VerificationFailed;
+    let e5 = VerifierError.SrsMismatch;
+    let e6 = VerifierError.BackendError("pairing fail".to_text());
+
+    assert(f"{e1}".contains("expected=5") && f"{e1}".contains("got=3"));
+    assert(f"{e2}".contains("bad header"));
+    assert(f"{e3}".contains("#7"));
+    assert(f"{e4}".contains("verification failed"));
+    assert(f"{e5}".contains("SRS hash mismatch"));
+    assert(f"{e6}".contains("pairing fail"));
+    assert_eq(f"{e4:?}", f"{e4}");
+    assert_eq(f"{e5:?}", f"{e5}");
+
+    assert(!(e4 is VerifierError.SrsMismatch));
+    assert(!(e5 is VerifierError.VerificationFailed));
+    assert(!(e2 is VerifierError.BackendError(_)));
+}
