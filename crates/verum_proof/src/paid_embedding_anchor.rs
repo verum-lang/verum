@@ -4,6 +4,7 @@
 use crate::{
     paid_embedding::{Image, Witness},
     paid_embedding_extension as ext,
+    paid_embedding_relation::Prepared,
     paid_embedding_slots::Submission,
 };
 
@@ -88,6 +89,7 @@ impl Approval<'_> {
 pub(crate) struct Replay<'a> {
     extension: ext::Approval<'a>,
     item: Submission<'a>,
+    prepared: Option<&'a Prepared<'a>>,
     shared: bool,
     checked: Option<ext::Checked>,
 }
@@ -97,9 +99,18 @@ impl<'a> Replay<'a> {
         Self {
             extension,
             item,
+            prepared: None,
             shared,
             checked: None,
         }
+    }
+
+    pub(crate) fn admitted(
+        extension: ext::Approval<'a>,
+        item: Submission<'a>,
+        prepared: Option<&'a Prepared<'a>>,
+    ) -> Self {
+        Self { prepared, ..Self::new(extension, item, false) }
     }
 
     pub(crate) fn inputs(&self) -> (ext::Approval<'a>, Submission<'a>) {
@@ -108,7 +119,7 @@ impl<'a> Replay<'a> {
 
     fn extension(&mut self, pin: [u8; 32]) -> Result<ext::Checked, ext::Error> {
         if !self.shared {
-            return ext::verify(pin, self.extension, self.item);
+            return ext::verify_in(pin, self.extension, self.item, self.prepared);
         }
         let result = match &mut self.checked {
             Some(result) => result,

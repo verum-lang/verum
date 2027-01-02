@@ -5,6 +5,32 @@ use verum_proof::paid_embedding_stable_rule as rule;
 mod receipt;
 
 #[test]
+fn an_admitted_matrix_preserves_the_exact_receipt_and_requires_both_paths() {
+    with_stable_lesson(|entries, original, item, e| {
+        let pins = [equal::pin(entries[1].proof.lessons.pin)];
+        let roster = registry(&pins);
+        let root = roster.pin().unwrap();
+        let g = goal(original);
+        let lp = approve(root, g);
+        let pin = rule::pin(lp);
+        let proof = proof_for(lp, g, e.joint);
+        let log = r::Evidence { pin, ..e.ledger };
+        let admit = || rule::freeze(root, pin, roster, &entries[1..], g).unwrap();
+        let before = admit().verify_with_receipt(item, proof, log).unwrap();
+        let prepared = verum_proof::paid_embedding_relation::prepare(
+            [item.plan.left, item.plan.right], item.scopes,
+        ).unwrap();
+        let mut bound = Submission { plan: prepared.plan(), ..item };
+        let replay = || admit().with_prepared(&prepared);
+        let after = replay().verify_with_receipt(bound, proof, log).unwrap();
+        assert_eq!(after.as_bytes(), before.as_bytes());
+        bound.evidence.latest = Witness::Missing;
+        let why = admit().verify(bound, proof, log).unwrap_err();
+        assert_eq!(replay().verify(bound, proof, log).unwrap_err(), why);
+    });
+}
+
+#[test]
 fn check_both_absolute_slots_and_the_full_copy_ledger() {
     with_stable_lesson(|entries, original, item, e| {
         let pins = [equal::pin(entries[1].proof.lessons.pin)];

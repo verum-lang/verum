@@ -63,7 +63,9 @@ fn run(args: &[OsString], version: &Value, out: &mut Value) -> Result<()> {
         bound.with_packet(mode, &raw, |item, packet| {
             let checked = match packet {
                 Evidence::Joint(complete) => {
-                    match joint::verify(jp, prior, input.selection, input.prior, item, complete) {
+                    match joint::verify_with(
+                        jp, prior, input.selection, input.prior, item, complete, Some(input.prepared),
+                    ) {
                         Ok(got) => {
                             out["outcome"] = json!("checked_joint");
                             out["coverage"] = json!(got.coverage.map(|v| match v {

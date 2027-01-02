@@ -197,11 +197,25 @@ pub fn verify(
     item: Submission<'_>,
     evidence: Evidence<'_>,
 ) -> Result<Checked, Error> {
+    verify_with(approved, prior, selection, extension, item, evidence, None)
+}
+
+/// Allow reuse of a derived matrix from this admission. A foreign matrix
+/// cannot authorize a submission. All external file and path checks remain.
+pub fn verify_with(
+    approved: [u8; 32],
+    prior: facts::Approval<'_>,
+    selection: anchor::Approval<'_>,
+    extension: ext::Approval<'_>,
+    item: Submission<'_>,
+    evidence: Evidence<'_>,
+    prepared: Option<&crate::paid_embedding_relation::Prepared<'_>>,
+) -> Result<Checked, Error> {
     verify_in(
         approved,
         prior,
         selection,
-        &mut anchor::Replay::new(extension, item, false),
+        &mut anchor::Replay::admitted(extension, item, prepared),
         evidence,
     )
 }

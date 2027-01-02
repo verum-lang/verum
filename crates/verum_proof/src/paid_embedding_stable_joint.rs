@@ -54,6 +54,7 @@ pub struct Frozen<'a> {
     approved: [u8; 32],
     joint: [u8; 32],
     goal: Goal<'a>,
+    pub(crate) prepared: Option<&'a crate::paid_embedding_relation::Prepared<'a>>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -134,6 +135,7 @@ pub(crate) fn freeze_bound<'a>(
         approved,
         joint: jp,
         goal,
+        prepared: None,
     })
 }
 
@@ -150,13 +152,14 @@ impl<'a> Frozen<'a> {
         // A single anchor and path. joint::verify includes facts::verify_in,
         // which already checks both the entire anchor and the ASCII class
         // separation required by stable::Frozen::verify on this submission.
-        let checked = joint::verify(
+        let checked = joint::verify_with(
             self.joint,
             goal.facts,
             goal.selection,
             goal.extension,
             item,
             proof.joint,
+            self.prepared,
         )
         .map_err(Error::Joint)?;
         let mentions = checked.facts.pivot_mentions;

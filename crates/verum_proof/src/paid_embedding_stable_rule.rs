@@ -86,6 +86,15 @@ pub fn freeze<'a>(
     })
 }
 
+impl<'a> Frozen<'a> {
+    /// Reuse the matrix only if the submitted axes, scopes and cells match.
+    /// The external approval and the rule ledger remain independent.
+    pub fn with_prepared(mut self, prepared: &'a crate::paid_embedding_relation::Prepared<'a>) -> Self {
+        self.joint.prepared = Some(prepared);
+        self
+    }
+}
+
 impl Frozen<'_> {
     /// The ledger pin is the independent rule approval, not the embedded
     /// anchor or joint pin. Use windows 2 then 3 and every physical record.

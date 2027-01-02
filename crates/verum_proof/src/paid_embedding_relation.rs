@@ -97,15 +97,61 @@ pub fn derive(
     axes: [path::Sequence<'_>; 2],
     scopes: [scope::Scope<'_>; 2],
 ) -> Result<Relation, Error> {
+    Ok(prepare(axes, scopes)?.relation)
+}
+
+/// A per-admission immutable matrix. No submitted cells, slot or path
+/// can construct this object. It supplies no evidence of an embedding.
+pub struct Prepared<'a> {
+    axes: [path::Sequence<'a>; 2],
+    scopes: [scope::Scope<'a>; 2],
+    relation: Relation,
+    groups: Matrix,
+}
+
+pub fn prepare<'a>(
+    axes: [path::Sequence<'a>; 2],
+    scopes: [scope::Scope<'a>; 2],
+) -> Result<Prepared<'a>, Error> {
     bounds(axes, scopes)?;
-    let axes = path::Axis::for_relation(axes).map_err(Error::Plan)?;
-    let cells: Box<[_]> = matrix(&axes, scopes)?.cells().collect();
-    let root = path::plan_pin(&axes, &cells, true).map_err(Error::Plan)?;
-    Ok(Relation {
-        root,
-        columns: axes[1].words().len(),
-        cells,
+    let parsed = path::Axis::for_relation(axes).map_err(Error::Plan)?;
+    let groups = matrix(&parsed, scopes)?;
+    let cells: Box<[_]> = groups.cells().collect();
+    let root = path::plan_pin(&parsed, &cells, true).map_err(Error::Plan)?;
+    Ok(Prepared {
+        axes,
+        scopes,
+        relation: Relation { root, columns: parsed[1].words().len(), cells },
+        groups,
     })
+}
+
+impl Prepared<'_> {
+    pub fn relation(&self) -> &Relation {
+        &self.relation
+    }
+
+    pub fn plan(&self) -> path::Plan<'_> {
+        path::Plan {
+            left: self.axes[0],
+            right: self.axes[1],
+            relation: &self.relation.cells,
+            closed: true,
+        }
+    }
+
+    // Borrow identity includes slice lengths. A copy at another address is
+    // harmless: it takes the ordinary full check. ROOT alone omits the masks.
+    fn same_inputs(&self, plan: path::Plan<'_>, scopes: [scope::Scope<'_>; 2]) -> bool {
+        plan.closed
+            && std::ptr::eq(plan.relation, self.relation.cells.as_ref())
+            && self.axes.iter().zip([plan.left, plan.right]).all(|(a, b)| {
+                a.owner == b.owner && a.text == b.text
+            })
+            && self.scopes.iter().zip(scopes).all(|(a, b)| {
+                b.closed && std::ptr::eq(a.mask, b.mask) && std::ptr::eq(a.counts, b.counts)
+            })
+    }
 }
 
 fn bounds(axes: [path::Sequence<'_>; 2], scopes: [scope::Scope<'_>; 2]) -> Result<(), Error> {
@@ -162,17 +208,27 @@ pub fn check(
     plan: path::Plan<'_>,
     scopes: [scope::Scope<'_>; 2],
 ) -> Result<(), Error> {
-    checked_input(slot, plan, scopes).map(|_| ())
+    with_checked(slot, plan, scopes, None, |_, _| ())
 }
 
-pub(crate) fn checked_input<'a>(
+pub(crate) fn with_checked<T>(
     slot: Slot<'_>,
-    plan: path::Plan<'a>,
+    plan: path::Plan<'_>,
     scopes: [scope::Scope<'_>; 2],
-) -> Result<(path::Input<'a>, Matrix), Error> {
+    prepared: Option<&Prepared<'_>>,
+    accept: impl FnOnce(path::Input<'_>, &Matrix) -> T,
+) -> Result<T, Error> {
     let input = plan.input().map_err(Error::Plan)?;
     bounds([plan.left, plan.right], scopes)?;
-    let expected = matrix(input.axes(), scopes)?;
+    let reused = prepared.filter(|p| p.same_inputs(plan, scopes));
+    let local;
+    let expected = match reused {
+        Some(p) => &p.groups,
+        None => {
+            local = matrix(input.axes(), scopes)?;
+            &local
+        }
+    };
     for (side, scope) in scopes.iter().enumerate() {
         if slot.masks[side] != scope.mask {
             return Err(Error::Mask(side));
@@ -180,6 +236,9 @@ pub(crate) fn checked_input<'a>(
     }
     if input.pin() != slot.root {
         return Err(Error::Plan(path::Failure::Approval));
+    }
+    if reused.is_some() {
+        return Ok(accept(input, expected));
     }
     // plan.input() checked the product and rejected Unknown. Compare every
     // coordinate, including unvisited cells. Keep the first row-major error.
@@ -197,5 +256,5 @@ pub(crate) fn checked_input<'a>(
     if let Some(error) = mismatch {
         return Err(error);
     }
-    Ok((input, expected))
+    Ok(accept(input, expected))
 }

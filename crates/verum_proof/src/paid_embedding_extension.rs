@@ -108,13 +108,33 @@ pub fn verify(
     prior: Approval<'_>,
     item: slots::Submission<'_>,
 ) -> Result<Checked, Error> {
+    verify_in(pin, prior, item, None)
+}
+
+pub(crate) fn verify_in(
+    pin: [u8; 32],
+    prior: Approval<'_>,
+    item: slots::Submission<'_>,
+    prepared: Option<&relation::Prepared<'_>>,
+) -> Result<Checked, Error> {
     if prior.pin()? != pin {
         return Err(Error::Approval);
     }
     // A single closed slot (pin() checked its mask limits). The derived
     // relation already checked both scopes on this exact immutable input.
-    let (input, groups) =
-        relation::checked_input(prior.slot, item.plan, item.scopes).map_err(Error::Relation)?;
+    relation::with_checked(prior.slot, item.plan, item.scopes, prepared, |input, groups| {
+        replay(pin, prior, item, input, groups)
+    })
+    .map_err(Error::Relation)?
+}
+
+fn replay(
+    pin: [u8; 32],
+    prior: Approval<'_>,
+    item: slots::Submission<'_>,
+    input: path::Input<'_>,
+    groups: &relation::Matrix,
+) -> Result<Checked, Error> {
     let mut bytes = crate::admission::MAX_BYTES;
     slots::check_files(0, &prior.slot, &item, &mut bytes).map_err(Error::Replay)?;
     let checked = path::replay(&input, prior.slot.root, item.evidence, prior.slot.budget)
@@ -148,7 +168,7 @@ pub fn verify(
             return Err(Error::Address(i));
         }
         let (a, b) = (groups.left_group(i), groups.right_group(j));
-        // i < left.len() <= WIDTH == 128, established by checked_input.
+        // i < left.len() <= WIDTH == 128, established by with_checked.
         first_left[a] = first_left[a].min(i as u8);
         first_right[b] = first_right[b].min(i as u8);
     }

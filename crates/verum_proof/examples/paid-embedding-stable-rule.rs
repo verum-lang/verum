@@ -139,7 +139,7 @@ fn run(args: &[OsString], version: &Value, out: &mut Value) -> Result<()> {
             facts: bound.prior,
         };
         let frozen = match rule::freeze(a.registered, approved, a.registry, a.entries, goal) {
-            Ok(v) => v,
+            Ok(v) => v.with_prepared(a.input.prepared),
             Err(e) => {
                 reject(out, e);
                 return Ok(());

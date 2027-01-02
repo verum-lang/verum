@@ -45,6 +45,117 @@ fn replay(
 }
 
 #[test]
+fn a_prepared_matrix_preserves_the_first_refusal_on_every_input_boundary() {
+    use super::{Submission, Witness, anchor, ext, path};
+    use verum_proof::{
+        paid_embedding_relation as rel, paid_embedding_scope as scope,
+        paid_embedding_slots::Failure as SlotError,
+    };
+
+    let (prior, a, x, original) = fixture();
+    let axes = [original.plan.left, original.plan.right];
+    let matrix = rel::prepare(axes, original.scopes).unwrap();
+    let item = Submission { plan: matrix.plan(), ..original };
+    let facts = proof(prior, &ALL);
+    let pin = joint::pin(facts.pin);
+    let proof = joint::Evidence { pin, closed: true, facts, rows: &[LEFT, RIGHT] };
+    let check = |item: Submission<'_>| {
+        let slow = joint::verify(pin, prior, a, x, item, proof);
+        let fast = joint::verify_with(pin, prior, a, x, item, proof, Some(&matrix));
+        assert_eq!(fast, slow);
+        fast
+    };
+    let extension = |err| Error::Facts(facts::Error::Anchor(anchor::Error::Extension(err)));
+    let relation = |err| extension(ext::Error::Relation(err));
+    let expected = check(item).unwrap();
+    assert_eq!(expected.coverage, [Covered(1); 2]);
+    assert_eq!(check(original).unwrap(), expected); // equal cells in a separate allocation
+
+    // Prefixes share the first element with the admitted slice. Length is
+    // part of borrow identity, even when the header and all pins are intact.
+    let mut bad = item;
+    bad.scopes[1].counts = &item.scopes[1].counts[..3];
+    assert_eq!(check(bad), Err(relation(rel::Error::Scope(scope::Error::Inventory(1)))));
+    let mut bad = item;
+    bad.scopes[1].mask = &item.scopes[1].mask[..3];
+    assert_eq!(
+        check(bad),
+        Err(relation(rel::Error::Scope(scope::Error::Multiplicity { side: 1, group: 3 })))
+    );
+    let mut bad = item;
+    bad.plan.relation = &item.plan.relation[..14];
+    assert_eq!(check(bad), Err(relation(rel::Error::Plan(path::Failure::Incomplete))));
+
+    let mut bad = item;
+    bad.scopes[0].mask = &[2];
+    bad.scope_bytes = b"foreign";
+    assert_eq!(
+        check(bad),
+        Err(relation(rel::Error::Scope(scope::Error::Multiplicity { side: 0, group: 1 })))
+    );
+    let mut bad = item;
+    bad.plan.right.text = "Who tags red red hat?";
+    assert_eq!(check(bad), Err(relation(rel::Error::Scope(scope::Error::Inventory(1)))));
+    let mut bad = item;
+    bad.plan.left.owner = "foreign";
+    assert_eq!(check(bad), Err(relation(rel::Error::Plan(path::Failure::Approval))));
+    let mut bad = item;
+    bad.scopes[1].closed = false;
+    bad.evidence.latest = Witness::Missing;
+    assert_eq!(check(bad), Err(relation(rel::Error::Plan(path::Failure::Incomplete))));
+    bad.plan.closed = false;
+    assert_eq!(check(bad), Err(relation(rel::Error::Plan(path::Failure::Incomplete))));
+    let mut bad = item;
+    bad.evidence.latest = Witness::Missing;
+    assert_eq!(
+        check(bad),
+        Err(extension(ext::Error::Replay(SlotError::Replay(0, path::Failure::Incomplete))))
+    );
+    bad.plan_bytes = b"foreign";
+    assert_eq!(check(bad), Err(extension(ext::Error::Replay(SlotError::PlanPin(0)))));
+}
+
+#[test]
+fn matrix_reuse_cannot_promote_reapproved_masks_or_an_unvisited_cell() {
+    use super::{A, F, Submission, anchor, ext};
+    use verum_proof::paid_embedding_relation as rel;
+
+    let (prior, a, x, original) = fixture();
+    let matrix = rel::prepare([original.plan.left, original.plan.right], original.scopes).unwrap();
+    let item = Submission { plan: matrix.plan(), ..original };
+    let reject = |item: Submission<'_>, x: ext::Approval<'_>, why| {
+        let a = anchor::Approval { extension_pin: x.pin().unwrap(), ..a };
+        let prior = facts::Approval { anchor_pin: a.pin().unwrap(), ..prior };
+        let facts = proof(prior, &ALL);
+        let pin = joint::pin(facts.pin);
+        let proof = joint::Evidence { pin, closed: true, facts, rows: &[LEFT, RIGHT] };
+        let expected = Err(Error::Facts(facts::Error::Anchor(anchor::Error::Extension(
+            ext::Error::Relation(why),
+        ))));
+        assert_eq!(joint::verify(pin, prior, a, x, item, proof), expected);
+        assert_eq!(joint::verify_with(pin, prior, a, x, item, proof, Some(&matrix)), expected);
+    };
+
+    // Selecting Who on both sides leaves the entire matrix and ROOT unchanged.
+    // The submitted scopes, however, still omit Who. Check the slot before files.
+    let mut other = x;
+    other.slot.masks = [&[0, 1, 2], &[0, 1, 2, 3, 4]];
+    other.projected = &[0, 1, 4];
+    reject(item, other, rel::Error::Mask(0));
+
+    // Neither greedy walk probes tags -> lid. Rebind the whole approval chain.
+    let mut cells = Box::<[_]>::from(item.plan.relation);
+    assert_eq!(cells[9], F);
+    cells[9] = A;
+    let mut changed = item;
+    changed.plan.relation = &cells;
+    let mut other = x;
+    other.slot.root = changed.plan.pin().unwrap();
+    changed.evidence.pin = other.slot.root;
+    reject(changed, other, rel::Error::Pair { left: 1, right: 4, expected: F });
+}
+
+#[test]
 fn equal_mentions_cannot_be_spent_twice_or_swapped() {
     let (prior, _, _, _) = fixture();
     let check = |right: Row<'_>| replay(prior, &ALL, &[LEFT, right]);

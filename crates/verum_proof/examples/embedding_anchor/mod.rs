@@ -343,6 +343,7 @@ pub(super) struct Admission<'a> {
     pub pin: [u8; 32],
     pub hp: &'a str,
     pub plan: path::Plan<'a>,
+    pub prepared: &'a relation::Prepared<'a>,
     plan_bytes: &'a [u8],
     scope_bytes: &'a [u8],
     scopes: [scope::Scope<'a>; 2],
@@ -394,13 +395,14 @@ pub(super) fn with_registration(
             closed: true,
         },
     ];
-    let r = match relation::derive(axes, scopes) {
+    let prepared = match relation::prepare(axes, scopes) {
         Ok(r) => r,
         Err(e) => {
             fail(out, Error::Relation(e));
             return Ok(());
         }
     };
+    let r = prepared.relation();
     let slot = slots::Slot {
         id: p.id,
         ppin: hash(pp)?,
@@ -474,12 +476,7 @@ pub(super) fn with_registration(
             return Ok(());
         }
     }
-    let plan = path::Plan {
-        left: axes[0],
-        right: axes[1],
-        closed: true,
-        relation: &r.cells,
-    };
+    let plan = prepared.plan();
 
     finish(
         Admission {
@@ -488,6 +485,7 @@ pub(super) fn with_registration(
             pin,
             hp,
             plan,
+            prepared: &prepared,
             plan_bytes: &plan_bytes,
             scope_bytes: &scope_bytes,
             scopes,
