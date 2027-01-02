@@ -19,7 +19,7 @@ fn frame() -> InterpreterState {
 }
 
 fn call(state: &mut InterpreterState, value: Value, steps: u64) -> (u32, JitRuntimeContext) {
-    let mut ctx = JitRuntimeContext::new(state, 0, &mut [], &[], steps, 0, true, None);
+    let mut ctx = JitRuntimeContext::new(state, 0, &[], &[], &mut [], &[], steps, 0, true, None);
     ctx.out_value = SENTINEL;
     let meta = pack_pc_meta(u16::from(TEXT_OP_CLONE), PC);
     // SAFETY: the context has exclusive access to the live state for this call.
@@ -150,7 +150,7 @@ fn text_queries_read_inline_operands_without_overwriting_cached_heap_bytes() {
     let heap_text = "猫xy猫";
     let record = Value::from_ptr(state.heap.alloc_text(heap_text.as_bytes()).unwrap().as_ptr());
     let before = state.heap.stats().total_allocs;
-    let mut ctx = JitRuntimeContext::new(&mut state, 0, &mut [], &[], 1, 0, true, None);
+    let mut ctx = JitRuntimeContext::new(&mut state, 0, &[], &[], &mut [], &[], 1, 0, true, None);
     let inputs = ["", "x", "xy", "猫", "猫x", "猫xy", "猫猫", heap_text];
     let encode = |s: &str| Value::from_small_string(s).unwrap_or(record).to_bits() as i64;
     for a in inputs.into_iter().rev() {
@@ -183,7 +183,7 @@ fn inline_queries_preserve_raw_nul_gaps_and_partial_utf8_bytes() {
     use crate::value::nanbox::NAN_SMALL_STRING_HEADER;
 
     let mut state = frame();
-    let mut ctx = JitRuntimeContext::new(&mut state, 0, &mut [], &[], 1, 0, true, None);
+    let mut ctx = JitRuntimeContext::new(&mut state, 0, &[], &[], &mut [], &[], 1, 0, true, None);
     // Build the expected slices independently, without as_small_string or a
     // UTF-8 renderer. Only trailing padding disappears on an inline read.
     let payloads: [&[u8]; 10] = [

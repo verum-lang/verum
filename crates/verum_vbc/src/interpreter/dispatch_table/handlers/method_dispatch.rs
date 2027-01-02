@@ -12511,7 +12511,7 @@ pub(super) fn make_result_variant(
 /// for `MakeVariantTyped`, so values produced here are bit-equivalent
 /// to those from the canonical opcode path.
 #[inline]
-pub(super) fn alloc_variant_with_payload(
+pub(crate) fn alloc_variant_with_payload(
     state: &mut InterpreterState,
     parent_type_id: TypeId,
     tag: u32,
@@ -12553,7 +12553,7 @@ fn try_alloc_variant_with_payload(
 /// instead of the synthetic 0x8000+tag form is what enables correct
 /// Display rendering through type-id-scoped descriptor walk.
 #[inline]
-pub(super) fn alloc_unit_variant(
+pub(crate) fn alloc_unit_variant(
     state: &mut InterpreterState,
     parent_type_id: TypeId,
     tag: u32,

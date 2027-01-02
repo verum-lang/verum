@@ -585,6 +585,38 @@ impl CompiledEntry {
             && !self.view_params.iter().any(|vp| vp.writable)
     }
 
+    /// True iff this compiled entry is a 1-arg `TaggedValue -> TaggedValue`
+    /// native function eligible for invocation through `jit_rt_call_native_tagged`
+    /// (with isolated guest frame & exception handler unwind).
+    #[inline]
+    pub(super) fn can_link_bridged_tagged(&self) -> bool {
+        self.returns_tagged_value
+            && !self.returns_unit
+            && self.view_params.is_empty()
+            && self.param_reps.as_slice() == [ValueRep::TaggedValue]
+            && self.frame_reg_count <= verify::MAX_JIT_REGISTERS
+    }
+
+    #[inline]
+    pub(super) fn frame_reg_count(&self) -> u16 {
+        self.frame_reg_count
+    }
+
+    #[inline]
+    pub(super) fn nested_frames(&self) -> u8 {
+        self.nested_frames
+    }
+
+    #[inline]
+    pub(super) fn nested_registers(&self) -> u32 {
+        self.nested_registers
+    }
+
+    #[inline]
+    pub(super) fn max_segment_steps(&self) -> u64 {
+        self.max_segment_steps
+    }
+
     #[inline]
     pub fn entry_ptr(&self) -> usize {
         self.entry_ptr
@@ -1019,6 +1051,8 @@ pub struct CompiledOsrLoop {
     resumes: OsrResumes,
     joined_exits: u16,
     has_runtime_ops: bool,
+    has_inline_ref_deref: bool,
+    direct_methods: List<runtime_bridge::DirectMethodEntry>,
 }
 
 impl CompiledOsrLoop {
@@ -1096,7 +1130,7 @@ impl OsrGroup {
 /// Each function owns exactly one routing decision. A native entry and an
 /// OSR group cannot coexist: after a full-function deopt we resume in Tier 0.
 /// Only functions with executable loops index the image's dense group list.
-enum JitSlot {
+pub(crate) enum JitSlot {
     Unseen,
     Compiling,
     Compiled(Box<CompiledEntry>),
@@ -1386,7 +1420,7 @@ impl JitCache {
                 {
                     return CalleeResolution::InlineLeaf(leaf);
                 }
-                match self.compile_callee(module, callee_id, 1) {
+                match self.compile_callee_for_osr(module, callee_id, 1) {
                     CalleeResolution::Native(nc) => CalleeResolution::Native(nc),
                     _ => CalleeResolution::Unavailable,
                 }
@@ -1433,6 +1467,11 @@ impl JitCache {
         module: &VbcModule,
         slots: &[JitSlot],
     ) -> Option<PreparedOsrLoop> {
+        if metered
+            && (osr.region.has_inline_ref_deref || !osr.region.direct_methods.is_empty())
+        {
+            return None;
+        }
         if !verify::expand_inline_leaves(&mut osr.region) {
             return None;
         }
@@ -1472,6 +1511,8 @@ impl JitCache {
             resumes,
             joined_exits: 0,
             has_runtime_ops: osr.region.has_runtime_ops,
+            has_inline_ref_deref: osr.region.has_inline_ref_deref,
+            direct_methods: osr.region.direct_methods,
         }
     }
 
@@ -1677,6 +1718,8 @@ impl JitCache {
                 CalleeResolution::Native(VerifiedNativeCall {
                     entry_ptr: entry.entry_ptr(),
                     fast_entry_ptr: entry.fast_entry_ptr(),
+                    callee_func_id: callee_id,
+                    callee_is_bridged_tagged: false,
                     callee_reg_count: entry.register_count(),
                     callee_return_kind: entry.return_slot_kind(),
                     callee_has_backedge: entry.has_backedge(),
@@ -1684,6 +1727,69 @@ impl JitCache {
                     callee_view_params,
                     callee_view_count: entry.view_params.len() as u8,
                 })
+            }
+            _ => CalleeResolution::Unavailable,
+        }
+    }
+
+    fn compile_callee_for_osr(
+        &mut self,
+        module: &VbcModule,
+        callee_id: FunctionId,
+        depth: usize,
+    ) -> CalleeResolution {
+        if depth > MAX_CALLEE_COMPILE_DEPTH {
+            return CalleeResolution::DepthExceeded;
+        }
+        let idx = callee_id.0 as usize;
+        if idx >= self.verified_functions {
+            return CalleeResolution::Unavailable;
+        }
+        if matches!(self.slots[idx], JitSlot::Unseen) {
+            match self.compile_slot(module, callee_id, depth) {
+                CompileSlotOutcome::Compiled => {}
+                CompileSlotOutcome::DepthExceeded => return CalleeResolution::DepthExceeded,
+                CompileSlotOutcome::Rejected => return CalleeResolution::Unavailable,
+            }
+        }
+        match &self.slots[idx] {
+            JitSlot::Compiled(entry) => {
+                if usize::from(entry.nested_frames) > MAX_CALLEE_COMPILE_DEPTH - depth {
+                    return CalleeResolution::DepthExceeded;
+                }
+                if entry.can_link_read_only() {
+                    let mut callee_view_params = [None; MAX_JIT_VIEWS];
+                    for (i, &vp) in entry.view_params.iter().enumerate() {
+                        callee_view_params[i] = Some(vp);
+                    }
+                    CalleeResolution::Native(VerifiedNativeCall {
+                        entry_ptr: entry.entry_ptr(),
+                        fast_entry_ptr: entry.fast_entry_ptr(),
+                        callee_func_id: callee_id,
+                        callee_is_bridged_tagged: false,
+                        callee_reg_count: entry.register_count(),
+                        callee_return_kind: entry.return_slot_kind(),
+                        callee_has_backedge: entry.has_backedge(),
+                        callee_max_segment_steps: entry.max_segment_steps,
+                        callee_view_params,
+                        callee_view_count: entry.view_params.len() as u8,
+                    })
+                } else if entry.can_link_bridged_tagged() {
+                    CalleeResolution::Native(VerifiedNativeCall {
+                        entry_ptr: entry.entry_ptr(),
+                        fast_entry_ptr: None,
+                        callee_func_id: callee_id,
+                        callee_is_bridged_tagged: true,
+                        callee_reg_count: entry.register_count(),
+                        callee_return_kind: ScalarSlotKind::TaggedValue,
+                        callee_has_backedge: entry.has_backedge(),
+                        callee_max_segment_steps: entry.max_segment_steps,
+                        callee_view_params: [None; MAX_JIT_VIEWS],
+                        callee_view_count: 0,
+                    })
+                } else {
+                    CalleeResolution::Unavailable
+                }
             }
             _ => CalleeResolution::Unavailable,
         }
@@ -2181,6 +2287,11 @@ fn execute_live_frame(
         let Some(entry) = cache.get_or_compile(&state.module, func_id) else {
             return Ok(LiveJitStep::Skipped);
         };
+        let _ = entry;
+        let JitSlot::Compiled(entry) = &cache.slots[func_id.0 as usize] else {
+            return Ok(LiveJitStep::Skipped);
+        };
+        let jit_slots = cache.slots.as_slice();
         // Let Tier 0 report overflow at the actual Call, after any earlier
         // branch or failure. A skipped native entry has made no writes.
         if entry.frame_reg_count > frame_reg_count
@@ -2250,6 +2361,8 @@ fn execute_live_frame(
                 &mut retired,
                 state,
                 reg_base,
+                jit_slots,
+                &[],
                 view_params,
                 before,
                 allowance,
@@ -2348,7 +2461,7 @@ fn unbox_slot_kind(val: Value, kind: ScalarSlotKind) -> Option<i64> {
         ScalarSlotKind::Int => val.try_as_u64_bits().map(|bits| bits as i64),
         ScalarSlotKind::Float => val.is_float().then(|| val.as_f64().to_bits() as i64),
         ScalarSlotKind::Bool => val.is_bool().then(|| i64::from(val.as_bool())),
-        ScalarSlotKind::Unit => val.is_unit().then_some(0),
+        ScalarSlotKind::Unit => val.is_unit().then_some(Value::unit().to_bits() as i64),
         ScalarSlotKind::TaggedValue => Some(val.to_bits() as i64),
         _ => None,
     }
@@ -2413,6 +2526,7 @@ fn defer_bridge_error(
 /// Only runtime-capable entries need a VM context. Keep its large error
 /// slot off both ordinary native paths and collect telemetry exactly once.
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn run_bridged_window(
     entry_ptr: usize,
     buf: &mut [i64],
@@ -2421,6 +2535,8 @@ fn run_bridged_window(
     retired: &mut u64,
     state: &mut InterpreterState,
     reg_base: u32,
+    jit_slots: &[JitSlot],
+    direct_methods: &[runtime_bridge::DirectMethodEntry],
     params: &[VerifiedArrayViewParam],
     before: u64,
     allowance: Option<u64>,
@@ -2431,6 +2547,8 @@ fn run_bridged_window(
     let mut ctx = runtime_bridge::JitRuntimeContext::new(
         state,
         reg_base,
+        jit_slots,
+        direct_methods,
         views,
         params,
         allowance.map_or(u64::MAX, |a| before.saturating_add(a)),
@@ -2491,9 +2609,11 @@ fn run_counted_window(
     #[allow(unused_mut)]
     let mut deopt_pc: u32 = 0;
     let retired_ptr = std::ptr::from_mut(retired);
+    let buf_len = buf.len();
+    let buf_ptr = buf.as_mut_ptr();
     // Derive each pointer exactly once. In particular, do not take a fresh
-    // exclusive reference to the live counter or table after handing their
-    // addresses to the runtime. Both aliases end at the native return.
+    // exclusive reference to the live counter, register buffer, or table after
+    // handing their addresses to the runtime. All aliases end at the native return.
     let (views_ptr, ctx_ptr) = match views {
         NativeViews::Fixed(table) => {
             let ptr = if table.is_empty() {
@@ -2507,6 +2627,12 @@ fn run_counted_window(
         NativeViews::Reader(ctx) => (ctx.table(), std::ptr::from_mut(ctx).cast()),
         NativeViews::Refreshable(ctx) => {
             ctx.retired_ptr = retired_ptr;
+            ctx.regs_ptr = if buf_len == 0 {
+                std::ptr::null_mut()
+            } else {
+                buf_ptr
+            };
+            ctx.regs_len = buf_len;
             (ctx.views, std::ptr::from_mut(ctx).cast::<core::ffi::c_void>())
         }
     };
@@ -2519,7 +2645,7 @@ fn run_counted_window(
         // exits. Output cells are disjoint and views/ctx outlive this call.
         let status = unsafe {
             entry(
-                buf.as_mut_ptr(),
+                buf_ptr,
                 &mut rem_fuel,
                 &mut out_val,
                 &mut deopt_pc,
@@ -2656,10 +2782,16 @@ pub(crate) fn try_execute_live_osr_loop(
         let allowance = live_allowance(state, max_instructions);
         let metered = allowance.is_some();
         cache.select_metering(metered);
-        let Some(loop_entry) = cache.get_or_compile_osr_loop(&state.module, func_id, entry_pc)
-        else {
+        let Some(_) = cache.get_or_compile_osr_loop(&state.module, func_id, entry_pc) else {
             return Ok(LiveJitStep::Skipped);
         };
+        let JitSlot::Loops(group_idx) = cache.slots[func_id.0 as usize] else {
+            return Ok(LiveJitStep::Skipped);
+        };
+        let Some(loop_entry) = cache.loop_groups[group_idx].find(entry_pc) else {
+            return Ok(LiveJitStep::Skipped);
+        };
+        let jit_slots = cache.slots.as_slice();
         let mut room = None;
         let mut has_room = |entry: &CompiledOsrLoop| {
             entry.admit_calls(&mut room, || {
@@ -2677,6 +2809,13 @@ pub(crate) fn try_execute_live_osr_loop(
                 || state.config.typed_copy_limits.max_work == 0
                 || state.current_exception.is_some()
                 || state.has_active_local_borrows())
+        {
+            return Ok(LiveJitStep::Skipped);
+        }
+        if (loop_entry.has_inline_ref_deref || !loop_entry.direct_methods.is_empty())
+            && (state.cbgr_deref_source.is_some()
+                || metered
+                || state.config.count_instructions)
         {
             return Ok(LiveJitStep::Skipped);
         }
@@ -2771,6 +2910,8 @@ pub(crate) fn try_execute_live_osr_loop(
                 &mut retired,
                 state,
                 reg_base,
+                jit_slots,
+                loop_entry.direct_methods.as_slice(),
                 loop_entry.view_params.as_slice(),
                 before,
                 allowance,

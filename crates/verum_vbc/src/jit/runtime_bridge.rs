@@ -29,9 +29,10 @@ use super::{InterpreterError, InterpreterState, JitArrayView};
 use super::verify::{ScalarSlotKind, VerifiedArrayViewParam};
 use crate::instruction::{Opcode, Reg};
 use crate::interpreter::dispatch_table::handlers::{
-    cbgr, exceptions, jit_views, list_storage, text_storage,
+    cbgr, exceptions, jit_views, list_storage, map_probe, method_dispatch, text_storage,
 };
-use crate::module::ConstId;
+use crate::module::{ConstId, FunctionId};
+use crate::types::TypeId;
 use crate::value::Value;
 
 /// Runtime operation succeeded and all live views refreshed cleanly; continue
@@ -169,6 +170,29 @@ impl Default for CachedListSlice {
     }
 }
 
+/// Verified direct stdlib method descriptor attached to a compiled OSR region
+/// (T6999). Indexed by `spec_idx` in `jit_rt_direct_method` so all 4 method
+/// shapes (`Map.get`, `Map.insert`, `Maybe.unwrap_or`, `Maybe.unwrap`) share
+/// the uniform 4-register ABI across AArch64, SysV AMD64, and Win64.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DirectMethodEntry {
+    pub kind: map_probe::DirectMethodKind,
+    pub val_kind: ScalarSlotKind,
+    /// For `MapInsert`, this is the owning `Map` register (`RefLocal.src`),
+    /// NOT the ephemeral `RefLocal.dst`; for other kinds, it is `CallM.receiver`.
+    pub recv_reg: u16,
+    /// First argument register (`key_reg` for `MapGet`/`MapInsert`, `default_reg`
+    /// for `MaybeUnwrapOr`, unused `0` for `MaybeUnwrap`).
+    pub arg0_reg: u16,
+    /// Exact pre-sequence VBC PC (`RefLocal` for `MapInsert`, `SetCallWitness`
+    /// for `MapGet`/`MaybeUnwrapOr`/`MaybeUnwrap`) to resume on pre-effect deopt.
+    pub resume_pc: u32,
+    /// Exact `CallM` VBC PC reported on runtime error.
+    pub call_pc: u32,
+    /// Number of VBC instructions covered by the atomic sequence (2 or 3).
+    pub step_count: u8,
+}
+
 /// Live VM bridge state passed as the 7th parameter to `JitEntryFn`.
 /// Allocated on the Rust caller's stack for the duration of one native window.
 ///
@@ -185,6 +209,12 @@ pub(crate) struct JitRuntimeContext {
     pub has_slow_guards: u8,
     pub state: *mut InterpreterState,
     pub reg_base: u32,
+    pub regs_ptr: *mut i64,
+    pub regs_len: usize,
+    pub jit_slots: *const super::JitSlot,
+    pub jit_slots_len: usize,
+    pub direct_methods: *const DirectMethodEntry,
+    pub direct_methods_len: usize,
     pub views: *mut JitArrayView,
     pub view_params: *const VerifiedArrayViewParam,
     pub view_count: usize,
@@ -231,9 +261,12 @@ const _: () = assert!(CTX_OFF_LIST_DATA % 8 == 0);
 const _: () = assert!(CTX_OFF_LIST_LEN % 8 == 0);
 
 impl JitRuntimeContext {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         state: &mut InterpreterState,
         reg_base: u32,
+        jit_slots: &[super::JitSlot],
+        direct_methods: &[DirectMethodEntry],
         views: &mut [JitArrayView],
         view_params: &[VerifiedArrayViewParam],
         max_instructions: u64,
@@ -257,6 +290,20 @@ impl JitRuntimeContext {
             has_slow_guards,
             state: std::ptr::from_mut(state),
             reg_base,
+            regs_ptr: std::ptr::null_mut(),
+            regs_len: 0,
+            jit_slots: if jit_slots.is_empty() {
+                std::ptr::null()
+            } else {
+                jit_slots.as_ptr()
+            },
+            jit_slots_len: jit_slots.len(),
+            direct_methods: if direct_methods.is_empty() {
+                std::ptr::null()
+            } else {
+                direct_methods.as_ptr()
+            },
+            direct_methods_len: direct_methods.len(),
             views: if views.is_empty() {
                 std::ptr::null_mut()
             } else {
@@ -1115,6 +1162,606 @@ pub(crate) unsafe extern "C" fn jit_rt_try_end(
             BRIDGE_OK
         }
         Err(err) => bridge_err(ctx, vbc_pc, Opcode::TryEnd, err),
+    }
+}
+
+#[inline]
+fn box_small_scalar(raw: i64, kind: ScalarSlotKind) -> Option<Value> {
+    use crate::value::{MAX_SMALL_INT, MIN_SMALL_INT};
+    match kind {
+        ScalarSlotKind::Int => (MIN_SMALL_INT..=MAX_SMALL_INT)
+            .contains(&raw)
+            .then(|| Value::from_i64(raw)),
+        ScalarSlotKind::Float => Some(Value::from_f64(f64::from_bits(raw as u64))),
+        ScalarSlotKind::Bool => Some(Value::from_bool(raw != 0)),
+        ScalarSlotKind::Unit => Some(Value::unit()),
+        _ => None,
+    }
+}
+
+/// Pure-Rust runtime bridge trampoline for verified direct stdlib methods
+/// (`Map.{get,insert}<Text, Scalar>` and `Maybe.{unwrap_or,unwrap}<Scalar>`) (T6999).
+///
+/// Always delegates to canonical `map_probe::try_direct_*` helpers so all
+/// ownership, CBGR, aliasing, layout, and `T7027` implementation checks remain
+/// governed by a single source of truth. Any decline returns `BRIDGE_DEOPT_AT_PC`
+/// with zero mutations so Tier-0 resumes at `spec.resume_pc` (`RefLocal` or
+/// `SetCallWitness`).
+pub(crate) unsafe extern "C" fn jit_rt_direct_method(
+    ctx_ptr: *mut JitRuntimeContext,
+    spec_idx_raw: u64,
+    arg0_raw: i64,
+    arg1_raw: i64,
+) -> u32 {
+    if ctx_ptr.is_null() {
+        return BRIDGE_DEOPT_AT_PC;
+    }
+    // SAFETY: `ctx_ptr` points to the live stack-allocated `JitRuntimeContext`.
+    let ctx = unsafe { &mut *ctx_ptr };
+    if ctx.state.is_null()
+        || ctx.metered
+        || ctx.direct_methods.is_null()
+        || (spec_idx_raw as usize) >= ctx.direct_methods_len
+    {
+        ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+        return BRIDGE_DEOPT_AT_PC;
+    }
+    // SAFETY: `ctx.state` is exclusively borrowed for this native window.
+    let state = unsafe { &mut *ctx.state };
+    if !pre_effect_guard(ctx, state) {
+        return BRIDGE_DEOPT_AT_PC;
+    }
+    // SAFETY: `spec_idx_raw < ctx.direct_methods_len`.
+    let spec = unsafe { *ctx.direct_methods.add(spec_idx_raw as usize) };
+    state.call_stack.set_pc(spec.call_pc);
+    match spec.kind {
+        map_probe::DirectMethodKind::MapGet { map_tid, maybe_tid } => {
+            let map_val = Value::from_bits(arg0_raw as u64);
+            let key_val = Value::from_bits(arg1_raw as u64);
+            match map_probe::try_direct_map_get_text_scalar(state, map_val, key_val, map_tid) {
+                Ok(None) => {
+                    ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+                    BRIDGE_DEOPT_AT_PC
+                }
+                Ok(Some((found, key_freed))) => {
+                    if key_freed {
+                        cbgr::retire_register(&mut state.registers, ctx.reg_base, Reg(spec.arg0_reg));
+                        if !ctx.regs_ptr.is_null() && usize::from(spec.arg0_reg) < ctx.regs_len {
+                            // SAFETY: `spec.arg0_reg < ctx.regs_len` inside live native register window.
+                            unsafe {
+                                *ctx.regs_ptr.add(usize::from(spec.arg0_reg)) =
+                                    Value::unit().to_bits() as i64;
+                            }
+                        }
+                        ctx.text_cache[0] = CachedTextSlice::default();
+                    }
+                    let allocated = match found {
+                        Some(v) => method_dispatch::alloc_variant_with_payload(
+                            state,
+                            maybe_tid,
+                            verum_common::well_known_types::maybe_success_tag(),
+                            v,
+                        ),
+                        None => method_dispatch::alloc_unit_variant(
+                            state,
+                            maybe_tid,
+                            verum_common::well_known_types::maybe_none_tag(),
+                        ),
+                    };
+                    match allocated {
+                        Ok(result) => {
+                            ctx.out_value = result.to_bits() as i64;
+                            ctx.stats.runtime_calls = ctx.stats.runtime_calls.saturating_add(1);
+                            ctx.stats.native_continuations =
+                                ctx.stats.native_continuations.saturating_add(1);
+                            BRIDGE_OK
+                        }
+                        Err(err) => bridge_err(ctx, spec.call_pc, Opcode::CallM, err),
+                    }
+                }
+                Err(err) => bridge_err(ctx, spec.call_pc, Opcode::CallM, err),
+            }
+        }
+        map_probe::DirectMethodKind::MapInsert { map_tid, maybe_tid } => {
+            if ctx.regs_ptr.is_null() || usize::from(spec.recv_reg) >= ctx.regs_len {
+                ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+                return BRIDGE_DEOPT_AT_PC;
+            }
+            let Some(new_val) = box_small_scalar(arg1_raw, spec.val_kind) else {
+                ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+                return BRIDGE_DEOPT_AT_PC;
+            };
+            // SAFETY: `spec.recv_reg < ctx.regs_len` inside live native register window.
+            let map_bits = unsafe { *ctx.regs_ptr.add(usize::from(spec.recv_reg)) } as u64;
+            let map_val = Value::from_bits(map_bits);
+            let key_val = Value::from_bits(arg0_raw as u64);
+            match map_probe::try_direct_map_insert_text_scalar_hit(
+                state, map_val, key_val, new_val, map_tid,
+            ) {
+                Ok(None) => {
+                    ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+                    BRIDGE_DEOPT_AT_PC
+                }
+                Ok(Some((old_val, key_freed))) => {
+                    if key_freed {
+                        cbgr::retire_register(&mut state.registers, ctx.reg_base, Reg(spec.arg0_reg));
+                        if usize::from(spec.arg0_reg) < ctx.regs_len {
+                            // SAFETY: `spec.arg0_reg < ctx.regs_len` inside live native register window.
+                            unsafe {
+                                *ctx.regs_ptr.add(usize::from(spec.arg0_reg)) =
+                                    Value::unit().to_bits() as i64;
+                            }
+                        }
+                        ctx.text_cache[0] = CachedTextSlice::default();
+                    }
+                    match method_dispatch::alloc_variant_with_payload(
+                        state,
+                        maybe_tid,
+                        verum_common::well_known_types::maybe_success_tag(),
+                        old_val,
+                    ) {
+                        Ok(result) => {
+                            ctx.out_value = result.to_bits() as i64;
+                            ctx.stats.runtime_calls = ctx.stats.runtime_calls.saturating_add(1);
+                            ctx.stats.native_continuations =
+                                ctx.stats.native_continuations.saturating_add(1);
+                            BRIDGE_OK
+                        }
+                        Err(err) => bridge_err(ctx, spec.call_pc, Opcode::CallM, err),
+                    }
+                }
+                Err(err) => bridge_err(ctx, spec.call_pc, Opcode::CallM, err),
+            }
+        }
+        map_probe::DirectMethodKind::MaybeUnwrapOr { maybe_tid }
+        | map_probe::DirectMethodKind::MaybeUnwrap { maybe_tid } => {
+            let has_default = matches!(
+                spec.kind,
+                map_probe::DirectMethodKind::MaybeUnwrapOr { .. }
+            );
+            let maybe_val = Value::from_bits(arg0_raw as u64);
+            // Pre-validate that any `Some` payload unboxes cleanly into
+            // `spec.val_kind` BEFORE freeing the `Maybe` variant so a mismatched
+            // runtime payload always deopts cleanly with zero mutations.
+            let pre_unboxed = if maybe_val.is_regular_ptr()
+                && !maybe_val.is_nil()
+                && state.heap.contains(maybe_val.as_ptr())
+            {
+                let ptr = maybe_val
+                    .as_ptr::<crate::interpreter::ObjectHeader>();
+                // SAFETY: `state.heap.contains(ptr)` proved a live managed header.
+                let header = unsafe { &*ptr };
+                if header.is_valid()
+                    && header
+                        .flags
+                        .contains(crate::interpreter::ObjectFlags::VARIANT)
+                    && header.size >= 8
+                {
+                    // SAFETY: `header.size >= 8` covers `[tag, field_count]`.
+                    let payload_base = unsafe {
+                        maybe_val
+                            .as_ptr::<u8>()
+                            .add(crate::interpreter::OBJECT_HEADER_SIZE)
+                    };
+                    let tag = unsafe { payload_base.cast::<u32>().read() };
+                    let field_count = unsafe { payload_base.add(4).cast::<u32>().read() };
+                    let some_tag = verum_common::well_known_types::maybe_success_tag();
+                    let none_tag = verum_common::well_known_types::maybe_none_tag();
+                    if tag == some_tag
+                        && field_count == 1
+                        && header.size as usize == 8 + std::mem::size_of::<Value>()
+                    {
+                        // SAFETY: `header.size == 16` covers single payload Value at +8.
+                        let payload = unsafe { payload_base.add(8).cast::<Value>().read() };
+                        super::unbox_slot_kind(payload, spec.val_kind)
+                    } else if tag == none_tag && field_count == 0 && header.size == 8 && has_default
+                    {
+                        Some(arg1_raw)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let Some(unboxed_raw) = pre_unboxed else {
+                ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+                return BRIDGE_DEOPT_AT_PC;
+            };
+            let default_opt = has_default.then_some(Value::unit());
+            match map_probe::try_direct_maybe_unwrap_scalar(
+                state,
+                maybe_val,
+                default_opt,
+                maybe_tid,
+            ) {
+                Ok(None) => {
+                    ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+                    BRIDGE_DEOPT_AT_PC
+                }
+                Ok(Some(_)) => {
+                    cbgr::retire_register(&mut state.registers, ctx.reg_base, Reg(spec.recv_reg));
+                    if !ctx.regs_ptr.is_null() && usize::from(spec.recv_reg) < ctx.regs_len {
+                        // SAFETY: `spec.recv_reg < ctx.regs_len` inside live native register window.
+                        unsafe {
+                            *ctx.regs_ptr.add(usize::from(spec.recv_reg)) =
+                                Value::unit().to_bits() as i64;
+                        }
+                    }
+                    ctx.out_value = unboxed_raw;
+                    ctx.stats.runtime_calls = ctx.stats.runtime_calls.saturating_add(1);
+                    ctx.stats.native_continuations =
+                        ctx.stats.native_continuations.saturating_add(1);
+                    BRIDGE_OK
+                }
+                Err(err) => bridge_err(ctx, spec.call_pc, Opcode::CallM, err),
+            }
+        }
+        map_probe::DirectMethodKind::None | map_probe::DirectMethodKind::ListJoin => {
+            ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+            BRIDGE_DEOPT_AT_PC
+        }
+    }
+}
+
+/// Pure-Rust runtime bridge trampoline for `DropTyped { src, type_ref: Maybe<Scalar> }` (T6999).
+///
+/// Validates a live unprojected non-literal canonical `Maybe` variant carrying
+/// either `None` or a scalar payload (zero heap storage), frees it directly,
+/// and retires `src`. Any non-canonical/projected/unexpected value declines
+/// cleanly with `BRIDGE_DEOPT_AT_PC` and zero mutations.
+pub(crate) unsafe extern "C" fn jit_rt_drop_typed_maybe_scalar(
+    ctx_ptr: *mut JitRuntimeContext,
+    packed_meta: u64,
+    val_bits: i64,
+    maybe_tid_raw: i64,
+) -> u32 {
+    if ctx_ptr.is_null() {
+        return BRIDGE_DEOPT_AT_PC;
+    }
+    // SAFETY: `ctx_ptr` points to the live stack-allocated `JitRuntimeContext`.
+    let ctx = unsafe { &mut *ctx_ptr };
+    if ctx.state.is_null() {
+        ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+        return BRIDGE_DEOPT_AT_PC;
+    }
+    // SAFETY: `ctx.state` is exclusively borrowed for this native window.
+    let state = unsafe { &mut *ctx.state };
+    if !pre_effect_guard(ctx, state) || state.config.typed_copy_limits.max_work == 0 {
+        ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+        return BRIDGE_DEOPT_AT_PC;
+    }
+    let src = Reg((packed_meta & 0xFFFF) as u16);
+    let maybe_tid = TypeId(maybe_tid_raw as u32);
+    let maybe_val = Value::from_bits(val_bits as u64);
+    if maybe_val.is_unit() {
+        cbgr::retire_register(&mut state.registers, ctx.reg_base, src);
+        ctx.out_value = Value::unit().to_bits() as i64;
+        ctx.stats.runtime_calls = ctx.stats.runtime_calls.saturating_add(1);
+        ctx.stats.native_continuations = ctx.stats.native_continuations.saturating_add(1);
+        return BRIDGE_OK;
+    }
+    if !maybe_val.is_regular_ptr()
+        || maybe_val.is_nil()
+        || !state.heap.contains(maybe_val.as_ptr())
+    {
+        ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+        return BRIDGE_DEOPT_AT_PC;
+    }
+    let ptr = maybe_val.as_ptr::<crate::interpreter::ObjectHeader>();
+    let addr = ptr as usize;
+    if (!state.cbgr_mutable_ptrs.is_empty() && state.cbgr_mutable_ptrs.contains(&addr))
+        || state.heap.has_projections(addr)
+    {
+        ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+        return BRIDGE_DEOPT_AT_PC;
+    }
+    // SAFETY: `state.heap.contains(ptr)` proved a live managed allocation.
+    let header = unsafe { &*ptr };
+    if !header.is_valid()
+        || header.generation == 0
+        || !header
+            .flags
+            .contains(crate::interpreter::ObjectFlags::VARIANT)
+        || header
+            .flags
+            .contains(crate::interpreter::ObjectFlags::MODULE_LITERAL)
+        || header.size < 8
+    {
+        ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+        return BRIDGE_DEOPT_AT_PC;
+    }
+    // SAFETY: `header.size >= 8` covers `[tag, field_count]`.
+    let payload_base = unsafe {
+        maybe_val
+            .as_ptr::<u8>()
+            .add(crate::interpreter::OBJECT_HEADER_SIZE)
+    };
+    let tag = unsafe { payload_base.cast::<u32>().read() };
+    let field_count = unsafe { payload_base.add(4).cast::<u32>().read() };
+    if header.type_id != TypeId::MAYBE
+        && header.type_id != maybe_tid
+        && header.type_id.0 != 0x8000u32.saturating_add(tag)
+    {
+        ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+        return BRIDGE_DEOPT_AT_PC;
+    }
+    let some_tag = verum_common::well_known_types::maybe_success_tag();
+    let none_tag = verum_common::well_known_types::maybe_none_tag();
+    let valid_shape = if tag == some_tag
+        && field_count == 1
+        && header.size as usize == 8 + std::mem::size_of::<Value>()
+    {
+        // SAFETY: `header.size == 16` covers single payload Value at +8.
+        let payload = unsafe { payload_base.add(8).cast::<Value>().read() };
+        payload.is_int() || payload.is_float() || payload.is_bool() || payload.is_unit()
+    } else {
+        tag == none_tag && field_count == 0 && header.size == 8
+    };
+    if !valid_shape {
+        ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+        return BRIDGE_DEOPT_AT_PC;
+    }
+    // SAFETY: `ptr` is a live, unprojected, non-literal managed variant
+    // holding only scalar or unit payload.
+    let Some(obj) = (unsafe { crate::interpreter::Object::from_raw(ptr) }) else {
+        ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+        return BRIDGE_DEOPT_AT_PC;
+    };
+    unsafe { state.heap.free(obj) };
+    cbgr::retire_register(&mut state.registers, ctx.reg_base, src);
+    ctx.out_value = Value::unit().to_bits() as i64;
+    ctx.stats.runtime_calls = ctx.stats.runtime_calls.saturating_add(1);
+    ctx.stats.native_continuations = ctx.stats.native_continuations.saturating_add(1);
+    BRIDGE_OK
+}
+
+/// Pure-Rust runtime bridge trampoline for calling a verified native
+/// `TaggedValue -> TaggedValue` runtime-bridged callee (e.g. `route(filename)`)
+/// directly from an OSR native loop without Tier-0 dispatch (T6999).
+///
+/// Pushes a lightweight guest frame so the callee's own `DropTyped`/`TryBegin`/
+/// `TryEnd` operations stay isolated in `child_reg_base` and `child_depth`, and
+/// on any cold callee deopt or runtime error isolates the parent's exception
+/// handlers before finishing/unwinding the child in Tier-0 so parent unwind
+/// handlers run only after parent native registers are fully materialized.
+pub(crate) unsafe extern "C" fn jit_rt_call_native_tagged(
+    ctx_ptr: *mut JitRuntimeContext,
+    packed_meta: u64,
+    arg0_bits: i64,
+    callee_id_raw: i64,
+) -> u32 {
+    if ctx_ptr.is_null() {
+        return BRIDGE_DEOPT_AT_PC;
+    }
+    // SAFETY: `ctx_ptr` points to the live stack-allocated `JitRuntimeContext`.
+    let ctx = unsafe { &mut *ctx_ptr };
+    if ctx.state.is_null() || ctx.metered || ctx.jit_slots.is_null() {
+        ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+        return BRIDGE_DEOPT_AT_PC;
+    }
+    let callee_idx = callee_id_raw as usize;
+    if callee_idx >= ctx.jit_slots_len {
+        ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+        return BRIDGE_DEOPT_AT_PC;
+    }
+    // SAFETY: `ctx.state` is exclusively borrowed and `ctx.jit_slots` points to
+    // the immutable `JitCache::slots` slice alive for the enclosing window.
+    let state = unsafe { &mut *ctx.state };
+    if !pre_effect_guard(ctx, state)
+        || state.config.count_instructions
+        || state.config.trace_enabled
+        || state.config.typed_copy_limits.max_work == 0
+        || state.current_exception.is_some()
+        || state.has_active_local_borrows()
+        || state.cbgr_deref_source.is_some()
+    {
+        ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+        return BRIDGE_DEOPT_AT_PC;
+    }
+    // SAFETY: `callee_idx < ctx.jit_slots_len`.
+    let jit_slots = unsafe { std::slice::from_raw_parts(ctx.jit_slots, ctx.jit_slots_len) };
+    let super::JitSlot::Compiled(entry) = &jit_slots[callee_idx] else {
+        ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+        return BRIDGE_DEOPT_AT_PC;
+    };
+    if !entry.can_link_bridged_tagged()
+        || !super::fits_unmetered(
+            state.global_instruction_count,
+            entry.max_segment_steps(),
+            entry.has_backedge(),
+        )
+        || !state
+            .call_stack
+            .can_push_frames(1 + usize::from(entry.nested_frames()))
+        || usize::from(entry.frame_reg_count()) + entry.nested_registers() as usize
+            > state.registers.frame_room()
+    {
+        ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+        return BRIDGE_DEOPT_AT_PC;
+    }
+
+    let arg0 = Value::from_bits(arg0_bits as u64);
+    if arg0.is_cbgr_regref() {
+        ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+        return BRIDGE_DEOPT_AT_PC;
+    }
+    if !arg0.is_small_string() {
+        let bits = arg0.to_bits();
+        let cached = bits != 0
+            && (ctx.text_cache[0].bits == bits || ctx.text_cache[1].bits == bits);
+        if !cached && text_storage::TextStorage::checked(state, arg0).is_err() {
+            ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+            return BRIDGE_DEOPT_AT_PC;
+        }
+    }
+
+    let dst = Reg((packed_meta & 0xFFFF) as u16);
+    let call_pc = (packed_meta >> 32) as u32;
+    let callee_id = FunctionId(callee_id_raw as u32);
+    let parent_depth = state.call_stack.depth();
+    let saved_handlers_len = state.exception_handlers.len();
+    let guest_width = entry.frame_reg_count();
+    let Ok(child_base) = state
+        .call_stack
+        .push_frame(callee_id, guest_width, call_pc, dst)
+    else {
+        ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+        return BRIDGE_DEOPT_AT_PC;
+    };
+    if state.registers.try_push_frame(guest_width).is_err() {
+        let _ = state.call_stack.pop_frame();
+        ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+        return BRIDGE_DEOPT_AT_PC;
+    }
+    state.registers.set(child_base, Reg(0), arg0);
+    if let Some(frame) = state.call_stack.current_mut() {
+        frame.parameter_convention_checked = true;
+    }
+
+    let reg_count = usize::from(entry.register_count());
+    let mut storage = [0i64; super::verify::MAX_JIT_REGISTERS as usize];
+    let child_regs = &mut storage[..reg_count];
+    child_regs[0] = arg0_bits;
+    let fuel: u64 = if state.config.cancel_flag.is_some() || ctx.timeout_deadline.is_some() {
+        65_536
+    } else {
+        super::NATIVE_FUEL
+    };
+    let mut child_ctx = JitRuntimeContext::new(
+        state,
+        child_base,
+        jit_slots,
+        &[],
+        &mut [],
+        &[],
+        ctx.max_instructions,
+        state.global_instruction_count,
+        false,
+        ctx.timeout_deadline,
+    );
+    // Preserve verified immutable MODULE_LITERAL slot across the call.
+    child_ctx.text_cache[1] = ctx.text_cache[1];
+
+    let mut retired = 0u64;
+    let exit = match super::run_counted_window(
+        entry.entry_ptr(),
+        child_regs,
+        super::NativeViews::Refreshable(&mut child_ctx),
+        fuel,
+        &mut retired,
+        #[cfg(feature = "dispatch_samples")]
+        &mut 0,
+    ) {
+        Ok(exit) => exit,
+        Err(err) => {
+            state.exception_handlers.truncate(saved_handlers_len);
+            let _ = state.call_stack.pop_frame();
+            state.registers.pop_frame(child_base);
+            ctx.text_cache[0] = CachedTextSlice::default();
+            ctx.list_cache = CachedListSlice::default();
+            ctx.stats.merge(child_ctx.stats);
+            return bridge_err(ctx, call_pc, Opcode::Call, err);
+        }
+    };
+    ctx.stats.merge(child_ctx.stats);
+    // Invalidate mutable window caches after callee heap activity; keep Slot 1 literal.
+    ctx.text_cache[0] = CachedTextSlice::default();
+    ctx.list_cache = CachedListSlice::default();
+
+    if exit.status == super::backend::STATUS_NORMAL_RETURN {
+        state.global_instruction_count = state
+            .global_instruction_count
+            .saturating_add(exit.consumed(fuel));
+        let _ = state.call_stack.pop_frame();
+        state.registers.pop_frame(child_base);
+        ctx.out_value = exit.value;
+        ctx.stats.runtime_calls = ctx.stats.runtime_calls.saturating_add(1);
+        ctx.stats.native_continuations = ctx.stats.native_continuations.saturating_add(1);
+        return BRIDGE_OK;
+    }
+
+    // Cold path: child deopted or raised a runtime error mid-execution.
+    // Materialize the child frame, isolate parent exception handlers so parent
+    // unwind only runs AFTER parent registers are materialized, and finish or
+    // unwind the child cleanly in Tier-0.
+    state.global_instruction_count = state
+        .global_instruction_count
+        .saturating_add(exit.consumed(fuel));
+    if let Err(err) = super::materialize_live_regs(
+        state,
+        child_base,
+        guest_width,
+        child_regs,
+        entry.slot_kinds_at_pc(exit.vbc_pc),
+        &[],
+    ) {
+        state.exception_handlers.truncate(saved_handlers_len);
+        let _ = state.call_stack.pop_frame();
+        state.registers.pop_frame(child_base);
+        return bridge_err(ctx, call_pc, Opcode::Call, err);
+    }
+
+    let child_handlers = state.exception_handlers.split_off(saved_handlers_len);
+    let parent_handlers = std::mem::replace(&mut state.exception_handlers, child_handlers);
+
+    let outcome = if exit.status == super::backend::STATUS_RUNTIME_ERROR {
+        let err = child_ctx.pending_error.take().unwrap_or_else(|| {
+            InterpreterError::InvalidBytecode {
+                pc: exit.vbc_pc as usize,
+                message: "missing child runtime bridge error".into(),
+            }
+        });
+        let err_pc = child_ctx.pending_error_pc as usize;
+        let err_op = child_ctx.pending_error_opcode;
+        state.call_stack.set_pc(exit.vbc_pc.saturating_add(1));
+        match crate::interpreter::dispatch_table::handle_runtime_bridge_error(
+            state,
+            parent_depth,
+            err_pc,
+            err_op,
+            err,
+        ) {
+            Ok(true) => {
+                crate::interpreter::dispatch_table::dispatch_loop_table_with_entry_depth(
+                    state,
+                    parent_depth,
+                )
+            }
+            Ok(false) => Err(InterpreterError::InvalidBytecode {
+                pc: err_pc,
+                message: "unhandled child runtime bridge error".into(),
+            }),
+            Err(unhandled) => Err(unhandled),
+        }
+    } else {
+        state.call_stack.set_pc(exit.vbc_pc);
+        crate::interpreter::dispatch_table::dispatch_loop_table_with_entry_depth(
+            state,
+            parent_depth,
+        )
+    };
+
+    // Unwind any remaining child frames if the error escaped without popping them.
+    while state.call_stack.depth() > parent_depth {
+        if let Ok(frame) = state.call_stack.pop_frame() {
+            state.registers.pop_frame(frame.reg_base);
+        } else {
+            break;
+        }
+    }
+    state.exception_handlers = parent_handlers;
+
+    match outcome {
+        Ok(val) => {
+            ctx.out_value = val.to_bits() as i64;
+            ctx.stats.runtime_calls = ctx.stats.runtime_calls.saturating_add(1);
+            ctx.stats.native_continuations = ctx.stats.native_continuations.saturating_add(1);
+            BRIDGE_OK
+        }
+        Err(err) => bridge_err(ctx, call_pc, Opcode::Call, err),
     }
 }
 

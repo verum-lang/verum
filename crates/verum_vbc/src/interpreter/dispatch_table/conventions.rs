@@ -10,7 +10,7 @@ use verum_common::{List, Map, Maybe, Text};
 /// parameter gets a receiver at ordinary entry, but cannot request a borrow
 /// or establish an explicitly named receiver for static method resolution.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::interpreter) enum Receiver {
+pub(crate) enum Receiver {
     Absent,
     Unnamed,
     Other,
@@ -20,7 +20,7 @@ pub(in crate::interpreter) enum Receiver {
 }
 
 impl Receiver {
-    fn classify(module: &VbcModule, function: &FunctionDescriptor) -> Self {
+    pub(crate) fn classify(module: &VbcModule, function: &FunctionDescriptor) -> Self {
         let Some(first) = function.params.first() else {
             return Self::Absent;
         };

@@ -89,10 +89,12 @@ fn outer(m: &VbcModule) -> VerifiedScalarRegion {
             writable: false,
         });
     }
-    verify_scalar_region_with_callees(m, OUTER, &m.typed_facts, false, &mut |_| {
+    verify_scalar_region_with_callees(m, OUTER, &m.typed_facts, false, &mut |id| {
         CalleeResolution::Native(VerifiedNativeCall {
             entry_ptr: 0x1000,
             fast_entry_ptr: None,
+            callee_func_id: id,
+            callee_is_bridged_tagged: false,
             callee_reg_count: 3,
             callee_return_kind: ScalarSlotKind::Int,
             callee_has_backedge: true,

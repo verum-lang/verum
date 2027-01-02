@@ -170,6 +170,40 @@ pub(crate) fn runtime_list_text_drop_base(ty: &TypeRef) -> Option<TypeId> {
     (args.as_slice() == [TypeRef::Concrete(TypeId::TEXT)]).then_some(*base)
 }
 
+/// Returns `Some(maybe_tid)` when `ty` is a canonical `Maybe<Scalar>` drop
+/// operand admitted by `jit_rt_drop_typed_maybe_scalar` (T6999).
+#[inline]
+pub(crate) fn is_maybe_scalar_drop_type(
+    module: &crate::module::VbcModule,
+    ty: &TypeRef,
+) -> Option<TypeId> {
+    let TypeRef::Instantiated { base, args } = ty else {
+        return None;
+    };
+    let [TypeRef::Concrete(val_tid)] = args.as_slice() else {
+        return None;
+    };
+    (crate::interpreter::dispatch_table::handlers::map_probe::is_scalar_value_type(*val_tid)
+        && crate::interpreter::dispatch_table::handlers::map_probe::is_canonical_maybe_sum(
+            module, *base,
+        ))
+    .then_some(*base)
+}
+
+/// Structural check on a verified `DropTyped` `Maybe<Scalar>` type_ref (module
+/// already validated by `verify.rs` via `is_maybe_scalar_drop_type`).
+#[inline]
+pub(crate) fn runtime_maybe_scalar_drop_base(ty: &TypeRef) -> Option<TypeId> {
+    let TypeRef::Instantiated { base, args } = ty else {
+        return None;
+    };
+    let [TypeRef::Concrete(val_tid)] = args.as_slice() else {
+        return None;
+    };
+    crate::interpreter::dispatch_table::handlers::map_probe::is_scalar_value_type(*val_tid)
+        .then_some(*base)
+}
+
 /// True iff `item` lowers via a `JitRuntimeBridge` callout (flushing dirty
 /// cached registers before the op and retiring metered steps inline).
 #[inline]
@@ -190,13 +224,22 @@ pub(crate) fn is_runtime_bridge_item(item: &VerifiedInstruction) -> bool {
         Instruction::DropTyped { src, type_ref } => {
             let kind = item.in_slot_kinds.get(usize::from(src.0));
             (matches!(type_ref, TypeRef::Concrete(id) if *id == TypeId::TEXT)
-                && kind == Some(&ScalarSlotKind::TaggedValue))
+                && matches!(kind, Some(&ScalarSlotKind::TaggedValue | &ScalarSlotKind::Unit)))
                 || (runtime_list_text_drop_base(type_ref).is_some()
-                    && kind == Some(&ScalarSlotKind::TextList))
+                    && matches!(kind, Some(&ScalarSlotKind::TextList | &ScalarSlotKind::Unit)))
+                || (runtime_maybe_scalar_drop_base(type_ref).is_some()
+                    && matches!(kind, Some(&ScalarSlotKind::TaggedValue | &ScalarSlotKind::Unit)))
         }
         Instruction::Len { arr, .. } | Instruction::GetE { arr, .. } => {
             item.in_slot_kinds.get(usize::from(arr.0)) == Some(&ScalarSlotKind::TextList)
         }
+        Instruction::Call { .. } => item
+            .native_callee
+            .as_deref()
+            .is_some_and(|nc| nc.callee_is_bridged_tagged),
+        Instruction::RefLocal { .. }
+        | Instruction::SetCallWitness { .. }
+        | Instruction::CallM { .. } => true,
         Instruction::TryBegin { .. } | Instruction::TryEnd => true,
         _ => false,
     }
@@ -821,6 +864,32 @@ pub(crate) fn instr_uses_defs(
             }
             on_def(dst.0);
         }
+        Instruction::Ref { .. }
+        | Instruction::ChkRef { .. }
+        | Instruction::RefLocal { .. }
+        | Instruction::SetCallWitness { .. } => {}
+        Instruction::Deref { dst, .. } => {
+            if let Some(src) = item.deref_local_src {
+                on_use(src.0);
+                on_def(dst.0);
+            } else {
+                for r in 0..reg_count {
+                    on_use(r);
+                }
+            }
+        }
+        Instruction::CallM {
+            dst,
+            receiver,
+            args,
+            ..
+        } if item.direct_method_idx.is_some() => {
+            on_use(item.direct_method_recv.unwrap_or(*receiver).0);
+            for k in 0..u16::from(args.count) {
+                on_use(args.start.0 + k);
+            }
+            on_def(dst.0);
+        }
         Instruction::Ret { value } => {
             on_use(value.0);
         }
@@ -1179,10 +1248,58 @@ fn compute_loop_reg_plan(
             | Instruction::Jmp { .. }
             | Instruction::TryBegin { .. }
             | Instruction::TryEnd
+            | Instruction::Ref { .. }
+            | Instruction::ChkRef { .. }
+            | Instruction::RefLocal { .. }
+            | Instruction::SetCallWitness { .. }
             | Instruction::RetV => {}
+            Instruction::Deref { dst, .. } => {
+                if let Some(src) = item.deref_local_src {
+                    if *dst != src {
+                        match kind_of(src.0) {
+                            ScalarSlotKind::Int | ScalarSlotKind::Bool => {
+                                use_int!(src.0);
+                                def_int!(dst.0, true);
+                            }
+                            ScalarSlotKind::Float => {
+                                use_float!(src.0);
+                                def_float!(dst.0);
+                            }
+                            _ => {
+                                disq!(src.0);
+                                disq!(dst.0);
+                            }
+                        }
+                    }
+                } else {
+                    disqualify_all(&mut int_ok, &mut float_ok);
+                }
+            }
+            Instruction::CallM {
+                dst,
+                receiver,
+                args,
+                ..
+            } if item.direct_method_idx.is_some() => {
+                disq!(item.direct_method_recv.unwrap_or(*receiver).0);
+                for k in 0..u16::from(args.count) {
+                    let ar = args.start.0 + k;
+                    match kind_of(ar) {
+                        ScalarSlotKind::Int | ScalarSlotKind::Bool => use_int!(ar),
+                        ScalarSlotKind::Float => use_float!(ar),
+                        _ => disq!(ar),
+                    }
+                }
+                match next_kind_of(dst.0) {
+                    ScalarSlotKind::Int | ScalarSlotKind::Bool => def_int!(dst.0, true),
+                    ScalarSlotKind::Float => def_float!(dst.0),
+                    _ => disq!(dst.0),
+                }
+            }
             Instruction::DropTyped { src, type_ref } => {
                 if matches!(type_ref, TypeRef::Concrete(id) if *id == TypeId::TEXT)
                     || runtime_list_text_drop_base(type_ref).is_some()
+                    || runtime_maybe_scalar_drop_base(type_ref).is_some()
                 {
                     disq!(src.0);
                 }
@@ -1647,6 +1764,8 @@ pub(crate) fn instr_unconditional_def(item: &VerifiedInstruction) -> Option<u16>
         | Instruction::GetF { dst, .. }
         | Instruction::Concat { dst, .. }
         | Instruction::Call { dst, .. } => Some(dst.0),
+        Instruction::Deref { dst, .. } if item.deref_local_src.is_some() => Some(dst.0),
+        Instruction::CallM { dst, .. } if item.direct_method_idx.is_some() => Some(dst.0),
         Instruction::MathExtended { sub_op, operands } => {
             decode_pure_unary_math_f64(*sub_op, operands).map(|(_, dst, _)| dst.0)
         }
@@ -1655,7 +1774,8 @@ pub(crate) fn instr_unconditional_def(item: &VerifiedInstruction) -> Option<u16>
         }
         Instruction::DropTyped { src, type_ref }
             if matches!(type_ref, TypeRef::Concrete(id) if *id == TypeId::TEXT)
-                || runtime_list_text_drop_base(type_ref).is_some() =>
+                || runtime_list_text_drop_base(type_ref).is_some()
+                || runtime_maybe_scalar_drop_base(type_ref).is_some() =>
         {
             Some(src.0)
         }

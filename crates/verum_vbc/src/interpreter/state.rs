@@ -1271,6 +1271,18 @@ impl ExceptionHandlerStack {
         self.handlers.clear();
     }
 
+    /// Truncates the handler stack to `len`.
+    pub(crate) fn truncate(&mut self, len: usize) {
+        self.handlers.truncate(len);
+    }
+
+    /// Splits off handlers at and above index `at` into a separate stack.
+    pub(crate) fn split_off(&mut self, at: usize) -> Self {
+        Self {
+            handlers: self.handlers.split_off(at),
+        }
+    }
+
     /// Removes all handlers at or above the given stack depth.
     /// Used when unwinding the stack.
     pub fn unwind_to_depth(&mut self, depth: usize) {

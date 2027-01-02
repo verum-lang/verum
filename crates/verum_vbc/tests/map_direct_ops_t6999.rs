@@ -818,3 +818,730 @@ fn selected_maybe_unwrap_preserves_action_before_payload_return() {
         Err("before payload"),
     );
 }
+
+#[test]
+fn routes_main_osr_executes_natively_with_direct_map_maybe_and_tagged_call() {
+    use verum_vbc::interpreter::{InterpreterConfig, InterpreterImage};
+    use verum_vbc::jit::aarch64::emit_aarch64;
+    use verum_vbc::jit::verify::{
+        CalleeResolution, VerifiedNativeCall, verify_osr_loop_regions_with_callees,
+        verify_scalar_region_with_callees,
+    };
+    use verum_vbc::jit::x86_64::emit_region_for_abi;
+    use verum_vbc::jit::{JitPolicy, X86CallingConv, host_supports_native_jit};
+    use verum_vbc::serialize::serialize_interpreter_cache;
+    use verum_vbc::typed_facts::TypedExecutionFacts;
+
+    // Mirror `routes.main` end-to-end through real `VbcCodegen` + `copy_elision`:
+    //   - `route(filename: Text) -> Text` (whole-function native JIT callee)
+    //   - `routes_count(rows: List<Text>) -> Int`:
+    //     loops `i < rows.len()`, calls `route(line)`, takes `&group` (`Ref -> ChkRef -> Deref`),
+    //     calls `counts.get(group).unwrap_or(0)`, cold branch on `prev == 0`,
+    //     calls `counts.insert(group, prev + 1)` (`RefLocal + SetCallWitness + CallM` + `DropTyped(Maybe<Int>)`).
+    // Also check negative control: `Maybe.unwrap(None)` inside the native OSR loop must panic identically to Tier-0.
+    let src = format!(
+        r#"{DIRECT_MAP_SOURCE}
+
+fn route(filename: Text) -> Text {{
+    let parts = filename.split("/");
+    let n = parts.len();
+    if n >= 3 && parts[0] == "crates" {{
+        return f"rust/{{parts[1]}}";
+    }}
+    if n >= 2 && parts[0] == "docs" {{
+        return f"docs/{{parts[1]}}";
+    }}
+    "other"
+}}
+
+public fn exercise_routes_main_osr(rows: List<Text>) -> Int {{
+    let mut counts: Map<Text, Int> = Map {{
+        len: 0,
+        cap: 0,
+        entries: 0 as *mut Slot<Text, Int>,
+        tombstones: 0,
+    }};
+    let mut distinct = 0;
+    let mut total = 0;
+    let mut i = 0;
+    while i < rows.len() {{
+        let line: Text = rows[i];
+        if line.len() > 0 {{
+            let group: Text = route(line);
+            let prev = counts.get(*(&group)).unwrap_or(0);
+            if prev == 0 {{
+                distinct = distinct + 1;
+            }}
+            let _ = counts.insert(group, prev + 1);
+            total = total + prev + 1;
+        }}
+        i = i + 1;
+    }}
+    let check_rust = counts.get("rust/verum_vbc").unwrap();
+    let check_docs = counts.get("docs/architecture").unwrap();
+    let check_other = counts.get("other").unwrap();
+    counts.release_table();
+    distinct * 100000 + total * 10 + check_rust + check_docs + check_other
+}}
+
+public fn exercise_routes_osr_unwrap_none_panics(rows: List<Text>) -> Int {{
+    let mut counts: Map<Text, Int> = Map {{
+        len: 0,
+        cap: 0,
+        entries: 0 as *mut Slot<Text, Int>,
+        tombstones: 0,
+    }};
+    let mut i = 0;
+    let mut acc = 0;
+    while i < rows.len() {{
+        let line: Text = rows[i];
+        let group: Text = route(line);
+        let prev = counts.get(group).unwrap();
+        acc = acc + prev;
+        i = i + 1;
+    }}
+    counts.release_table();
+    acc
+}}
+"#
+    );
+    // Rename Maybe methods (both declarations and CallM sites) to canonical
+    // `core.base.maybe.Maybe.*` so `classify_direct_method` recognizes BOTH
+    // `Map.{get,insert}` AND `Maybe.{unwrap_or,unwrap}` exactly as in linked stdlib!
+    let mut compiled = compile("core.collections.map", &src).expect("compile routes OSR fixture");
+    let unwrap_or_sid = compiled.intern_string("core.base.maybe.Maybe.unwrap_or");
+    let unwrap_sid = compiled.intern_string("core.base.maybe.Maybe.unwrap");
+    for idx in 0..compiled.functions.len() {
+        let renamed = compiled.get_string(compiled.functions[idx].name).and_then(|name| match name {
+            "core.collections.map.Maybe.unwrap_or" => Some(unwrap_or_sid),
+            "core.collections.map.Maybe.unwrap" => Some(unwrap_sid),
+            _ => None,
+        });
+        if let Some(sid) = renamed {
+            compiled.functions[idx].name = sid;
+        }
+        let start = compiled.functions[idx].bytecode_offset as usize;
+        let len = compiled.functions[idx].bytecode_length as usize;
+        if len == 0 {
+            continue;
+        }
+        let mut ops = verum_vbc::bytecode::decode_relocatable(&compiled.bytecode[start..start + len])
+            .expect("decode relocatable");
+        let mut changed = false;
+        for op in &mut ops {
+            if let I::CallM { method_id, .. } = op {
+                match compiled.get_string(verum_vbc::StringId(*method_id)) {
+                    Some("core.collections.map.Maybe.unwrap_or") => {
+                        *method_id = unwrap_or_sid.0;
+                        changed = true;
+                    }
+                    Some("core.collections.map.Maybe.unwrap") => {
+                        *method_id = unwrap_sid.0;
+                        changed = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if changed {
+            let new_off = compiled.bytecode.len() as u32;
+            let new_len =
+                verum_vbc::bytecode::encode_instructions_with_fixup(&ops, &mut compiled.bytecode)
+                    as u32;
+            compiled.functions[idx].bytecode_offset = new_off;
+            compiled.functions[idx].bytecode_length = new_len;
+            compiled.functions[idx].instructions = None;
+        }
+    }
+    compiled.typed_facts = TypedExecutionFacts::derive_for_module(&compiled);
+
+    let route_id = find_fn(&compiled, "route");
+    let main_id = find_fn(&compiled, "exercise_routes_main_osr");
+    let panic_id = find_fn(&compiled, "exercise_routes_osr_unwrap_none_panics");
+
+    // 1. Verify `route` compiles as whole-function TaggedValue -> TaggedValue native region.
+    let route_region = verify_scalar_region_with_callees(
+        &compiled,
+        route_id,
+        &compiled.typed_facts,
+        false,
+        &mut |_| CalleeResolution::Unavailable,
+    )
+    .expect("route must verify as native TaggedValue -> TaggedValue");
+    assert!(route_region.returns_tagged_value);
+
+    // 2. Verify `exercise_routes_main_osr` discovers & verifies its hot OSR loop with
+    //    `DirectMethodEntry`s + bridged `route` call + non-escaping `Ref->ChkRef->Deref`!
+    let loops = verify_osr_loop_regions_with_callees(
+        &compiled,
+        main_id,
+        &compiled.typed_facts,
+        &mut |cid| {
+            if cid == route_id {
+                CalleeResolution::Native(VerifiedNativeCall {
+                    entry_ptr: 0x1000,
+                    fast_entry_ptr: None,
+                    callee_func_id: route_id,
+                    callee_is_bridged_tagged: true,
+                    callee_reg_count: route_region.register_count,
+                    callee_return_kind: verum_vbc::jit::verify::ScalarSlotKind::TaggedValue,
+                    callee_has_backedge: false,
+                    callee_max_segment_steps: route_region.instructions.len() as u64,
+                    callee_view_params: [None; verum_vbc::jit::verify::MAX_JIT_VIEWS],
+                    callee_view_count: 0,
+                })
+            } else {
+                CalleeResolution::Unavailable
+            }
+        },
+    );
+    if loops.is_empty() {
+        let f = compiled.get_function(main_id).unwrap();
+        let body = &compiled.bytecode[f.bytecode_offset as usize..(f.bytecode_offset + f.bytecode_length) as usize];
+        let mut off = 0usize;
+        let mut dump = String::new();
+        while off < body.len() {
+            let pc = off;
+            let ins = verum_vbc::bytecode::decode_instruction(body, &mut off).unwrap();
+            let extra = match &ins {
+                I::CallM { method_id, .. } => format!(
+                    " [method={:?}]",
+                    compiled.get_string(verum_vbc::StringId(*method_id))
+                ),
+                I::Call { func_id, .. } => format!(
+                    " [callee={:?}]",
+                    compiled.get_function(FunctionId(*func_id)).and_then(|d| compiled.get_string(d.name))
+                ),
+                _ => String::new(),
+            };
+            dump.push_str(&format!("  pc={pc:4} {ins:?}{extra}\n"));
+        }
+        panic!("routes.main hot loop must be admitted for native OSR; body:\n{dump}");
+    }
+    let main_loop = &loops[0];
+    assert!(
+        main_loop.region.has_runtime_ops,
+        "routes.main OSR loop must mark has_runtime_ops"
+    );
+    assert!(
+        main_loop.region.has_calls,
+        "routes.main OSR loop must link native bridged route() call"
+    );
+
+    // 3. Cross-architecture emission check (AArch64 + x86_64 SysV & Win64).
+    //    Regions with `has_calls` emit unmetered native code (`metered = false`).
+    let arm = emit_aarch64(&main_loop.region).expect("emit AArch64 routes.main OSR");
+    assert!(!arm.code.is_empty());
+    let sysv = emit_region_for_abi(&main_loop.region, false, X86CallingConv::SysV);
+    assert!(!sysv.code.is_empty());
+    let win64 = emit_region_for_abi(&main_loop.region, false, X86CallingConv::Win64);
+    assert!(!win64.code.is_empty());
+
+    if !host_supports_native_jit() {
+        return;
+    }
+
+    // 4. Live execution parity (Tier-0 vs JIT unmetered vs JIT metered) + zero leaks!
+    let bytes = serialize_interpreter_cache(&mut compiled).expect("serialize VEX1");
+    let make_vm = |allow_jit: bool, limit: u64| {
+        let mut img = InterpreterImage::decode_cache(&bytes).expect("load VEX1");
+        img.prepare_dispatch();
+        let mut cfg = InterpreterConfig::default();
+        cfg.jit_policy = if allow_jit {
+            JitPolicy::AllowNative
+        } else {
+            JitPolicy::Disabled
+        };
+        cfg.max_instructions = limit;
+        img.instantiate(cfg).expect("instantiate VM")
+    };
+
+    let build_rows = |vm: &mut Interpreter| {
+        let samples = [
+            "crates/verum_vbc/src/jit/mod.rs",
+            "docs/architecture/vbc_design.md",
+            "crates/verum_vbc/src/jit/verify.rs",
+            "",
+            "README.md",
+            "crates/verum_vbc/src/jit/aarch64.rs",
+            "docs/architecture/no-libc.md",
+            "crates/verum_vbc/src/jit/x86_64.rs",
+            "Makefile",
+        ];
+        let mut elems = Vec::with_capacity(samples.len() * 6);
+        for _ in 0..6 {
+            for s in samples {
+                let v = if let Some(sm) = verum_vbc::value::Value::from_small_string(s) {
+                    sm
+                } else {
+                    let obj = vm.state.heap.alloc_text(s.as_bytes()).expect("alloc text");
+                    verum_vbc::value::Value::from_ptr(obj.as_ptr())
+                };
+                elems.push(v);
+            }
+        }
+        let backing = vm
+            .state
+            .heap
+            .alloc(
+                TypeId::ARRAY,
+                elems.len() * std::mem::size_of::<verum_vbc::value::Value>(),
+            )
+            .expect("alloc backing");
+        unsafe {
+            let p = backing.data_ptr().cast::<verum_vbc::value::Value>();
+            for (i, v) in elems.iter().enumerate() {
+                p.add(i).write(*v);
+            }
+        }
+        let list = vm
+            .state
+            .heap
+            .alloc(TypeId::LIST, 3 * std::mem::size_of::<verum_vbc::value::Value>())
+            .expect("alloc list");
+        unsafe {
+            let f = list.data_ptr().cast::<verum_vbc::value::Value>();
+            let n = verum_vbc::value::Value::from_i64(elems.len() as i64);
+            f.write(n);
+            f.add(1).write(n);
+            f.add(2).write(verum_vbc::value::Value::from_ptr(backing.as_ptr()));
+        }
+        verum_vbc::value::Value::from_ptr(list.as_ptr())
+    };
+
+    let mut t0 = make_vm(false, 0);
+    let mut jit = make_vm(true, 0);
+    let mut jit_metered = make_vm(true, 500_000);
+
+    let r0 = build_rows(&mut t0);
+    let r1 = build_rows(&mut jit);
+    let r2 = build_rows(&mut jit_metered);
+
+    let v0 = t0
+        .execute_function_with_args(main_id, &[r0])
+        .expect("tier0 routes_main")
+        .try_as_i64()
+        .unwrap();
+    let v1 = jit
+        .execute_function_with_args(main_id, &[r1])
+        .expect("jit routes_main")
+        .try_as_i64()
+        .unwrap();
+    let v2 = jit_metered
+        .execute_function_with_args(main_id, &[r2])
+        .expect("jit metered routes_main")
+        .try_as_i64()
+        .unwrap();
+    assert_eq!(v0, v1, "JIT OSR routes.main must match Tier-0 exactly");
+    assert_eq!(v0, v2, "metered JIT OSR routes.main must match Tier-0 exactly");
+
+    let cache = jit.state.baseline_jit().expect("jit cache");
+    assert!(
+        cache.runtime_bridge_stats().native_continuations >= 100,
+        "expected routes.main OSR + route() + Map/Maybe direct methods to execute natively, got {:?}",
+        cache.runtime_bridge_stats()
+    );
+    assert!(
+        cache.live_frame_exits().returned > 0,
+        "expected clean native OSR exit on routes.main"
+    );
+
+    // Repeated calls without VM reset must leak zero heap objects or CBGR bridge
+    // allocations beyond the standalone fixture's unglued `rows` backing array
+    // (`54 * 8 + 24 = 456` bytes, identical to Tier-0 because this isolated
+    // `core.collections.map` module has no `core.collections.list.List.drop` glue).
+    let expected_param_backing_bytes = 54 * std::mem::size_of::<verum_vbc::value::Value>() + 24;
+    let t0_warm_objs = t0.state.heap.object_count();
+    let t0_warm_bytes = t0.state.heap.allocated();
+    let r_t0_check = build_rows(&mut t0);
+    let out_t0_2 = t0
+        .execute_function_with_args(main_id, &[r_t0_check])
+        .expect("repeated t0 routes_main")
+        .try_as_i64()
+        .unwrap();
+    assert_eq!(out_t0_2, v0);
+    let t0_delta = (
+        t0.state.heap.object_count() - t0_warm_objs,
+        t0.state.heap.allocated() - t0_warm_bytes,
+    );
+    assert_eq!(
+        t0_delta,
+        (1, expected_param_backing_bytes),
+        "Tier-0 delta should consist strictly of the unglued input List backing"
+    );
+    assert_eq!(jit.state.cbgr_allocations.len(), 0);
+    for iter in 0..8 {
+        let before_objs = jit.state.heap.object_count();
+        let before_bytes = jit.state.heap.allocated();
+        let r = build_rows(&mut jit);
+        let out = jit
+            .execute_function_with_args(main_id, &[r])
+            .expect("repeated jit routes_main")
+            .try_as_i64()
+            .unwrap();
+        assert_eq!(out, v0);
+        let jit_delta = (
+            jit.state.heap.object_count() - before_objs,
+            jit.state.heap.allocated() - before_bytes,
+        );
+        assert_eq!(
+            jit_delta, t0_delta,
+            "iter={iter}: JIT OSR routes.main must match Tier-0 retention with zero extra leaks"
+        );
+        assert_eq!(jit.state.cbgr_allocations.len(), 0);
+    }
+
+    // 5. Negative control: Maybe.unwrap(None) inside native OSR loop must deopt cleanly
+    //    at SetCallWitness and report the exact panic without corrupting VM state.
+    let p0 = build_rows(&mut t0);
+    let p1 = build_rows(&mut jit);
+    let err0 = t0
+        .execute_function_with_args(panic_id, &[p0])
+        .unwrap_err();
+    let err1 = jit
+        .execute_function_with_args(panic_id, &[p1])
+        .unwrap_err();
+    assert!(
+        format!("{err0}").contains("called unwrap on None")
+            && format!("{err1}").contains("called unwrap on None"),
+        "expected identical unwrap(None) panic: t0={err0}, jit={err1}"
+    );
+}
+
+#[test]
+fn routes_main_osr_rejects_alternate_maybe_body_and_preserves_semantics() {
+    use verum_vbc::interpreter::{InterpreterConfig, InterpreterImage};
+    use verum_vbc::jit::verify::{
+        CalleeResolution, VerifiedNativeCall, verify_osr_loop_regions_with_callees,
+        verify_scalar_region_with_callees,
+    };
+    use verum_vbc::jit::{JitPolicy, host_supports_native_jit};
+    use verum_vbc::serialize::serialize_interpreter_cache;
+    use verum_vbc::typed_facts::TypedExecutionFacts;
+
+    // T7027 negative control in OSR: an alternate `core.base.maybe.Maybe.unwrap_or`
+    // body returning `default + 100` for `Some(v)` must NOT be admitted as a direct
+    // method in OSR, and live JIT execution must preserve the selected body exactly.
+    let alt_map_src =
+        DIRECT_MAP_SOURCE.replacen("Maybe.Some(v) => v,", "Maybe.Some(v) => default + 100,", 1);
+    assert_ne!(alt_map_src, DIRECT_MAP_SOURCE);
+    let src = format!(
+        r#"{alt_map_src}
+
+fn route(filename: Text) -> Text {{
+    let parts = filename.split("/");
+    if parts.len() >= 2 && parts[0] == "crates" {{
+        return f"rust/{{parts[1]}}";
+    }}
+    "other"
+}}
+
+public fn exercise_alt_maybe_osr(rows: List<Text>) -> Int {{
+    let mut counts: Map<Text, Int> = Map {{
+        len: 0,
+        cap: 0,
+        entries: 0 as *mut Slot<Text, Int>,
+        tombstones: 0,
+    }};
+    let mut acc = 0;
+    let mut i = 0;
+    while i < rows.len() {{
+        let line: Text = rows[i];
+        let group: Text = route(line);
+        let prev = counts.get(*(&group)).unwrap_or(5);
+        let _ = counts.insert(group, prev + 1);
+        acc = acc + prev;
+        i = i + 1;
+    }}
+    counts.release_table();
+    acc
+}}
+"#
+    );
+    let mut compiled = compile("core.collections.map", &src).expect("compile alt maybe OSR");
+    let unwrap_or_sid = compiled.intern_string("core.base.maybe.Maybe.unwrap_or");
+    for idx in 0..compiled.functions.len() {
+        if compiled.get_string(compiled.functions[idx].name)
+            == Some("core.collections.map.Maybe.unwrap_or")
+        {
+            compiled.functions[idx].name = unwrap_or_sid;
+        }
+        let start = compiled.functions[idx].bytecode_offset as usize;
+        let len = compiled.functions[idx].bytecode_length as usize;
+        if len == 0 {
+            continue;
+        }
+        let mut ops =
+            verum_vbc::bytecode::decode_relocatable(&compiled.bytecode[start..start + len])
+                .expect("decode");
+        let mut changed = false;
+        for op in &mut ops {
+            if let I::CallM { method_id, .. } = op
+                && compiled.get_string(verum_vbc::StringId(*method_id))
+                    == Some("core.collections.map.Maybe.unwrap_or")
+            {
+                *method_id = unwrap_or_sid.0;
+                changed = true;
+            }
+        }
+        if changed {
+            let new_off = compiled.bytecode.len() as u32;
+            let new_len =
+                verum_vbc::bytecode::encode_instructions_with_fixup(&ops, &mut compiled.bytecode)
+                    as u32;
+            compiled.functions[idx].bytecode_offset = new_off;
+            compiled.functions[idx].bytecode_length = new_len;
+            compiled.functions[idx].instructions = None;
+        }
+    }
+    compiled.typed_facts = TypedExecutionFacts::derive_for_module(&compiled);
+    let route_id = find_fn(&compiled, "route");
+    let main_id = find_fn(&compiled, "exercise_alt_maybe_osr");
+    let route_region = verify_scalar_region_with_callees(
+        &compiled,
+        route_id,
+        &compiled.typed_facts,
+        false,
+        &mut |_| CalleeResolution::Unavailable,
+    )
+    .expect("route verifies");
+    let loops = verify_osr_loop_regions_with_callees(
+        &compiled,
+        main_id,
+        &compiled.typed_facts,
+        &mut |cid| {
+            if cid == route_id {
+                CalleeResolution::Native(VerifiedNativeCall {
+                    entry_ptr: 0x1000,
+                    fast_entry_ptr: None,
+                    callee_func_id: route_id,
+                    callee_is_bridged_tagged: true,
+                    callee_reg_count: route_region.register_count,
+                    callee_return_kind: verum_vbc::jit::verify::ScalarSlotKind::TaggedValue,
+                    callee_has_backedge: false,
+                    callee_max_segment_steps: route_region.instructions.len() as u64,
+                    callee_view_params: [None; verum_vbc::jit::verify::MAX_JIT_VIEWS],
+                    callee_view_count: 0,
+                })
+            } else {
+                CalleeResolution::Unavailable
+            }
+        },
+    );
+    assert!(
+        loops.is_empty(),
+        "loop calling non-standard Maybe.unwrap_or must NOT be admitted for direct OSR"
+    );
+
+    if !host_supports_native_jit() {
+        return;
+    }
+    let bytes = serialize_interpreter_cache(&mut compiled).expect("serialize");
+    let run = |allow_jit: bool| {
+        let mut img = InterpreterImage::decode_cache(&bytes).expect("decode");
+        img.prepare_dispatch();
+        let mut cfg = InterpreterConfig::default();
+        cfg.jit_policy = if allow_jit {
+            JitPolicy::AllowNative
+        } else {
+            JitPolicy::Disabled
+        };
+        let mut vm = img.instantiate(cfg).expect("vm");
+        let rows = {
+            let items = ["crates/alpha", "crates/alpha", "crates/alpha", "other"];
+            let backing = vm
+                .state
+                .heap
+                .alloc(TypeId::ARRAY, items.len() * std::mem::size_of::<verum_vbc::value::Value>())
+                .unwrap();
+            unsafe {
+                let p = backing.data_ptr().cast::<verum_vbc::value::Value>();
+                for (i, s) in items.iter().enumerate() {
+                    let obj = vm.state.heap.alloc_text(s.as_bytes()).unwrap();
+                    p.add(i).write(verum_vbc::value::Value::from_ptr(obj.as_ptr()));
+                }
+            }
+            let list = vm
+                .state
+                .heap
+                .alloc(TypeId::LIST, 3 * std::mem::size_of::<verum_vbc::value::Value>())
+                .unwrap();
+            unsafe {
+                let f = list.data_ptr().cast::<verum_vbc::value::Value>();
+                let n = verum_vbc::value::Value::from_i64(items.len() as i64);
+                f.write(n);
+                f.add(1).write(n);
+                f.add(2).write(verum_vbc::value::Value::from_ptr(backing.as_ptr()));
+            }
+            verum_vbc::value::Value::from_ptr(list.as_ptr())
+        };
+        vm.execute_function_with_args(main_id, &[rows])
+            .expect("exec alt maybe")
+            .try_as_i64()
+            .unwrap()
+    };
+    // First "crates/alpha" is None -> 5; next two are Some -> default + 100 = 105 each; "other" -> 5.
+    assert_eq!(run(false), 220);
+    assert_eq!(run(true), 220);
+}
+
+#[test]
+fn routes_main_osr_child_panic_unwinds_parent_try_handler_without_leak() {
+    use verum_vbc::interpreter::{InterpreterConfig, InterpreterImage};
+    use verum_vbc::jit::verify::{
+        CalleeResolution, VerifiedNativeCall, verify_osr_loop_regions_with_callees,
+        verify_scalar_region_with_callees,
+    };
+    use verum_vbc::jit::{JitPolicy, host_supports_native_jit};
+    use verum_vbc::serialize::serialize_interpreter_cache;
+    use verum_vbc::typed_facts::TypedExecutionFacts;
+
+    // Negative control for `jit_rt_call_native_tagged`: a native `TaggedValue -> TaggedValue`
+    // callee raises `IndexOutOfBounds` mid-execution on a later iteration inside a native
+    // OSR loop that holds an owned `Text` under a live parent `TryBegin` unwind handler.
+    // Parent handlers must be isolated until parent native registers are materialized,
+    // leaving exact Tier-0 error parity, 0 remaining exception handlers, and zero leaks!
+    let src = r#"
+module core.collections.map;
+
+fn route_oob_on_boom(filename: Text) -> Text {
+    let parts = filename.split("/");
+    if parts[0] == "boom" {
+        return parts[9];
+    }
+    if parts.len() >= 2 {
+        return f"ok/{parts[1]}";
+    }
+    "other"
+}
+
+public fn exercise_child_oob_unwind(rows: List<Text>) -> Int {
+    let mut total = 0;
+    let mut i = 0;
+    while i < rows.len() {
+        let line: Text = rows[i];
+        let out: Text = route_oob_on_boom(line);
+        total = total + out.len();
+        i = i + 1;
+    }
+    total
+}
+"#;
+    let mut compiled = compile("core.collections.map", src).expect("compile child unwind");
+    compiled.typed_facts = TypedExecutionFacts::derive_for_module(&compiled);
+    let callee_id = find_fn(&compiled, "route_oob_on_boom");
+    let main_id = find_fn(&compiled, "exercise_child_oob_unwind");
+
+    let callee_region = verify_scalar_region_with_callees(
+        &compiled,
+        callee_id,
+        &compiled.typed_facts,
+        false,
+        &mut |_| CalleeResolution::Unavailable,
+    )
+    .expect("route_oob_on_boom must verify as native TaggedValue -> TaggedValue");
+    let loops = verify_osr_loop_regions_with_callees(
+        &compiled,
+        main_id,
+        &compiled.typed_facts,
+        &mut |cid| {
+            if cid == callee_id {
+                CalleeResolution::Native(VerifiedNativeCall {
+                    entry_ptr: 0x1000,
+                    fast_entry_ptr: None,
+                    callee_func_id: callee_id,
+                    callee_is_bridged_tagged: true,
+                    callee_reg_count: callee_region.register_count,
+                    callee_return_kind: verum_vbc::jit::verify::ScalarSlotKind::TaggedValue,
+                    callee_has_backedge: false,
+                    callee_max_segment_steps: callee_region.instructions.len() as u64,
+                    callee_view_params: [None; verum_vbc::jit::verify::MAX_JIT_VIEWS],
+                    callee_view_count: 0,
+                })
+            } else {
+                CalleeResolution::Unavailable
+            }
+        },
+    );
+    assert!(
+        !loops.is_empty() && loops[0].region.has_calls,
+        "exercise_child_oob_unwind loop must be admitted for native OSR with bridged call"
+    );
+
+    if !host_supports_native_jit() {
+        return;
+    }
+    let bytes = serialize_interpreter_cache(&mut compiled).expect("serialize");
+    let make_vm = |allow_jit: bool| {
+        let mut img = InterpreterImage::decode_cache(&bytes).expect("decode");
+        img.prepare_dispatch();
+        let mut cfg = InterpreterConfig::default();
+        cfg.jit_policy = if allow_jit {
+            JitPolicy::AllowNative
+        } else {
+            JitPolicy::Disabled
+        };
+        img.instantiate(cfg).expect("vm")
+    };
+    let build_rows = |vm: &mut Interpreter| {
+        let items = [
+            "crates/alpha_long_prefix",
+            "crates/beta_long_prefix",
+            "crates/gamma_long_prefix",
+            "boom/trigger_child_oob_error",
+            "crates/never_reached_long",
+        ];
+        let backing = vm
+            .state
+            .heap
+            .alloc(TypeId::ARRAY, items.len() * std::mem::size_of::<verum_vbc::value::Value>())
+            .unwrap();
+        unsafe {
+            let p = backing.data_ptr().cast::<verum_vbc::value::Value>();
+            for (i, s) in items.iter().enumerate() {
+                let obj = vm.state.heap.alloc_text(s.as_bytes()).unwrap();
+                p.add(i).write(verum_vbc::value::Value::from_ptr(obj.as_ptr()));
+            }
+        }
+        let list = vm
+            .state
+            .heap
+            .alloc(TypeId::LIST, 3 * std::mem::size_of::<verum_vbc::value::Value>())
+            .unwrap();
+        unsafe {
+            let f = list.data_ptr().cast::<verum_vbc::value::Value>();
+            let n = verum_vbc::value::Value::from_i64(items.len() as i64);
+            f.write(n);
+            f.add(1).write(n);
+            f.add(2).write(verum_vbc::value::Value::from_ptr(backing.as_ptr()));
+        }
+        verum_vbc::value::Value::from_ptr(list.as_ptr())
+    };
+
+    let mut t0 = make_vm(false);
+    let mut jit = make_vm(true);
+    let r0 = build_rows(&mut t0);
+    let r1 = build_rows(&mut jit);
+
+    let e0 = t0.execute_function_with_args(main_id, &[r0]).expect_err("tier0 OOB");
+    let e1 = jit.execute_function_with_args(main_id, &[r1]).expect_err("jit OOB");
+    assert_eq!(
+        format!("{e0}"),
+        format!("{e1}"),
+        "child OOB error through native OSR must match Tier-0 verbatim"
+    );
+    assert_eq!(
+        jit.state.exception_handlers.len(),
+        t0.state.exception_handlers.len(),
+        "child OOB unwind must match Tier-0 exception handler depth"
+    );
+    assert_eq!(
+        (jit.state.heap.object_count(), jit.state.heap.allocated()),
+        (t0.state.heap.object_count(), t0.state.heap.allocated()),
+        "child OOB unwind must match Tier-0 heap state with zero leaks"
+    );
+    assert!(
+        jit.state.baseline_jit().expect("cache").runtime_bridge_stats().errors >= 1,
+        "bridge must record the child runtime error"
+    );
+}

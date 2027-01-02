@@ -180,7 +180,7 @@ pub(super) mod generators;
 pub(crate) mod exceptions;
 
 // Method dispatch (CallM 0x5D resolution)
-pub(super) mod method_dispatch;
+pub(crate) mod method_dispatch;
 
 // Async + Nursery operations (0xA0-0xAD)
 pub(super) mod async_nursery;

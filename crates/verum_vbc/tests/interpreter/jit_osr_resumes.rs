@@ -1049,7 +1049,7 @@ fn decimal_bridge_checks_the_retired_prefix_before_any_allocation() {
     let before = state.heap.stats().total_allocs;
     let meta = pack_pc_meta(u16::from(TEXT_OP_INT_TO_TEXT), 17);
     for retired in [4u64, 3] {
-        let mut bridge = JitRuntimeContext::new(&mut state, 0, &mut [], &[], 12, 8, true, None);
+        let mut bridge = JitRuntimeContext::new(&mut state, 0, &[], &[], &mut [], &[], 12, 8, true, None);
         bridge.retired_ptr = &retired;
         bridge.out_value = 91;
         // SAFETY: The state, context and retired count remain live and exclusively

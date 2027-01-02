@@ -1468,7 +1468,7 @@ fn dispatch_loop_outcome(
     result
 }
 
-pub(super) mod conventions;
+pub(crate) mod conventions;
 use conventions::validate_frame_parameter_convention;
 
 #[cold]
@@ -1546,6 +1546,18 @@ fn run_dispatch_trace_hooks(
             );
         }
     }
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn handle_runtime_bridge_error(
+    state: &mut InterpreterState,
+    entry_depth: usize,
+    pc: usize,
+    opcode_byte: u8,
+    error: InterpreterError,
+) -> InterpreterResult<bool> {
+    handle_dispatch_error(state, entry_depth, None, pc, opcode_byte, error)
 }
 
 #[cold]
