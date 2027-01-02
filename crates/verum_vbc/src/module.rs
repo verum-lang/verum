@@ -3270,8 +3270,8 @@ impl VbcModule {
     /// descriptor's method surface through it. Bare names are interned
     /// once, in sorted order (bake-nondeterminism discipline — the map
     /// itself is `#[serde(skip)]`, never baked). The type's own bodies
-    /// (rank 0) win over protocol defaults (rank 1) via the sort +
-    /// `entry(..).or_insert`. Call after
+    /// (rank 0) win over protocol defaults (rank 1) via sorting and
+    /// deduplication. Call after
     /// [`Self::resolve_external_bands`] on an EXECUTION assembly.
     ///
     /// T0146 LEG-R: the harvest is NAME-driven — `ProtocolImpl.methods`
@@ -3392,11 +3392,13 @@ impl VbcModule {
                 });
         }
         // ---- Type-name ambiguity census. ----
+        let mut has_implementations = false;
         let mut base_count = Map::<&str, u32>::new();
         for td in self.types.iter() {
             if let Some(tname) = self.get_string(td.name)
                 && !tname.is_empty()
             {
+                has_implementations |= !td.protocols.is_empty();
                 *base_count.entry(base_of(tname)).or_insert(0) += 1;
             }
         }
@@ -3421,7 +3423,12 @@ impl VbcModule {
         // (tid, bare-name, rank, fid); rank 0 = the type's own body,
         // rank 1 = protocol default. String offsets do not sort lexically.
         let mut pending = List::<(u32, &str, u8, u32)>::new();
-        for descriptor in self.types.iter() {
+        // Only the first declaration of each remapped ID supplies defaults.
+        // Index its own methods by descriptor position, never by a sparse ID.
+        // An unnamed receiver cannot inherit, even if a later declaration
+        // with its ID has a usable name.
+        let mut surfaces = has_implementations.then(|| List::from_elem(None, self.types.len()));
+        for (position, descriptor) in self.types.iter().enumerate() {
             let tid = descriptor.id.0;
             let Some(tname) = self.get_string(descriptor.name) else {
                 continue;
@@ -3431,6 +3438,7 @@ impl VbcModule {
             }
             let tbase = base_of(tname);
             let t_unique = base_count.get(&tbase) == Some(&1);
+            let start = pending.len();
             // Rank 0 — the type's own method surface under its
             // canonical `<TypeName>.<bare>` spellings.
             if let Some(bares) = owner_index.get(&tbase) {
@@ -3440,6 +3448,10 @@ impl VbcModule {
                     }
                 }
             }
+            if let Some(ref mut rows) = surfaces {
+                // Scalar aliases and inherited methods are never defaults.
+                rows[position] = Some(start..pending.len());
+            }
             if let Some(id) = descriptor.canonical_scalar_type_id(tname)
                 && let Some(methods) = scalar_methods.get(&id.0)
             {
@@ -3447,32 +3459,26 @@ impl VbcModule {
                     pending.push((tid, bare, 0, fid));
                 }
             }
-            // Rank 1 — protocol defaults for every protocol this type
-            // implements (`ProtocolImpl.protocol` ids ARE remapped on
-            // import — the trustworthy half of the descriptor).
-            // `get_type` rides the ARCHIVE-TYPE-GLUE-IDS-1 O(1) reverse
-            // cache — a linear `types.iter().find` here was
-            // O(types × impls) and cost seconds per compile on the
-            // merged stdlib table.
-            for protocol_impl in descriptor.protocols.iter() {
-                let Some(ptd) = self.get_type(TypeId(protocol_impl.protocol.0)) else {
-                    continue;
-                };
-                let Some(pname) = self.get_string(ptd.name) else {
-                    continue;
-                };
-                if pname.is_empty() {
+        }
+        if let Some(rows) = surfaces {
+            let positions = self.types.positions();
+            // Rank 1 uses precisely the provider's rank 0 choice. The table
+            // is complete before this walk, including forward references.
+            // No receiver repeats overload resolution or name parsing.
+            for (receiver, own) in self.types.iter().zip(rows.iter()) {
+                if own.is_none() {
                     continue;
                 }
-                let pbase = base_of(pname);
-                let p_unique = base_count.get(&pbase) == Some(&1);
-                if let Some(bares) = owner_index.get(&pbase) {
-                    for (&bare, cands) in bares.iter() {
-                        if is_abstract_operator_method(bare) {
-                            continue;
-                        }
-                        if let Some(fid) = pick(cands, ptd.id.0, p_unique) {
-                            pending.push((tid, bare, 1, fid));
+                for edge in receiver.protocols.iter() {
+                    let Some(range) = positions.get(TypeId(edge.protocol.0))
+                        .and_then(|pos| rows[pos].as_ref())
+                    else {
+                        continue;
+                    };
+                    for index in range.clone() {
+                        let (_, bare, _, fid) = pending[index];
+                        if !is_abstract_operator_method(bare) {
+                            pending.push((receiver.id.0, bare, 1, fid));
                         }
                     }
                 }

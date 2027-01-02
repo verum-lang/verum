@@ -88,6 +88,44 @@ fn own_body_beats_defaults_then_lowest_slot_wins_independently_of_protocol_order
 }
 
 #[test]
+fn shared_defaults_follow_only_direct_implementations_of_the_first_descriptor() {
+    let mut m = VbcModule::new("defaults".into());
+    owner(&mut m, A, "Early", TypeKind::Record, &[P, P, Q]);
+    owner(&mut m, P, "Provider", TypeKind::Protocol, &[Q]);
+    owner(&mut m, B, "Late", TypeKind::Record, &[P]);
+    owner(&mut m, P, "Shadow", TypeKind::Protocol, &[]);
+    owner(&mut m, Q, "Parent", TypeKind::Protocol, &[]);
+    method(&mut m, "Provider.value", None);
+    let selected = method(&mut m, "Provider.value", Some(P));
+    let eq = method(&mut m, "Provider.eq", Some(P));
+    let shadow = method(&mut m, "Shadow.extra", Some(P));
+    let marker = method(&mut m, "Parent.marker", Some(Q));
+    let rows = [
+        (A, "marker", marker),
+        (A, "value", selected),
+        (B, "value", selected),
+        (P, "eq", eq),
+        (P, "extra", shadow),
+        (P, "marker", marker),
+        (P, "value", selected),
+        (Q, "marker", marker),
+    ];
+    check(&mut m, &rows);
+    assert_eq!(m.type_index_by_id(P), Some(1));
+    check(&mut m, &rows);
+}
+
+#[test]
+fn unnamed_first_protocol_blocks_defaults_from_a_later_descriptor_with_the_same_id() {
+    let mut m = VbcModule::new("missing".into());
+    owner(&mut m, P, "", TypeKind::Protocol, &[]);
+    owner(&mut m, A, "Cell", TypeKind::Record, &[P]);
+    owner(&mut m, P, "Shadow", TypeKind::Protocol, &[]);
+    let shadow = method(&mut m, "Shadow.extra", Some(P));
+    check(&mut m, &[(P, "extra", shadow)]);
+}
+
+#[test]
 fn ambiguity_stubs_and_bodyless_entries_cannot_introduce_names() {
     let mut m = VbcModule::new("omissions".into());
     owner(&mut m, A, "a.Packet<T>", TypeKind::Record, &[]);
