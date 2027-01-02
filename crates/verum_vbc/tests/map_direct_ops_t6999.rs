@@ -539,6 +539,65 @@ public fn exercise_unwrap_none_panics() -> Int {
 }
 "#;
 
+// T7027. Keep the receiver, declarations and Text/Int witnesses unchanged.
+// Even an occupied slot must observe the selected get body in both modes.
+#[test]
+fn selected_map_get_body_is_observable_on_an_occupied_slot() {
+    use verum_vbc::jit::JitPolicy;
+
+    let source = [
+        DIRECT_MAP_SOURCE,
+        r#"
+public fn observe_selected_get() -> Int {
+    let mut table: Map<Text, Int> = Map {
+        len: 0, cap: 0, entries: 0 as *mut Slot<Text, Int>, tombstones: 0
+    };
+    let _ = table.insert("hit", 17);
+    let answer: Maybe<Int> = table.get("hit");
+    table.release_table();
+    match answer {
+        Maybe.Some(v) => v,
+        Maybe.None => 91,
+    }
+}
+"#,
+    ]
+    .concat();
+    let always_none = source.replacen(
+        r#"Maybe.Some(unsafe { @intrinsic("map_storage_read_value", self, idx) })"#,
+        "Maybe.None",
+        1,
+    );
+    assert_ne!(always_none, source);
+    let ignored = source.replacen(
+        r#"Maybe.Some(unsafe { @intrinsic("map_storage_read_value", self, idx) })"#,
+        r#"let unused_word: V = unsafe { @intrinsic("map_storage_read_value", self, idx) }; Maybe.None"#,
+        1,
+    );
+    for (body, input, expected) in [
+        ("slot", &source, 17),
+        ("always None", &always_none, 91),
+        ("unused read", &ignored, 91),
+    ] {
+        let module = Arc::new(compile("core.collections.map", input).unwrap());
+        let entry = find_fn(&module, "observe_selected_get");
+        let run = |limit| {
+            let mut vm = Interpreter::try_new_validated(module.clone()).unwrap();
+            vm.state.config.jit_policy = JitPolicy::Disabled;
+            vm.state.config.max_instructions = limit;
+            vm.state.config.timeout_ms = 0;
+            vm.execute_function(entry).unwrap().try_as_i64().unwrap()
+        };
+        let limited = run(200_000);
+        let unlimited = run(0);
+        assert_eq!(
+            (limited, unlimited),
+            (expected, expected),
+            "Map.get<Text, Int> {body}, max_instructions=200000 returned {limited}, max_instructions=0 returned {unlimited}, expected {expected}"
+        );
+    }
+}
+
 // Text.new() adopts a null buffer with length and capacity zero. Construct
 // the descriptor directly so this isolated module needs no baked stdlib.
 fn check_empty_map_key(stored: &str, query: &str) {

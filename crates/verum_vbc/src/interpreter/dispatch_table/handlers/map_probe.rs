@@ -691,6 +691,8 @@ pub(crate) enum DirectMethodKind {
     MaybeUnwrap { maybe_tid: TypeId },
 }
 
+mod lookup;
+
 /// Classify `target` strictly from its module declarations (immutable for the
 /// lifetime of the linked image).
 #[cold]
@@ -729,7 +731,8 @@ pub(crate) fn classify_direct_method(
             };
             match &f.return_type {
                 TypeRef::Instantiated { base, .. } | TypeRef::Concrete(base)
-                    if is_canonical_maybe_sum(module, *base) =>
+                    if is_canonical_maybe_sum(module, *base)
+                        && lookup::proves_result(module, f, *base) =>
                 {
                     DirectMethodKind::MapGet {
                         map_tid,
