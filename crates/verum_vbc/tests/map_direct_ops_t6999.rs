@@ -393,9 +393,7 @@ public fn test_replace_oob() -> Int {
     assert!(format!("{e2}").contains("outside the allocation"), "got {e2}");
 }
 
-#[test]
-fn direct_map_get_insert_and_maybe_unwrap_preserve_semantics_and_zero_leaks() {
-    let src = r#"
+const DIRECT_MAP_SOURCE: &str = r#"
 module core.collections.map;
 
 type Slot<K, V> is { key: K, value: V, hash: Int, psl: Int };
@@ -522,7 +520,69 @@ public fn exercise_unwrap_none_panics() -> Int {
     m.get("missing_key_long").unwrap()
 }
 "#;
-    let module = Arc::new(compile("core.collections.map", src).unwrap());
+
+// Text.new() adopts a null buffer with length and capacity zero. Construct
+// the descriptor directly so this isolated module needs no baked stdlib.
+fn check_empty_map_key(stored: &str, query: &str) {
+    let src = format!(r#"{DIRECT_MAP_SOURCE}
+fn empty_descriptor() -> Text {{
+    unsafe {{ @intrinsic("text_adopt_owned", 0 as *mut Byte, 0, 0) }}
+}}
+
+implement<K, V> Map<K, V> {{
+    fn init_bucket(&mut self, slot: Slot<K, V>) {{
+        unsafe {{
+            @intrinsic("map_storage_clear_control", self, 0, 0);
+            @intrinsic("map_storage_init", self, 0, slot);
+        }}
+    }}
+
+    fn take_bucket(&mut self) -> Slot<K, V> {{
+        unsafe {{ @intrinsic("map_storage_take", self, 0, 0) }}
+    }}
+}}
+
+public fn exercise_empty_key() -> Int {{
+    let raw = unsafe {{ @intrinsic("cbgr_allocate", 32, 8) }};
+    let mut m: Map<Text, Int> = Map {{
+        len: 1, cap: 1, entries: raw as *mut Slot<Text, Int>, tombstones: 0,
+    }};
+    m.init_bucket(Slot {{ key: {stored}, value: 17, hash: 1, psl: 0 }});
+    let first = m.get({query}).unwrap();
+    let old = m.insert({query}, 23).unwrap();
+    let last = m.get({query}).unwrap();
+    let n = m.len;
+    let slot = m.take_bucket();
+    unsafe {{ @intrinsic("cbgr_deallocate", raw); }}
+    if first == 17 && old == 17 && last == 23 && n == 1 && slot.value == 23 {{ 1 }} else {{ 0 }}
+}}
+"#);
+    let module = Arc::new(compile("core.collections.map", &src).unwrap());
+    let f = find_fn(&module, "exercise_empty_key");
+    let run = |limit| {
+        let mut vm = Interpreter::try_new_validated(module.clone()).unwrap();
+        vm.state.config.max_instructions = limit;
+        assert_eq!(vm.execute_function(f).unwrap().try_as_i64(), Some(1));
+        vm.state.global_instruction_count
+    };
+    let direct = run(0);
+    let ordinary = run(200_000);
+    assert!(direct < ordinary, "expected direct Map calls to skip the VBC bodies");
+}
+
+#[test]
+fn map_empty_descriptor_slot_matches_inline_query() {
+    check_empty_map_key("empty_descriptor()", r#""""#);
+}
+
+#[test]
+fn map_inline_empty_slot_matches_descriptor_query() {
+    check_empty_map_key(r#""""#, "empty_descriptor()");
+}
+
+#[test]
+fn direct_map_get_insert_and_maybe_unwrap_preserve_semantics_and_zero_leaks() {
+    let module = Arc::new(compile("core.collections.map", DIRECT_MAP_SOURCE).unwrap());
     let f_ok = find_fn(&module, "exercise_direct_map_ops");
     let f_panic = find_fn(&module, "exercise_unwrap_none_panics");
 

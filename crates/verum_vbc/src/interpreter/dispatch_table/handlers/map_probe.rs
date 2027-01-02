@@ -268,6 +268,29 @@ fn resolve_builtin_key_type(state: &InterpreterState, key_type: &TypeRef) -> Opt
     }
 }
 
+/// The query is already checked. A stored Text.new() can have a zero
+/// length and no backing allocation. Validate its read rights even then.
+#[inline]
+fn text_key_matches(
+    state: &InterpreterState,
+    slot_key: Value,
+    query_val: Value,
+    query_bytes: &[u8],
+) -> InterpreterResult<bool> {
+    if slot_key.to_bits() == query_val.to_bits() {
+        return Ok(true);
+    }
+    if slot_key.is_small_string() {
+        return Ok(slot_key.as_small_string().as_bytes() == query_bytes);
+    }
+    let storage = text_storage::TextStorage::checked(state, slot_key)?;
+    if storage.len != query_bytes.len() {
+        return Ok(false);
+    }
+    let key = text_storage::CheckedTextBytes::from_storage(state, storage)?;
+    Ok(key.as_slice() == query_bytes)
+}
+
 /// Execute `MemSubOpcode::MapProbeKey` (0x3D, VBC 2.167):
 /// `[dst, entries, cap, start_probed, target_hash, key_ref, slot_size: u8, hash_offset: u8, key_offset: u8, key_type: TypeRef]`.
 ///
@@ -355,16 +378,13 @@ pub(super) fn probe_key(state: &mut InterpreterState) -> InterpreterResult<Dispa
             let place = cbgr_helpers::resolve_receiver_place(state, state.get_reg(key_reg))?;
             byte_span::require(place.capabilities.0, Capabilities::READ & !place.capabilities.0)?;
             let query_val = place.value;
-            let small;
-            let query_bytes: &[u8] = if query_val.is_small_string() {
-                small = query_val.as_small_string();
-                small.as_bytes()
+            let query = if query_val.is_small_string() {
+                text_storage::CheckedTextBytes::Small(query_val.as_small_string())
             } else {
                 let storage = text_storage::TextStorage::checked(state, query_val)?;
-                storage.read_extent(state)?;
-                // SAFETY: `read_extent` verified `[data .. data + len]` is live under `&InterpreterState`.
-                unsafe { std::slice::from_raw_parts(storage.data, storage.len) }
+                text_storage::CheckedTextBytes::from_storage(state, storage)?
             };
+            let query_bytes = query.as_slice();
             while probed < cap_u {
                 let idx = (start_idx + probed) & mask;
                 let base = unsafe { entries_ptr.add(idx * slot_size) };
@@ -376,24 +396,7 @@ pub(super) fn probe_key(state: &mut InterpreterState) -> InterpreterResult<Dispa
                 }
                 if slot_hash == target_hash {
                     let slot_key = unsafe { base.add(key_offset).cast::<Value>().read() };
-                    let matched = if slot_key.to_bits() == query_val.to_bits() {
-                        // `query_val` was already validated above as a live Text or SmallString.
-                        true
-                    } else if slot_key.is_small_string() {
-                        slot_key.as_small_string().as_bytes() == query_bytes
-                    } else {
-                        let s_storage = text_storage::TextStorage::checked(state, slot_key)?;
-                        if s_storage.len == query_bytes.len() {
-                            s_storage.read_extent(state)?;
-                            // SAFETY: `read_extent` verified the complete byte range.
-                            let slot_bytes =
-                                unsafe { std::slice::from_raw_parts(s_storage.data, s_storage.len) };
-                            slot_bytes == query_bytes
-                        } else {
-                            false
-                        }
-                    };
-                    if matched {
+                    if text_key_matches(state, slot_key, query_val, query_bytes)? {
                         state.set_reg(dst, Value::try_from_i64(idx as i64)?);
                         return Ok(DispatchResult::Continue);
                     }
@@ -882,23 +885,7 @@ fn probe_canonical_text_slot(
         }
         if slot_hash == target_hash {
             let slot_key = unsafe { base.add(CANONICAL_SLOT_KEY_OFF).cast::<Value>().read() };
-            let matched = if slot_key.to_bits() == query_val.to_bits() {
-                true
-            } else if slot_key.is_small_string() {
-                slot_key.as_small_string().as_bytes() == query_bytes
-            } else {
-                let s_storage = text_storage::TextStorage::checked(state, slot_key)?;
-                if s_storage.len == query_bytes.len() {
-                    s_storage.read_extent(state)?;
-                    // SAFETY: `read_extent` verified the complete byte range.
-                    let slot_bytes =
-                        unsafe { std::slice::from_raw_parts(s_storage.data, s_storage.len) };
-                    slot_bytes == query_bytes
-                } else {
-                    false
-                }
-            };
-            if matched {
+            if text_key_matches(state, slot_key, query_val, query_bytes)? {
                 return Ok(Some((idx, slot_key)));
             }
         }

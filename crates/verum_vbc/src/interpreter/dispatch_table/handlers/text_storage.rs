@@ -216,7 +216,13 @@ impl CheckedTextBytes {
             }
             input.value
         };
-        let storage = TextStorage::checked(state, direct)?;
+        Self::from_storage(state, TextStorage::checked(state, direct)?)
+    }
+
+    #[inline]
+    pub(super) fn from_storage(
+        state: &InterpreterState, storage: TextStorage,
+    ) -> InterpreterResult<Self> {
         storage.read_extent(state)?;
         Ok(Self::Heap {
             ptr: storage.data,
@@ -232,7 +238,7 @@ impl CheckedTextBytes {
                 if *len == 0 {
                     &[]
                 } else {
-                    // SAFETY: `resolve` verified live allocation membership, producer
+                    // SAFETY: `from_storage` verified live allocation membership, producer
                     // receipt, and READ capability for `[ptr .. ptr + len)`.
                     unsafe { std::slice::from_raw_parts(*ptr, *len) }
                 }
@@ -265,12 +271,7 @@ impl CheckedTextBytes {
             super::byte_span::require(header.capabilities, Capabilities::READ)?;
             return Ok(None);
         }
-        let storage = TextStorage::from_record(record)?;
-        storage.read_extent(state)?;
-        Ok(Some(CheckedTextBytes::Heap {
-            ptr: storage.data,
-            len: storage.len,
-        }))
+        Self::from_storage(state, TextStorage::from_record(record)?).map(Some)
     }
 }
 
