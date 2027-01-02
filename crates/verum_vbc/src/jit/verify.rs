@@ -3589,6 +3589,64 @@ enum OsrEntryKind {
     },
 }
 
+// Stage 2 overwrites a complete input row on first visit. Pack only
+// reached, non-deopt rows, in discovery order, and reuse both allocations
+// between passes. A stored end is positive because the frame is nonempty.
+struct ForwardKinds {
+    ends: List<Option<std::num::NonZeroU32>>,
+    cells: List<Option<OsrEntryKind>>,
+    width: usize,
+}
+
+impl ForwardKinds {
+    fn new(len: usize, active: usize, width: usize) -> Self {
+        const { assert!(MAX_JIT_INSTRUCTIONS * MAX_JIT_REGISTERS as usize <= u32::MAX as usize) };
+        debug_assert!(active <= len && len <= MAX_JIT_INSTRUCTIONS);
+        debug_assert!((1..=usize::from(MAX_JIT_REGISTERS)).contains(&width));
+        Self {
+            ends: List::from_elem(None, len),
+            cells: List::with_capacity(active * width),
+            width,
+        }
+    }
+
+    fn start(&mut self, entry: &[Option<OsrEntryKind>]) {
+        if !self.cells.is_empty() {
+            self.ends.as_mut_slice().fill(None);
+            self.cells.clear();
+        }
+        self.merge(0, entry);
+    }
+
+    fn row(&self, pc: usize) -> &[Option<OsrEntryKind>] {
+        let end = self.ends[pc]
+            .expect("only visited rows enter the worklist")
+            .get() as usize;
+        &self.cells.as_slice()[end - self.width..end]
+    }
+
+    // Stage 2 only fills missing constraints. Stage 3 still checks the
+    // complete kind lattice, including incompatible incoming kinds.
+    fn merge(&mut self, pc: usize, incoming: &[Option<OsrEntryKind>]) -> bool {
+        debug_assert_eq!(incoming.len(), self.width);
+        let Some(end) = self.ends[pc] else {
+            self.cells.extend(incoming.iter().copied());
+            self.ends[pc] = std::num::NonZeroU32::new(self.cells.len() as u32);
+            return true;
+        };
+        let end = end.get() as usize;
+        let mut changed = false;
+        let row = &mut self.cells.as_mut_slice()[end - self.width..end];
+        for (old, &new) in row.iter_mut().zip(incoming) {
+            if old.is_none() && new.is_some() {
+                *old = new;
+                changed = true;
+            }
+        }
+        changed
+    }
+}
+
 fn rep_to_osr_entry_kind(rep: ValueRep) -> Option<OsrEntryKind> {
     match rep {
         ValueRep::UnboxedI64 => Some(OsrEntryKind::Int),
@@ -5795,6 +5853,7 @@ fn verify_loop_regions(
             exit_pc_to_slot.insert(fall_pc, 0);
             exit_pcs.push(fall_pc);
         }
+        let mut active_rows = 0;
         let mut live_backedge_found = false;
         let mut has_cold_stubs = has_cold_deopt;
         for rel in 0..body_len {
@@ -5827,6 +5886,7 @@ fn verify_loop_regions(
             }
             let full_idx = start_idx + rel;
             let (pc, next_pc, ref instr) = decoded[full_idx];
+            active_rows += 1;
             loop_has_runtime_ops |= needs_runtime(instr, rel);
             if let Some(d) = osr_instr_def(instr) {
                 written_mask[usize::from(d.0)] = true;
@@ -6320,6 +6380,7 @@ fn verify_loop_regions(
                 continue 'interval;
             }
         }
+        let mut forward = None;
         for _pass in 0..6 {
             // Only a live-in array can contribute a constraint in this pass.
             if !entry_kinds.iter().any(|k| matches!(k, Some(OsrEntryKind::Array { .. }))) {
@@ -6327,17 +6388,13 @@ fn verify_loop_regions(
             }
             let mut progress = false;
             // Forward scalar/array propagation for this pass.
-            let mut fwd: Vec<Vec<Option<OsrEntryKind>>> = vec![vec![None; n_regs]; body_len];
-            let mut fwd_vis = vec![false; body_len];
-            fwd[0].copy_from_slice(&entry_kinds);
-            fwd_vis[0] = true;
+            let fwd = forward.get_or_insert_with(|| ForwardKinds::new(body_len, active_rows, n_regs));
+            fwd.start(&entry_kinds);
             let mut cur = List::from_elem(None, n_regs);
             let mut wl = vec![0usize];
             while let Some(rel) = wl.pop() {
-                if loop_deopt[rel] {
-                    continue;
-                }
-                cur.copy_from_slice(&fwd[rel]);
+                debug_assert!(!loop_deopt[rel]);
+                cur.copy_from_slice(fwd.row(rel));
                 let instr = &decoded[start_idx + rel].2;
                 match instr {
                     Instruction::LoadI { dst, .. }
@@ -6597,21 +6654,9 @@ fn verify_loop_regions(
                     _ => {}
                 }
                 for &s in succs[rel].iter().flatten() {
-                    if !fwd_vis[s] {
-                        fwd_vis[s] = true;
-                        fwd[s].copy_from_slice(&cur);
+                    // Cold barriers have no transfer or native successors.
+                    if !loop_deopt[s] && fwd.merge(s, &cur) {
                         wl.push(s);
-                    } else {
-                        let mut ch = false;
-                        for r in 0..n_regs {
-                            if fwd[s][r].is_none() && cur[r].is_some() {
-                                fwd[s][r] = cur[r];
-                                ch = true;
-                            }
-                        }
-                        if ch {
-                            wl.push(s);
-                        }
                     }
                 }
             }
@@ -6889,6 +6934,8 @@ fn verify_loop_regions(
                 break;
             }
         }
+
+        drop(forward);
 
         // Convert solved live-in registers into `view_params` + `live_in_scalars`.
         let mut view_params: List<VerifiedArrayViewParam> = List::new();

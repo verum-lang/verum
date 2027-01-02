@@ -13,6 +13,32 @@ use crate::{
 use verum_common::{List, Map};
 
 #[test]
+fn forward_kinds_reset_sparse_rows_and_only_fill_unknown_slots() {
+    use super::{
+        ForwardKinds,
+        OsrEntryKind::{Bool, Float, Int},
+    };
+    let tail = MAX_JIT_INSTRUCTIONS - 1;
+    let mut rows = ForwardKinds::new(MAX_JIT_INSTRUCTIONS, 3, 3);
+    for (a, b) in [(tail, 1), (1, tail), (tail, 1)] {
+        rows.start(&[None, Some(Int), None]);
+        assert_eq!(rows.row(0), &[None, Some(Int), None]);
+        let base = rows.cells.as_slice().as_ptr();
+        assert!(rows.merge(a, &[None; 3]));
+        assert_eq!(rows.row(a), &[None; 3]);
+        assert!(rows.merge(b, &[Some(Int), Some(Float), None]));
+        assert!(rows.merge(a, &[Some(Bool), None, Some(Int)]));
+        assert!(!rows.merge(a, &[Some(Float), None, None]));
+        assert!(rows.merge(0, &[Some(Float), Some(Bool), None]));
+        assert_eq!(rows.row(a), &[Some(Bool), None, Some(Int)]);
+        assert_eq!(rows.row(b), &[Some(Int), Some(Float), None]);
+        assert_eq!(rows.row(0), &[Some(Float), Some(Int), None]);
+        assert_eq!(rows.cells.len(), 9);
+        assert_eq!(base, rows.cells.as_slice().as_ptr());
+    }
+}
+
+#[test]
 fn full_indices_preserve_zero_boundaries_and_relocated_byte_pcs() {
     let last = MAX_JIT_INSTRUCTIONS - 1;
     assert_eq!(std::mem::size_of::<Option<FullIndex>>(), 2);
