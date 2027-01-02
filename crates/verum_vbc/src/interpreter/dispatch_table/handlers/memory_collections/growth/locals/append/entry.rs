@@ -504,9 +504,8 @@ impl Locals {
             return;
         }
         e.awaiting = false;
-        // The selected append has consumed exactly its receiver and
-        // one element. It may also discharge an unrelated earlier list.
-        Self::selected_detach_operands(state, owner, args, 1);
+        // This updates only the builder. The selecting CallM discharges
+        // earlier lists with its actual operand range after the store.
         e.last_append = Some(state.pc());
         b.count += 1;
         if let Some((new, cap)) = next {

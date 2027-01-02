@@ -491,3 +491,119 @@ fn direct_map_result_allocation_precedes_key_retirement_and_replacement() {
         assert_eq!(state.heap.allocated(), initial);
     }
 }
+
+#[test]
+fn failed_selected_push_keeps_the_original_owner_and_allows_a_fresh_entry() {
+    use crate::{
+        FunctionDescriptor, Instruction as I, Reg, TypeRef, VbcModule,
+        bytecode::encode_instructions_with_fixup,
+        instruction::RegRange,
+        interpreter::{InterpreterState, execute_table_with_args},
+        module::ParamDescriptor,
+        value::Capabilities,
+    };
+    let mut m = VbcModule::new("list.grow".into());
+    let mut f = FunctionDescriptor::new(m.intern_string("append"));
+    f.id = crate::FunctionId(0);
+    f.register_count = 4;
+    for ty in [TypeId::LIST, TypeId::TEXT, TypeId::TEXT] {
+        f.params.push(ParamDescriptor {
+            type_ref: TypeRef::Concrete(ty),
+            ..Default::default()
+        });
+    }
+    let ops = [
+        I::RefLocal {
+            dst: Reg(3),
+            src: Reg(0),
+        },
+        I::CallM {
+            dst: Reg(2),
+            receiver: Reg(3),
+            method_id: m.intern_string("push").0,
+            args: RegRange::new(Reg(1), 1),
+        },
+        I::Ret { value: Reg(2) },
+    ];
+    f.bytecode_length = encode_instructions_with_fixup(&ops, &mut m.bytecode) as u32;
+    let entry = m.add_function(f);
+    m.header.function_table_count = 1;
+    let mut s = InterpreterState::new(m.into());
+
+    let stored = s.heap.alloc_text_copy(b"original list element").unwrap();
+    let incoming = s.heap.alloc_text_copy(b"transferred exactly once").unwrap();
+    let first = Value::from_ptr(stored.as_ptr());
+    let old = s
+        .heap
+        .alloc_array_prefix(TypeId::LIST, 1, 1, first)
+        .unwrap();
+    let loan = s
+        .heap
+        .project_object_field(old.as_ptr().addr(), 0, Capabilities::READ_ONLY)
+        .unwrap();
+    let one = Value::from_i64(1);
+    let slots = [one, one, Value::from_ptr(old.as_ptr())];
+    let owner = s
+        .heap
+        .alloc_with_init(TypeId::LIST, size_of::<[Value; 3]>(), |data| {
+            for (word, value) in data.chunks_exact_mut(size_of::<Value>()).zip(slots) {
+                word.copy_from_slice(&value.to_bits().to_ne_bytes());
+            }
+        })
+        .unwrap();
+    let args = [
+        Value::from_ptr(owner.as_ptr()),
+        Value::from_ptr(incoming.as_ptr()),
+        first,
+    ];
+    let identity = (owner.generation(), owner.epoch());
+    let before = s.heap.stats().clone();
+    let bytes = s.heap.allocated();
+    let requested = OBJECT_HEADER_SIZE + 8 * size_of::<Value>();
+    // Fail only the checked Heap charge. CallM has already issued the
+    // receiver and arguments. Its destination still contains a live alias.
+    s.heap.allocated = usize::MAX;
+    let failed = execute_table_with_args(&mut s, entry, &args);
+    s.heap.allocated = bytes;
+    assert!(
+        matches!(failed, Err(InterpreterError::OutOfMemory { requested: n, available: 0 }) if n == requested)
+    );
+    assert_eq!(s.heap.stats().total_allocs, before.total_allocs);
+    assert_eq!(s.heap.stats().total_frees, before.total_frees);
+    let read = |object: &Object, i: usize| {
+        let word = object
+            .data_slice()
+            .chunks_exact(size_of::<Value>())
+            .nth(i)
+            .unwrap();
+        Value::from_bits(u64::from_ne_bytes(word.try_into().unwrap()))
+    };
+    assert!(s.heap.contains(owner.as_ptr()));
+    for (i, expected) in slots.into_iter().enumerate() {
+        assert_eq!(read(&owner, i).to_bits(), expected.to_bits());
+        assert_eq!(s.get_reg(Reg(i as u16)).to_bits(), args[i].to_bits());
+    }
+    assert!(s.heap.thin_ref(loan).is_ok());
+    assert!(s.heap.contains(incoming.as_ptr()));
+    assert!(s.heap.contains(stored.as_ptr()));
+    assert_eq!(read(&old, 0).to_bits(), first.to_bits());
+
+    // Re-enter without resetting the VM or resuming the failed push.
+    let result = execute_table_with_args(&mut s, entry, &args).unwrap();
+    assert_eq!(result.to_bits(), Value::unit().to_bits());
+    assert_eq!(s.heap.stats().total_allocs - before.total_allocs, 1);
+    assert_eq!(s.heap.stats().total_frees, before.total_frees);
+    assert_eq!(s.heap.allocated() - bytes, requested);
+    assert!(s.heap.contains(owner.as_ptr()));
+    assert_eq!((owner.generation(), owner.epoch()), identity);
+    assert_eq!(read(&owner, 0).try_as_i64(), Some(2));
+    let view = s
+        .heap
+        .exact_backing(read(&owner, 2).as_ptr::<u8>())
+        .unwrap();
+    let grown = s.heap.get_object(view.data).unwrap();
+    assert_eq!(read(&grown, 0).to_bits(), first.to_bits());
+    assert_eq!(read(&grown, 1).to_bits(), args[1].to_bits());
+    assert!(s.heap.thin_ref(loan).is_ok());
+    assert_eq!(read(&old, 0).to_bits(), first.to_bits());
+}

@@ -7584,12 +7584,7 @@ fn dispatch_primitive_method(
                 name if is_list && crate::intrinsics::registry::appends_owned_element(
                     verum_common::well_known_types::WellKnownType::List, name, usize::from(args.count),
                 ) => {
-                    let caller_base = state.reg_base();
-                    let new_val = state.registers.get(caller_base, Reg(args.start.0));
-                    // eprintln!("[DEBUG List::push] receiver={:?}, new_val={:?}", *receiver, new_val);
-                    list_push(state, *receiver, new_val)?;
-                    super::memory_collections::Locals::selected_detach_operands(state, *receiver, *args, 1);
-                    return Ok(Some(Value::unit()));
+                    return push_selected(state, *receiver, *args).map(Some);
                 }
                 "contains" => {
                     // `List.contains(&value)` and `[..].contains(&value)` lower
@@ -11051,6 +11046,26 @@ pub(super) fn unwrap_maybe_some(value: Value) -> Option<Value> {
     Some(payload)
 }
 
+/// The registry selected a unary push. Transfer the actual argument and
+/// discharge this CallM exactly once, after publication but before any
+/// destination write. Internal stores in insert and extend lack this grant.
+#[inline]
+fn push_selected(
+    state: &mut InterpreterState,
+    receiver: Value,
+    args: RegRange,
+) -> InterpreterResult<Value> {
+    debug_assert_eq!(args.count, 1);
+    let element = state.get_reg(args.start);
+    list_push(state, receiver, element)?;
+    super::memory_collections::Locals::selected_detach_operands(state, receiver, args, 1);
+    Ok(Value::unit())
+}
+
+#[cfg(test)]
+#[path = "../../../../tests/interpreter/list_method_push.rs"]
+mod list_method_push;
+
 /// Push a value onto a List or BYTE_LIST.
 /// Both share `[len: Value(i64), cap: Value(i64), backing: Value(ptr)]`
 /// header; element stride dispatches on `list.type_id`:
@@ -11631,10 +11646,7 @@ pub(super) fn dispatch_array_method(
         name if header.type_id.is_list_like() && crate::intrinsics::registry::appends_owned_element(
             verum_common::well_known_types::WellKnownType::List, name, usize::from(args.count),
         ) => {
-            let new_val = state.registers.get(caller_base, Reg(args.start.0));
-            list_push(state, receiver, new_val)?;
-            super::memory_collections::Locals::selected_detach_operands(state, receiver, *args, 1);
-            Ok(Some(Value::unit()))
+            push_selected(state, receiver, *args).map(Some)
         }
         "pop" => {
             if header.type_id != TypeId::LIST {
