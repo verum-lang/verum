@@ -204,6 +204,24 @@ pub(crate) fn runtime_maybe_scalar_drop_base(ty: &TypeRef) -> Option<TypeId> {
         .then_some(*base)
 }
 
+/// Structural check on a verified `CloneTyped` / `DropTyped` fixed scalar array
+/// operand `[Float; N]` / `[Int; N]` (`N > 0`) admitted by native whole-function
+/// local-alloc lowering (Wave 5C-3B).
+#[inline]
+pub(crate) fn runtime_scalar_array_type(ty: &TypeRef) -> Option<(ArrayElemKind, u64)> {
+    let TypeRef::Array { element, length } = ty else {
+        return None;
+    };
+    if *length == 0 {
+        return None;
+    }
+    match element.as_ref() {
+        TypeRef::Concrete(id) if *id == TypeId::FLOAT => Some((ArrayElemKind::Float, *length)),
+        TypeRef::Concrete(id) if *id == TypeId::INT => Some((ArrayElemKind::Int, *length)),
+        _ => None,
+    }
+}
+
 /// True iff `item` lowers via a `JitRuntimeBridge` callout (flushing dirty
 /// cached registers before the op and retiring metered steps inline).
 #[inline]
@@ -221,9 +239,15 @@ pub(crate) fn is_runtime_bridge_item(item: &VerifiedInstruction) -> bool {
         Instruction::TextExtended { sub_op, operands } => {
             decode_runtime_text_op(*sub_op, operands).is_some()
         }
-        Instruction::Concat { .. } => true,
+        Instruction::Concat { .. }
+        | Instruction::NewList { .. }
+        | Instruction::ListPush { .. }
+        | Instruction::New { .. } => true,
         Instruction::LoadK { .. } => item.const_bits.is_none(),
-        Instruction::CloneTyped { type_ref: TypeRef::Concrete(TypeId::TEXT), .. } => true,
+        Instruction::CloneTyped { type_ref, .. } => {
+            matches!(type_ref, TypeRef::Concrete(TypeId::TEXT))
+                || runtime_scalar_array_type(type_ref).is_some()
+        }
         Instruction::DropTyped { src, type_ref } => {
             let kind = item.in_slot_kinds.get(usize::from(src.0));
             (matches!(type_ref, TypeRef::Concrete(id) if *id == TypeId::TEXT)
@@ -232,7 +256,16 @@ pub(crate) fn is_runtime_bridge_item(item: &VerifiedInstruction) -> bool {
                     && matches!(kind, Some(&ScalarSlotKind::TextList | &ScalarSlotKind::Unit)))
                 || (runtime_maybe_scalar_drop_base(type_ref).is_some()
                     && matches!(kind, Some(&ScalarSlotKind::TaggedValue | &ScalarSlotKind::Unit)))
+                || (runtime_scalar_array_type(type_ref).is_some()
+                    && matches!(
+                        kind,
+                        Some(&ScalarSlotKind::ArrayView { .. } | &ScalarSlotKind::Unit)
+                    ))
         }
+        Instruction::SetF { obj, .. } => matches!(
+            item.in_slot_kinds.get(usize::from(obj.0)),
+            Some(&ScalarSlotKind::OwnedRecord { .. })
+        ),
         Instruction::Len { arr, .. } | Instruction::GetE { arr, .. } => {
             item.in_slot_kinds.get(usize::from(arr.0)) == Some(&ScalarSlotKind::TextList)
         }
@@ -730,6 +763,7 @@ pub(crate) fn instr_uses_defs(
             if matches!(type_ref, TypeRef::Concrete(id) if *id == TypeId::TEXT)
                 || runtime_list_text_drop_base(type_ref).is_some()
                 || runtime_maybe_scalar_drop_base(type_ref).is_some()
+                || runtime_scalar_array_type(type_ref).is_some()
             {
                 on_use(src.0);
                 on_def(src.0);
@@ -840,6 +874,13 @@ pub(crate) fn instr_uses_defs(
         Instruction::Len { dst, arr, .. } => {
             on_use(arr.0);
             on_def(dst.0);
+        }
+        Instruction::NewList { dst, .. } | Instruction::New { dst, .. } => {
+            on_def(dst.0);
+        }
+        Instruction::ListPush { list, val } => {
+            on_use(list.0);
+            on_use(val.0);
         }
         Instruction::GetE { dst, arr, idx } => {
             on_use(arr.0);
@@ -1186,6 +1227,7 @@ fn compute_loop_reg_plan(
                 ScalarSlotKind::Unit
                 | ScalarSlotKind::TaggedValue
                 | ScalarSlotKind::TextList
+                | ScalarSlotKind::OwnedRecord { .. }
                 | ScalarSlotKind::ArrayView { .. }
                 | ScalarSlotKind::RecordView { .. } => {
                     int_ok[r] = false;
@@ -1696,6 +1738,7 @@ fn compute_loop_reg_plan(
                     region.view_params[v].kind,
                     ViewKind::List { .. }
                         | ViewKind::DynamicArray { .. }
+                        | ViewKind::LocalOwned { .. }
                         | ViewKind::RecordFieldArray { fixed_len: None, .. }
                 )
             {
@@ -1813,6 +1856,8 @@ pub(crate) fn instr_unconditional_def(item: &VerifiedInstruction) -> Option<u16>
         | Instruction::UnaryF { dst, .. }
         | Instruction::CmpF { dst, .. }
         | Instruction::Len { dst, .. }
+        | Instruction::NewList { dst, .. }
+        | Instruction::New { dst, .. }
         | Instruction::GetE { dst, .. }
         | Instruction::GetF { dst, .. }
         | Instruction::Concat { dst, .. }
@@ -1828,7 +1873,8 @@ pub(crate) fn instr_unconditional_def(item: &VerifiedInstruction) -> Option<u16>
         Instruction::DropTyped { src, type_ref }
             if matches!(type_ref, TypeRef::Concrete(id) if *id == TypeId::TEXT)
                 || runtime_list_text_drop_base(type_ref).is_some()
-                || runtime_maybe_scalar_drop_base(type_ref).is_some() =>
+                || runtime_maybe_scalar_drop_base(type_ref).is_some()
+                || runtime_scalar_array_type(type_ref).is_some() =>
         {
             Some(src.0)
         }

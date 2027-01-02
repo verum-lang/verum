@@ -107,6 +107,26 @@ impl Records {
 }
 
 impl Locals {
+    /// Hand off a private record (and its freshly cloned fixed-array fields)
+    /// constructed and returned by a whole-function native JIT execution to the
+    /// caller frame's `Records` tracker via [`Self::transferred`].
+    pub(crate) fn handoff_native_returned_record(
+        state: &mut InterpreterState,
+        record: &Object,
+        field_objects: &[Option<(Object, Object, usize)>],
+    ) -> Maybe<()> {
+        if field_objects.len() > MAX_FIELDS {
+            return None;
+        }
+        let mut fields: [Maybe<Field>; MAX_FIELDS] = [const { None }; MAX_FIELDS];
+        for (slot, entry) in fields.iter_mut().zip(field_objects.iter()) {
+            if let Some((owner, backing, len)) = entry {
+                *slot = Some(Field::issued(owner, backing, *len));
+            }
+        }
+        Self::transferred(state, record, fields)
+    }
+
     pub(super) fn transferred(
         state: &mut InterpreterState,
         record: &Object,

@@ -55,8 +55,17 @@ pub const MAX_JIT_INSTRUCTIONS: usize = 8192;
 /// array views) admitted into one baseline JIT region.
 pub const MAX_JIT_VIEWS: usize = 12;
 
+/// Sentinel `VerifiedArrayViewParam::param_idx` for a local-owned array view
+/// created inside a whole-function native JIT region by `NewList` (Wave 5C-3B).
+/// Distinguishes local owned arrays (whose live heap `Value` pointer resides in
+/// `regs[r]`) from borrowed incoming parameter views.
+pub const LOCAL_OWNED_VIEW_PARAM: u16 = u16::MAX;
+
 /// Maximum fields in a concrete record view (fits AArch64 scaled imm12).
 const MAX_RECORD_VIEW_FIELDS: usize = 256;
+
+/// Maximum fields in a locally constructed owned record (matches `Locals::records`).
+const MAX_LOCAL_OWNED_RECORD_FIELDS: usize = 8;
 
 /// Element representation of a declaration-verified borrowed array/list view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,6 +99,10 @@ pub enum ViewKind {
         elem: ArrayElemKind,
         fixed_len: Option<u64>,
     },
+    /// Frame-local mutable scalar array/list allocated inside this native region
+    /// by `NewList` and populated by `ListPush`/`SetE` (Wave 5C-3B).
+    /// Zero-initialized at entry; populated dynamically by `jit_rt_new_list`.
+    LocalOwned { elem: ArrayElemKind },
 }
 
 /// One declaration-verified borrowed view (parameter or derived record field)
@@ -292,6 +305,9 @@ impl VerifiedInstruction {
                 | Instruction::MemExtended { .. }
                 | Instruction::Concat { .. }
                 | Instruction::TextExtended { .. }
+                | Instruction::NewList { .. }
+                | Instruction::ListPush { .. }
+                | Instruction::New { .. }
                 | Instruction::TryBegin { .. }
                 | Instruction::TryEnd
                 | Instruction::BinaryI { op: BinaryIntOp::Div | BinaryIntOp::Mod, .. } => true,
@@ -304,14 +320,22 @@ impl VerifiedInstruction {
                     matches!(type_ref, TypeRef::Concrete(id) if *id == TypeId::TEXT)
                         || super::backend::runtime_list_text_drop_base(type_ref).is_some()
                         || super::backend::runtime_maybe_scalar_drop_base(type_ref).is_some()
+                        || super::backend::runtime_scalar_array_type(type_ref).is_some()
                 }
-                Instruction::CloneTyped { type_ref: TypeRef::Concrete(id), .. } => {
-                    *id == TypeId::TEXT
+                Instruction::CloneTyped { type_ref, .. } => {
+                    matches!(type_ref, TypeRef::Concrete(TypeId::TEXT))
+                        || super::backend::runtime_scalar_array_type(type_ref).is_some()
                 }
                 Instruction::GetF { .. } => {
                     !matches!(self.resolved_field_kind, Some(ScalarSlotKind::ArrayView { .. }))
                 }
-                Instruction::SetF { .. } => self.resolved_field_kind != Some(ScalarSlotKind::Bool),
+                Instruction::SetF { obj, .. } => {
+                    self.resolved_field_kind != Some(ScalarSlotKind::Bool)
+                        || matches!(
+                            self.in_slot_kinds.get(usize::from(obj.0)),
+                            Some(ScalarSlotKind::OwnedRecord { .. })
+                        )
+                }
                 _ => false,
             }
         {
@@ -393,6 +417,10 @@ pub enum ScalarSlotKind {
         field_count: u16,
         writable: bool,
     },
+    /// Locally constructed concrete non-Text record allocated by `New` inside
+    /// a whole-function native region (Wave 5C-3B). Carries its live heap
+    /// `Value` pointer bits in `regs[r]`.
+    OwnedRecord { type_id: TypeId, field_count: u16 },
 }
 
 impl ScalarSlotKind {
@@ -418,7 +446,17 @@ impl ScalarSlotKind {
     pub fn is_live_value(self) -> bool {
         matches!(
             self,
-            Self::Int | Self::Float | Self::Bool | Self::Unit | Self::TaggedValue | Self::TextList
+            Self::Int
+                | Self::Float
+                | Self::Bool
+                | Self::Unit
+                | Self::TaggedValue
+                | Self::TextList
+                | Self::OwnedRecord { .. }
+                | Self::ArrayView {
+                    param_idx: LOCAL_OWNED_VIEW_PARAM,
+                    ..
+                }
         )
     }
 
@@ -1969,13 +2007,50 @@ pub(super) fn verify_bound_region(
             .semantic_return
             .as_ref()
             .is_none_or(|t| *t == TypeRef::Concrete(TypeId::UNIT));
-    let returns_tagged_value = fact.return_rep == ValueRep::TaggedValue
+    let returns_text = fact.return_rep == ValueRep::TaggedValue
         && desc.return_type == TypeRef::Concrete(TypeId::TEXT)
         && desc
             .semantic_return
             .as_ref()
             .is_none_or(|t| *t == TypeRef::Concrete(TypeId::TEXT));
-    let has_text_bridge_io = !text_params.is_empty() || returns_tagged_value;
+    let returns_local_array: Option<(ArrayElemKind, u64)> =
+        if fact.return_rep == ValueRep::TaggedValue
+            && desc
+                .semantic_return
+                .as_ref()
+                .is_none_or(|t| *t == desc.return_type)
+        {
+            super::backend::runtime_scalar_array_type(&desc.return_type)
+        } else {
+            None
+        };
+    let returns_owned_record: Option<(TypeId, u16)> = if let TypeRef::Concrete(tid) =
+        desc.return_type
+        && matches!(
+            fact.return_rep,
+            ValueRep::TaggedValue | ValueRep::HeapObject(_)
+        )
+        && (fact.return_rep == ValueRep::TaggedValue
+            || fact.return_rep == ValueRep::HeapObject(tid))
+        && desc
+            .semantic_return
+            .as_ref()
+            .is_none_or(|t| *t == desc.return_type)
+        && tid != TypeId::TEXT
+        && let Some(td) = module.get_type(tid)
+        && td.kind == crate::types::TypeKind::Record
+        && td.type_params.is_empty()
+        && td.drop_fn.is_none()
+        && (1..=MAX_LOCAL_OWNED_RECORD_FIELDS).contains(&td.fields.len())
+    {
+        Some((tid, td.fields.len() as u16))
+    } else {
+        None
+    };
+    let returns_tagged_value =
+        returns_text || returns_local_array.is_some() || returns_owned_record.is_some();
+    let has_text_bridge_io = !text_params.is_empty() || returns_text;
+    let has_local_alloc_io = returns_local_array.is_some() || returns_owned_record.is_some();
     if !is_scalar_rep(fact.return_rep) && !returns_unit && !returns_tagged_value {
         return Err(JitRejectReason::UnsupportedValueRep {
             function_id: func_id,
@@ -2003,7 +2078,12 @@ pub(super) fn verify_bound_region(
 
     let allow_cold_deopt =
         allow_entry_cold_deopt && !fact.pure_no_alloc && returns_unit && desc.params.is_empty();
-    if !fact.pure_no_alloc && !allow_cold_deopt && !has_views && !has_text_bridge_io {
+    if !fact.pure_no_alloc
+        && !allow_cold_deopt
+        && !has_views
+        && !has_text_bridge_io
+        && !has_local_alloc_io
+    {
         return Err(JitRejectReason::NotPureNoAlloc(func_id));
     }
 
@@ -2108,6 +2188,10 @@ pub(super) fn verify_bound_region(
                         || super::backend::is_list_text_drop_type(module, type_ref).is_some())
                 {
                     has_runtime_ops = true;
+                } else if has_local_alloc_io
+                    && super::backend::runtime_scalar_array_type(type_ref).is_some()
+                {
+                    has_runtime_ops = true;
                 } else if allow_cold_deopt {
                     deopt_to_tier0 = true;
                     has_deopt_ops = true;
@@ -2128,6 +2212,11 @@ pub(super) fn verify_bound_region(
                     && dst != src
                 {
                     has_runtime_ops = true;
+                } else if has_local_alloc_io
+                    && super::backend::runtime_scalar_array_type(type_ref).is_some()
+                    && dst != src
+                {
+                    has_runtime_ops = true;
                 } else if allow_cold_deopt {
                     deopt_to_tier0 = true;
                     has_deopt_ops = true;
@@ -2137,6 +2226,39 @@ pub(super) fn verify_bound_region(
                         detail: format!("non-scalar CloneTyped {type_ref:?}").into(),
                     });
                 }
+            }
+            Instruction::NewList { dst, .. } if has_local_alloc_io => {
+                check_reg(pc, *dst)?;
+                has_runtime_ops = true;
+            }
+            Instruction::ListPush { list, val } if has_local_alloc_io => {
+                check_reg(pc, *list)?;
+                check_reg(pc, *val)?;
+                has_runtime_ops = true;
+                has_deopt_ops = true;
+            }
+            Instruction::New {
+                dst,
+                type_id,
+                field_count,
+            } if has_local_alloc_io => {
+                check_reg(pc, *dst)?;
+                let tid = TypeId(*type_id);
+                let valid = tid != TypeId::TEXT
+                    && (1..=MAX_LOCAL_OWNED_RECORD_FIELDS).contains(&(*field_count as usize))
+                    && module.get_type(tid).is_some_and(|td| {
+                        td.kind == crate::types::TypeKind::Record
+                            && td.type_params.is_empty()
+                            && td.drop_fn.is_none()
+                            && td.fields.len() == (*field_count as usize)
+                    });
+                if !valid {
+                    return Err(JitRejectReason::UnsupportedInstruction {
+                        pc,
+                        detail: format!("New unsupported record TypeId({type_id})").into(),
+                    });
+                }
+                has_runtime_ops = true;
             }
             Instruction::Concat { dst, a, b } if has_text_bridge_io && dst != a && dst != b => {
                 check_reg(pc, *dst)?;
@@ -2195,10 +2317,12 @@ pub(super) fn verify_bound_region(
                     });
                 }
             }
-            Instruction::TryBegin { .. } | Instruction::TryEnd if has_text_bridge_io => {
+            Instruction::TryBegin { .. } | Instruction::TryEnd
+                if has_text_bridge_io || has_local_alloc_io =>
+            {
                 has_runtime_ops = true;
             }
-            Instruction::RethrowException if has_text_bridge_io => {
+            Instruction::RethrowException if has_text_bridge_io || has_local_alloc_io => {
                 // Only reachable via exception unwind (which executes in Tier-0).
                 deopt_to_tier0 = true;
                 has_deopt_ops = true;
@@ -2338,16 +2462,20 @@ pub(super) fn verify_bound_region(
                 check_reg(pc, *a)?;
                 check_reg(pc, *b)?;
             }
-            Instruction::Len { dst, arr, .. } if has_views || has_text_bridge_io => {
+            Instruction::Len { dst, arr, .. }
+                if has_views || has_text_bridge_io || has_local_alloc_io =>
+            {
                 check_reg(pc, *dst)?;
                 check_reg(pc, *arr)?;
             }
-            Instruction::GetE { dst, arr, idx } if has_views || has_text_bridge_io => {
+            Instruction::GetE { dst, arr, idx }
+                if has_views || has_text_bridge_io || has_local_alloc_io =>
+            {
                 check_reg(pc, *dst)?;
                 check_reg(pc, *arr)?;
                 check_reg(pc, *idx)?;
             }
-            Instruction::SetE { arr, idx, value } if has_views => {
+            Instruction::SetE { arr, idx, value } if has_views || has_local_alloc_io => {
                 check_reg(pc, *arr)?;
                 check_reg(pc, *idx)?;
                 check_reg(pc, *value)?;
@@ -2356,7 +2484,7 @@ pub(super) fn verify_bound_region(
                 check_reg(pc, *dst)?;
                 check_reg(pc, *obj)?;
             }
-            Instruction::SetF { obj, value, .. } if has_views => {
+            Instruction::SetF { obj, value, .. } if has_views || has_local_alloc_io => {
                 check_reg(pc, *obj)?;
                 check_reg(pc, *value)?;
             }
@@ -2576,7 +2704,7 @@ pub(super) fn verify_bound_region(
         *pending = None;
     }
 
-    if !fact.pure_no_alloc && !has_views && !has_text_bridge_io {
+    if !fact.pure_no_alloc && !has_views && !has_text_bridge_io && !has_local_alloc_io {
         if !allow_cold_deopt
             || !has_backedge
             || forward_targets.is_some()
@@ -2592,11 +2720,26 @@ pub(super) fn verify_bound_region(
     // overwrites cleanly update a register's kind (handling VBC's free-list
     // temporary reuse), while any read of a mismatched or `Dead` register fails
     // closed immediately.
+    //
+    // For local-alloc functions with `NewList`, element kinds (`Float` vs `Int`)
+    // are inferred from `ListPush` operands in at most `MAX_JIT_VIEWS + 1` bounded
+    // passes so mixed Float/Int local arrays verify without heuristics.
     let n_instr = instructions.len();
     let n_regs = usize::from(desc.register_count);
-    let mut visited: Vec<bool> = vec![false; n_instr];
-    let mut states: Vec<List<ScalarSlotKind>> =
-        vec![List::from_elem(ScalarSlotKind::Unknown, n_regs); n_instr];
+    let base_view_params = view_params;
+    let default_local_elem = returns_local_array.map_or(ArrayElemKind::Float, |(e, _)| e);
+    let mut local_elem_guesses = [default_local_elem; MAX_JIT_VIEWS];
+    let mut local_elem_pinned = [false; MAX_JIT_VIEWS];
+    let mut new_list_view_slots: Vec<Option<u8>> = vec![None; n_instr];
+    let mut pass3_round = 0usize;
+
+    let (view_params, visited, states, resolved_field_kinds, resolved_call_view_maps) = loop {
+        let mut view_params = base_view_params.clone();
+        new_list_view_slots.fill(None);
+        let mut visited: Vec<bool> = vec![false; n_instr];
+        let mut states: Vec<List<ScalarSlotKind>> =
+            vec![List::from_elem(ScalarSlotKind::Unknown, n_regs); n_instr];
+        let mut restart_for_local_elem = false;
 
     // Seed entry PC (index 0) with verified parameter representations.
     if n_instr > 0 {
@@ -2630,7 +2773,9 @@ pub(super) fn verify_bound_region(
                         field_count,
                         writable: vp.writable,
                     },
-                    ViewKind::RecordFieldArray { .. } => unreachable!("derived views added in pass 3"),
+                    ViewKind::RecordFieldArray { .. } | ViewKind::LocalOwned { .. } => {
+                        unreachable!("derived/local views added in pass 3")
+                    }
                 };
             }
         }
@@ -2701,6 +2846,114 @@ pub(super) fn verify_bound_region(
 
         match &item.instr {
             Instruction::Nop | Instruction::TryBegin { .. } | Instruction::TryEnd => {}
+            Instruction::NewList { dst, .. } => {
+                check_not_view_param(pc, *dst)?;
+                let view_idx = if let Some(existing) = new_list_view_slots[idx] {
+                    existing
+                } else {
+                    if view_params.len() >= MAX_JIT_VIEWS {
+                        return Err(JitRejectReason::UnsupportedInstruction {
+                            pc,
+                            detail: format!("local array views exceed limit {MAX_JIT_VIEWS}")
+                                .into(),
+                        });
+                    }
+                    let next_idx = view_params.len() as u8;
+                    let elem = local_elem_guesses[usize::from(next_idx)];
+                    view_params.push(VerifiedArrayViewParam {
+                        param_idx: LOCAL_OWNED_VIEW_PARAM,
+                        view_idx: next_idx,
+                        kind: ViewKind::LocalOwned { elem },
+                        writable: true,
+                    });
+                    new_list_view_slots[idx] = Some(next_idx);
+                    next_idx
+                };
+                let elem = match view_params[usize::from(view_idx)].kind {
+                    ViewKind::LocalOwned { elem } => elem,
+                    _ => unreachable!("NewList view slot must be LocalOwned"),
+                };
+                // Invalidate any other register aliasing this view_idx so a
+                // re-executed `NewList` can never leave two live owners sharing
+                // one descriptor slot.
+                for (r, sk) in out.iter_mut().enumerate() {
+                    if r != usize::from(dst.0)
+                        && matches!(sk, ScalarSlotKind::ArrayView { view_idx: v, .. } if *v == view_idx)
+                    {
+                        *sk = ScalarSlotKind::Dead;
+                    }
+                }
+                let kind = ScalarSlotKind::ArrayView {
+                    view_idx,
+                    param_idx: LOCAL_OWNED_VIEW_PARAM,
+                    source_field: None,
+                    elem,
+                    writable: true,
+                };
+                resolved_field_kinds[idx] = Some(kind);
+                out[usize::from(dst.0)] = kind;
+            }
+            Instruction::ListPush { list, val } => {
+                let ScalarSlotKind::ArrayView {
+                    view_idx,
+                    param_idx: LOCAL_OWNED_VIEW_PARAM,
+                    elem,
+                    writable: true,
+                    ..
+                } = out[usize::from(list.0)]
+                else {
+                    return Err(JitRejectReason::UnsupportedInstruction {
+                        pc,
+                        detail: format!(
+                            "ListPush requires local-owned ArrayView in r{}",
+                            list.0
+                        )
+                        .into(),
+                    });
+                };
+                let val_elem = match out[usize::from(val.0)] {
+                    ScalarSlotKind::Float => ArrayElemKind::Float,
+                    ScalarSlotKind::Int => ArrayElemKind::Int,
+                    other => {
+                        return Err(JitRejectReason::UnsupportedInstruction {
+                            pc,
+                            detail: format!(
+                                "ListPush expects Float or Int in r{}, got {other:?}",
+                                val.0
+                            )
+                            .into(),
+                        });
+                    }
+                };
+                let slot = usize::from(view_idx);
+                if val_elem != elem {
+                    if !local_elem_pinned[slot] && pass3_round < MAX_JIT_VIEWS {
+                        local_elem_guesses[slot] = val_elem;
+                        local_elem_pinned[slot] = true;
+                        restart_for_local_elem = true;
+                        break;
+                    }
+                    return Err(JitRejectReason::UnsupportedInstruction {
+                        pc,
+                        detail: format!(
+                            "ListPush element mismatch on local view #{view_idx}: expected {elem:?}, got {val_elem:?}"
+                        )
+                        .into(),
+                    });
+                }
+                local_elem_pinned[slot] = true;
+            }
+            Instruction::New {
+                dst,
+                type_id,
+                field_count,
+            } => {
+                check_not_view_param(pc, *dst)?;
+                out[usize::from(dst.0)] = ScalarSlotKind::OwnedRecord {
+                    type_id: TypeId(*type_id),
+                    field_count: *field_count as u16,
+                };
+            }
             Instruction::DropTyped { src, type_ref } => {
                 if matches!(type_ref, TypeRef::Concrete(id) if *id == TypeId::TEXT)
                     || super::backend::runtime_list_text_drop_base(type_ref).is_some()
@@ -2724,13 +2977,70 @@ pub(super) fn verify_bound_region(
                     }
                     // Both backends publish Unit when the owner is retired.
                     out[usize::from(src.0)] = ScalarSlotKind::Unit;
+                } else if let Some((expected_elem, _)) =
+                    super::backend::runtime_scalar_array_type(type_ref)
+                {
+                    check_not_view_param(pc, *src)?;
+                    let sk = out[usize::from(src.0)];
+                    if let ScalarSlotKind::ArrayView {
+                        view_idx,
+                        param_idx: LOCAL_OWNED_VIEW_PARAM,
+                        elem,
+                        ..
+                    } = sk
+                        && elem != expected_elem
+                        && !local_elem_pinned[usize::from(view_idx)]
+                        && pass3_round < MAX_JIT_VIEWS
+                    {
+                        local_elem_guesses[usize::from(view_idx)] = expected_elem;
+                        local_elem_pinned[usize::from(view_idx)] = true;
+                        restart_for_local_elem = true;
+                        break;
+                    }
+                    let ok = sk == ScalarSlotKind::Unit
+                        || matches!(
+                            sk,
+                            ScalarSlotKind::ArrayView {
+                                param_idx: LOCAL_OWNED_VIEW_PARAM,
+                                elem,
+                                ..
+                            } if elem == expected_elem
+                        );
+                    if !ok {
+                        return Err(JitRejectReason::UnsupportedInstruction {
+                            pc,
+                            detail: format!(
+                                "DropTyped([Scalar; N]) expects local owned ArrayView({expected_elem:?}) or Unit in r{}, got {sk:?}",
+                                src.0
+                            )
+                            .into(),
+                        });
+                    }
+                    // Invalidate any alias sharing the dropped view_idx so no
+                    // later instruction can dereference freed backing storage.
+                    if let ScalarSlotKind::ArrayView { view_idx, .. } = sk {
+                        for (r, slot_k) in out.iter_mut().enumerate() {
+                            if r != usize::from(src.0)
+                                && matches!(slot_k, ScalarSlotKind::ArrayView { view_idx: v, .. } if *v == view_idx)
+                            {
+                                *slot_k = ScalarSlotKind::Dead;
+                            }
+                        }
+                    }
+                    out[usize::from(src.0)] = ScalarSlotKind::Unit;
                 } else if matches!(
                     out[usize::from(src.0)],
-                    ScalarSlotKind::TaggedValue | ScalarSlotKind::TextList
+                    ScalarSlotKind::TaggedValue
+                        | ScalarSlotKind::TextList
+                        | ScalarSlotKind::OwnedRecord { .. }
+                        | ScalarSlotKind::ArrayView {
+                            param_idx: LOCAL_OWNED_VIEW_PARAM,
+                            ..
+                        }
                 ) {
                     return Err(JitRejectReason::UnsupportedInstruction {
                         pc,
-                        detail: "scalar DropTyped cannot retire an owned text value".into(),
+                        detail: "scalar DropTyped cannot retire an owned heap value".into(),
                     });
                 }
             }
@@ -2748,21 +3058,65 @@ pub(super) fn verify_bound_region(
             Instruction::CloneTyped { dst, src, type_ref } => {
                 check_not_view_param(pc, *dst)?;
                 let src_kind = out[usize::from(src.0)];
-                let is_text = matches!(type_ref, TypeRef::Concrete(TypeId::TEXT));
-                if !src_kind.is_live_value()
-                    || src_kind == ScalarSlotKind::TextList
-                    || is_text != (src_kind == ScalarSlotKind::TaggedValue)
+                if let Some((expected_elem, _)) =
+                    super::backend::runtime_scalar_array_type(type_ref)
                 {
-                    return Err(JitRejectReason::UnsupportedInstruction {
-                        pc,
-                        detail: format!(
-                            "CloneTyped kind mismatch on r{}: {:?} ({type_ref:?})",
-                            src.0, src_kind
+                    if let ScalarSlotKind::ArrayView {
+                        view_idx,
+                        param_idx: LOCAL_OWNED_VIEW_PARAM,
+                        elem,
+                        ..
+                    } = src_kind
+                        && elem != expected_elem
+                        && !local_elem_pinned[usize::from(view_idx)]
+                        && pass3_round < MAX_JIT_VIEWS
+                    {
+                        local_elem_guesses[usize::from(view_idx)] = expected_elem;
+                        local_elem_pinned[usize::from(view_idx)] = true;
+                        restart_for_local_elem = true;
+                        break;
+                    }
+                    let ok = matches!(
+                        src_kind,
+                        ScalarSlotKind::ArrayView {
+                            param_idx: LOCAL_OWNED_VIEW_PARAM,
+                            elem,
+                            ..
+                        } if elem == expected_elem
+                    );
+                    if !ok {
+                        return Err(JitRejectReason::UnsupportedInstruction {
+                            pc,
+                            detail: format!(
+                                "CloneTyped([Scalar; N]) expects local ArrayView({expected_elem:?}) in r{}, got {src_kind:?}",
+                                src.0
+                            )
+                            .into(),
+                        });
+                    }
+                    out[usize::from(dst.0)] = ScalarSlotKind::TaggedValue;
+                } else {
+                    let is_text = matches!(type_ref, TypeRef::Concrete(TypeId::TEXT));
+                    if !src_kind.is_live_value()
+                        || matches!(
+                            src_kind,
+                            ScalarSlotKind::TextList
+                                | ScalarSlotKind::OwnedRecord { .. }
+                                | ScalarSlotKind::ArrayView { .. }
                         )
-                        .into(),
-                    });
+                        || is_text != (src_kind == ScalarSlotKind::TaggedValue)
+                    {
+                        return Err(JitRejectReason::UnsupportedInstruction {
+                            pc,
+                            detail: format!(
+                                "CloneTyped kind mismatch on r{}: {:?} ({type_ref:?})",
+                                src.0, src_kind
+                            )
+                            .into(),
+                        });
+                    }
+                    out[usize::from(dst.0)] = src_kind;
                 }
-                out[usize::from(dst.0)] = src_kind;
             }
             Instruction::Concat { dst, a, b } => {
                 check_not_view_param(pc, *dst)?;
@@ -2861,10 +3215,18 @@ pub(super) fn verify_bound_region(
                 }
             }
             Instruction::SetE { arr, idx, value } => {
-                let ScalarSlotKind::ArrayView { elem, writable, .. } = out[usize::from(arr.0)] else {
+                let ScalarSlotKind::ArrayView {
+                    view_idx,
+                    param_idx,
+                    elem,
+                    writable,
+                    ..
+                } = out[usize::from(arr.0)]
+                else {
                     return Err(JitRejectReason::UnsupportedInstruction {
                         pc,
-                        detail: format!("SetE requires verified writable ArrayView in r{}", arr.0).into(),
+                        detail: format!("SetE requires verified writable ArrayView in r{}", arr.0)
+                            .into(),
                     });
                 };
                 if !writable {
@@ -2874,6 +3236,24 @@ pub(super) fn verify_bound_region(
                     });
                 }
                 require_read(pc, &out, *idx, ScalarSlotKind::Int)?;
+                if param_idx == LOCAL_OWNED_VIEW_PARAM
+                    && !local_elem_pinned[usize::from(view_idx)]
+                    && pass3_round < MAX_JIT_VIEWS
+                {
+                    let val_elem = match out[usize::from(value.0)] {
+                        ScalarSlotKind::Float => Some(ArrayElemKind::Float),
+                        ScalarSlotKind::Int => Some(ArrayElemKind::Int),
+                        _ => None,
+                    };
+                    if let Some(ve) = val_elem
+                        && ve != elem
+                    {
+                        local_elem_guesses[usize::from(view_idx)] = ve;
+                        local_elem_pinned[usize::from(view_idx)] = true;
+                        restart_for_local_elem = true;
+                        break;
+                    }
+                }
                 let expected_val = match elem {
                     ArrayElemKind::Float => ScalarSlotKind::Float,
                     ArrayElemKind::Int => ScalarSlotKind::Int,
@@ -3086,58 +3466,126 @@ pub(super) fn verify_bound_region(
                 obj,
                 field_idx,
                 value,
-            } => {
-                let ScalarSlotKind::RecordView {
+            } => match out[usize::from(obj.0)] {
+                ScalarSlotKind::RecordView {
                     type_id,
                     field_count,
                     writable,
                     ..
-                } = out[usize::from(obj.0)]
-                else {
-                    return Err(JitRejectReason::UnsupportedInstruction {
-                        pc,
-                        detail: format!("SetF requires verified writable RecordView in r{}", obj.0)
+                } => {
+                    if !writable {
+                        return Err(JitRejectReason::UnsupportedInstruction {
+                            pc,
+                            detail: format!("SetF rejected on immutable RecordView r{}", obj.0)
+                                .into(),
+                        });
+                    }
+                    if *field_idx >= u32::from(field_count) {
+                        return Err(JitRejectReason::UnsupportedInstruction {
+                            pc,
+                            detail: format!(
+                                "SetF field_idx {field_idx} out of bounds for record ({field_count} fields)"
+                            )
                             .into(),
-                    });
-                };
-                if !writable {
-                    return Err(JitRejectReason::UnsupportedInstruction {
-                        pc,
-                        detail: format!("SetF rejected on immutable RecordView r{}", obj.0).into(),
-                    });
+                        });
+                    }
+                    let field_slot = *field_idx as u16;
+                    let Some(RecordFieldKind::Scalar(sk)) =
+                        classify_record_field(module, type_id, field_slot)
+                    else {
+                        return Err(JitRejectReason::UnsupportedInstruction {
+                            pc,
+                            detail: format!(
+                                "SetF only supports scalar Float/Int/Bool fields (field #{field_idx})"
+                            )
+                            .into(),
+                        });
+                    };
+                    require_read(pc, &out, *value, sk)?;
+                    if let Some(prev) = resolved_field_kinds[idx]
+                        && prev != sk
+                    {
+                        return Err(JitRejectReason::UnsupportedInstruction {
+                            pc,
+                            detail: "SetF resolved conflicting field kinds across CFG paths".into(),
+                        });
+                    }
+                    resolved_field_kinds[idx] = Some(sk);
                 }
-                if *field_idx >= u32::from(field_count) {
+                ScalarSlotKind::OwnedRecord {
+                    type_id,
+                    field_count,
+                } => {
+                    if *field_idx >= u32::from(field_count) {
+                        return Err(JitRejectReason::UnsupportedInstruction {
+                            pc,
+                            detail: format!(
+                                "SetF field_idx {field_idx} out of bounds for OwnedRecord ({field_count} fields)"
+                            )
+                            .into(),
+                        });
+                    }
+                    let field_slot = *field_idx as u16;
+                    let Some(fk) = classify_record_field(module, type_id, field_slot) else {
+                        return Err(JitRejectReason::UnsupportedInstruction {
+                            pc,
+                            detail: format!(
+                                "SetF unsupported field #{field_idx} on OwnedRecord TypeId({})",
+                                type_id.0
+                            )
+                            .into(),
+                        });
+                    };
+                    let store_kind = match fk {
+                        RecordFieldKind::Scalar(sk) => {
+                            require_read(pc, &out, *value, sk)?;
+                            sk
+                        }
+                        RecordFieldKind::FixedArray(elem, _) | RecordFieldKind::List(elem) => {
+                            let vk = out[usize::from(value.0)];
+                            let ok = vk == ScalarSlotKind::TaggedValue
+                                || matches!(
+                                    vk,
+                                    ScalarSlotKind::ArrayView {
+                                        param_idx: LOCAL_OWNED_VIEW_PARAM,
+                                        elem: e,
+                                        ..
+                                    } if e == elem
+                                );
+                            if !ok {
+                                return Err(JitRejectReason::UnsupportedInstruction {
+                                    pc,
+                                    detail: format!(
+                                        "SetF on OwnedRecord array field #{field_idx} requires TaggedValue or local ArrayView({elem:?}) in r{}, got {vk:?}",
+                                        value.0
+                                    )
+                                    .into(),
+                                });
+                            }
+                            ScalarSlotKind::TaggedValue
+                        }
+                    };
+                    if let Some(prev) = resolved_field_kinds[idx]
+                        && prev != store_kind
+                    {
+                        return Err(JitRejectReason::UnsupportedInstruction {
+                            pc,
+                            detail: "SetF resolved conflicting field kinds across CFG paths".into(),
+                        });
+                    }
+                    resolved_field_kinds[idx] = Some(store_kind);
+                }
+                _ => {
                     return Err(JitRejectReason::UnsupportedInstruction {
                         pc,
                         detail: format!(
-                            "SetF field_idx {field_idx} out of bounds for record ({field_count} fields)"
+                            "SetF requires verified writable RecordView or OwnedRecord in r{}",
+                            obj.0
                         )
                         .into(),
                     });
                 }
-                let field_slot = *field_idx as u16;
-                let Some(RecordFieldKind::Scalar(sk)) =
-                    classify_record_field(module, type_id, field_slot)
-                else {
-                    return Err(JitRejectReason::UnsupportedInstruction {
-                        pc,
-                        detail: format!(
-                            "SetF only supports scalar Float/Int/Bool fields (field #{field_idx})"
-                        )
-                        .into(),
-                    });
-                };
-                require_read(pc, &out, *value, sk)?;
-                if let Some(prev) = resolved_field_kinds[idx]
-                    && prev != sk
-                {
-                    return Err(JitRejectReason::UnsupportedInstruction {
-                        pc,
-                        detail: "SetF resolved conflicting field kinds across CFG paths".into(),
-                    });
-                }
-                resolved_field_kinds[idx] = Some(sk);
-            }
+            },
             Instruction::LoadI { dst, .. } | Instruction::LoadSmallI { dst, .. } => {
                 check_not_view_param(pc, *dst)?;
                 out[usize::from(dst.0)] = ScalarSlotKind::Int;
@@ -3513,14 +3961,61 @@ pub(super) fn verify_bound_region(
                 branch_succ = item.branch_target.map(|(t, _, _)| t);
             }
             Instruction::Ret { value } => {
-                let expected = if returns_unit {
-                    ScalarSlotKind::Unit
-                } else if returns_tagged_value {
-                    ScalarSlotKind::TaggedValue
+                if let Some((expected_elem, _)) = returns_local_array {
+                    let cur = out[usize::from(value.0)];
+                    if let ScalarSlotKind::ArrayView {
+                        view_idx,
+                        param_idx: LOCAL_OWNED_VIEW_PARAM,
+                        elem,
+                        ..
+                    } = cur
+                        && elem != expected_elem
+                        && !local_elem_pinned[usize::from(view_idx)]
+                        && pass3_round < MAX_JIT_VIEWS
+                    {
+                        local_elem_guesses[usize::from(view_idx)] = expected_elem;
+                        local_elem_pinned[usize::from(view_idx)] = true;
+                        restart_for_local_elem = true;
+                        break;
+                    }
+                    let ok = matches!(
+                        cur,
+                        ScalarSlotKind::ArrayView {
+                            param_idx: LOCAL_OWNED_VIEW_PARAM,
+                            elem,
+                            ..
+                        } if elem == expected_elem
+                    );
+                    if !ok {
+                        return Err(JitRejectReason::UnsupportedInstruction {
+                            pc,
+                            detail: format!(
+                                "Ret requires local owned ArrayView({expected_elem:?}) in r{}, got {cur:?}",
+                                value.0
+                            )
+                            .into(),
+                        });
+                    }
+                } else if let Some((tid, fc)) = returns_owned_record {
+                    require_read(
+                        pc,
+                        &out,
+                        *value,
+                        ScalarSlotKind::OwnedRecord {
+                            type_id: tid,
+                            field_count: fc,
+                        },
+                    )?;
                 } else {
-                    rep_to_slot_kind(fact.return_rep)
-                };
-                require_read(pc, &out, *value, expected)?;
+                    let expected = if returns_unit {
+                        ScalarSlotKind::Unit
+                    } else if returns_tagged_value {
+                        ScalarSlotKind::TaggedValue
+                    } else {
+                        rep_to_slot_kind(fact.return_rep)
+                    };
+                    require_read(pc, &out, *value, expected)?;
+                }
                 has_fallthrough = false;
             }
             Instruction::RetV => {
@@ -3575,6 +4070,18 @@ pub(super) fn verify_bound_region(
             propagate(target);
         }
     }
+        if restart_for_local_elem {
+            pass3_round += 1;
+            continue;
+        }
+        break (
+            view_params,
+            visited,
+            states,
+            resolved_field_kinds,
+            resolved_call_view_maps,
+        );
+    };
 
     // Attach verified flow-sensitive slot kinds to every instruction and build
     // a merged summary for legacy PC-free helpers.
@@ -3591,7 +4098,7 @@ pub(super) fn verify_bound_region(
             for r in 0..n_regs {
                 summary_kinds[r] = ScalarSlotKind::join(summary_kinds[r], states[idx][r]);
             }
-        } else if has_text_bridge_io {
+        } else if has_text_bridge_io || has_local_alloc_io {
             // Unreachable blocks (e.g. exception-unwind handlers and dead
             // epilogues after early returns) never execute along normal native
             // control flow; route them to cold deopt barriers so backends never
@@ -3600,10 +4107,10 @@ pub(super) fn verify_bound_region(
             has_deopt_ops = true;
         }
     }
-    if has_text_bridge_io && !visited_ret {
+    if (has_text_bridge_io || has_local_alloc_io) && !visited_ret {
         return Err(JitRejectReason::UnsupportedInstruction {
             pc: 0,
-            detail: "text-bridge function has no reachable native return".into(),
+            detail: "runtime-bridge function has no reachable native return".into(),
         });
     }
 
@@ -6293,7 +6800,7 @@ fn verify_loop_regions(
                             writable: vp.writable,
                         });
                     }
-                    ViewKind::RecordFieldArray { .. } => {}
+                    ViewKind::RecordFieldArray { .. } | ViewKind::LocalOwned { .. } => {}
                 }
             }
         }
@@ -6398,7 +6905,8 @@ fn verify_loop_regions(
                                                 writable: false,
                                             })
                                         }
-                                        ViewKind::RecordFieldArray { .. } => None,
+                                        ViewKind::RecordFieldArray { .. }
+                                        | ViewKind::LocalOwned { .. } => None,
                                     };
                                     if let Some(ek) = view_ek
                                         && !osr_merge_entry_kind(&mut entry_kinds[r], ek)

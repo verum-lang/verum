@@ -22,7 +22,7 @@ fn invalid(message: impl Into<verum_common::Text>) -> InterpreterError {
 /// The same array type can be backed by a repeated literal (List) or
 /// direct inline slots (ARRAY). A List declaration accepts only the former.
 #[derive(Clone, Copy)]
-pub(super) enum ViewStorage {
+pub(crate) enum ViewStorage {
     List,
     Array { length: Option<u64> },
     ArrayField { length: u64 },
@@ -46,7 +46,7 @@ fn exposed(state: &InterpreterState, address: usize) -> bool {
 /// The loan and both physical allocations are checked anew on every entry.
 /// A group keeps the same field through several calls. Select the stricter
 /// loan rule at compile time without changing the storage representation.
-pub(super) fn resolve_live_indexed_view<const GROUP: bool>(
+pub(crate) fn resolve_live_indexed_view<const GROUP: bool>(
     state: &InterpreterState,
     receiver: Value,
     shape: ViewStorage,

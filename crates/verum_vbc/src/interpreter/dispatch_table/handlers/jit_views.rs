@@ -191,6 +191,12 @@ fn resolve_table<const GROUP: bool>(
             return false;
         }
         let resolved = match vp.kind {
+            ViewKind::LocalOwned { .. } => {
+                // Populated dynamically by `NewList`/`ListPush` inside the
+                // native window; zero-initialize the descriptor slot at entry.
+                out_views[slot] = JitArrayView::default();
+                continue;
+            }
             ViewKind::List { .. } => {
                 let val = read_param(vp.param_idx);
                 list_storage::resolve_live_list_view(state, val, vp.writable)
@@ -274,6 +280,7 @@ pub(crate) fn resolve_chain_owners(
         // Tail resolution must never overwrite a previously admitted
         // slot, even on an invalid table or incomplete tail.
         if usize::from(p.view_idx) != i
+            || matches!(p.kind, ViewKind::LocalOwned { .. })
             || (writable && matches!(p.kind, ViewKind::RecordFieldArray { .. }))
         {
             return false;

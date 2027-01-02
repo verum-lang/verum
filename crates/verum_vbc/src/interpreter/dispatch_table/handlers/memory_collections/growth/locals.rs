@@ -161,7 +161,7 @@ impl<'a> LocalFrame<'a> {
 }
 
 #[derive(Default)]
-pub(in crate::interpreter) struct Locals {
+pub(crate) struct Locals {
     closed: Maybe<FunctionId>,
     pub(in crate::interpreter) deferred: Deferred,
     append: append::Builders,

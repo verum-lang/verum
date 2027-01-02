@@ -2450,7 +2450,8 @@ pub(in super::super) fn handle_new_generic(
 }
 
 mod growth;
-pub(in crate::interpreter) use growth::{Growth, Locals};
+pub(crate) use growth::Locals;
+pub(in crate::interpreter) use growth::Growth;
 
 /// NewList (0x68) - Create new list
 pub(in super::super) fn handle_new_list(

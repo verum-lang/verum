@@ -22,7 +22,7 @@ use crate::{
     module::{ConstId, Constant, FunctionId},
     types::TypeRef,
 };
-pub(in crate::interpreter) use locals::Locals;
+pub(crate) use locals::Locals;
 
 #[derive(Clone, Copy)]
 struct Allocation {

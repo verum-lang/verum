@@ -56,6 +56,55 @@ const ELEM_KIND_INT: u8 = 0;
 const ELEM_KIND_FLOAT: u8 = 1;
 const ELEM_KIND_BOOL: u8 = 2;
 const ELEM_KIND_UNIT: u8 = 3;
+const ELEM_KIND_TAGGED: u8 = 4;
+
+/// Provenance of a frame-local scalar list created by `jit_rt_new_list` inside
+/// a whole-function native JIT window (Wave 5C-3B).
+#[derive(Clone, Copy)]
+pub(crate) struct LocalListProvenance {
+    pub after_new_pc: u32,
+    pub root_reg: Reg,
+    pub owner_ptr: *mut u8,
+    pub backing_ptr: *mut u8,
+    pub cap: usize,
+}
+
+impl Default for LocalListProvenance {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            after_new_pc: 0,
+            root_reg: Reg(0),
+            owner_ptr: std::ptr::null_mut(),
+            backing_ptr: std::ptr::null_mut(),
+            cap: 0,
+        }
+    }
+}
+
+/// Maximum fields in a locally constructed record tracked for return handoff
+/// (matches `transient::MAX_RECORD_FIELDS`).
+const MAX_LOCAL_RECORD_FIELDS: usize = 8;
+
+/// Provenance of a locally constructed concrete record created by `jit_rt_new_record`
+/// inside a whole-function native JIT window (for `Locals::transferred` handoff).
+#[derive(Clone, Copy)]
+pub(crate) struct LocalRecordProvenance {
+    pub record_ptr: *mut u8,
+    pub field_count: usize,
+    pub fields: [Option<(*mut u8, *mut u8, usize)>; MAX_LOCAL_RECORD_FIELDS],
+}
+
+impl LocalRecordProvenance {
+    #[inline]
+    fn new(record_ptr: *mut u8, field_count: usize) -> Self {
+        Self {
+            record_ptr,
+            field_count,
+            fields: [None; MAX_LOCAL_RECORD_FIELDS],
+        }
+    }
+}
 
 /// Concrete Extended::CloneTyped<Text>, never a bitwise Move of a heap owner.
 /// Returns a separately droppable word in out_value. Native writeback and
@@ -225,6 +274,8 @@ pub(crate) struct JitRuntimeContext {
     pub text_cache: [CachedTextSlice; 2],
     pub list_cache: CachedListSlice,
     pub has_slow_guards: u8,
+    pub local_list_caps: [u64; super::verify::MAX_JIT_VIEWS],
+    pub local_list_hdrs: [*mut u64; super::verify::MAX_JIT_VIEWS],
     pub state: *mut InterpreterState,
     pub reg_base: u32,
     pub regs_ptr: *mut i64,
@@ -245,6 +296,9 @@ pub(crate) struct JitRuntimeContext {
     pub pending_error_pc: u32,
     pub pending_error_opcode: u8,
     pub stats: RuntimeBridgeStats,
+    pub local_list_meta: [LocalListProvenance; super::verify::MAX_JIT_VIEWS],
+    pub local_record_meta: Option<LocalRecordProvenance>,
+    pub last_cloned_array: Option<(*mut u8, *mut u8, usize)>,
 }
 
 pub(crate) const CTX_OFF_SLOT0_BITS: usize = std::mem::offset_of!(JitRuntimeContext, text_cache);
@@ -267,6 +321,10 @@ pub(crate) const CTX_OFF_LIST_LEN: usize =
     CTX_OFF_LIST_BITS + std::mem::offset_of!(CachedListSlice, len);
 pub(crate) const CTX_OFF_HAS_SLOW_GUARDS: usize =
     std::mem::offset_of!(JitRuntimeContext, has_slow_guards);
+pub(crate) const CTX_OFF_LOCAL_LIST_CAPS: usize =
+    std::mem::offset_of!(JitRuntimeContext, local_list_caps);
+pub(crate) const CTX_OFF_LOCAL_LIST_HDRS: usize =
+    std::mem::offset_of!(JitRuntimeContext, local_list_hdrs);
 
 const _: () = assert!(std::mem::offset_of!(JitRuntimeContext, out_value) == 0);
 const _: () = assert!(std::mem::size_of::<CachedTextSlice>() == 32);
@@ -277,6 +335,8 @@ const _: () = assert!(CTX_OFF_SLOT1_CONST_ID % 4 == 0);
 const _: () = assert!(CTX_OFF_LIST_BITS % 8 == 0);
 const _: () = assert!(CTX_OFF_LIST_DATA % 8 == 0);
 const _: () = assert!(CTX_OFF_LIST_LEN % 8 == 0);
+const _: () = assert!(CTX_OFF_LOCAL_LIST_CAPS % 8 == 0);
+const _: () = assert!(CTX_OFF_LOCAL_LIST_HDRS % 8 == 0);
 
 impl JitRuntimeContext {
     #[allow(clippy::too_many_arguments)]
@@ -306,6 +366,8 @@ impl JitRuntimeContext {
             text_cache: [CachedTextSlice::default(); 2],
             list_cache: CachedListSlice::default(),
             has_slow_guards,
+            local_list_caps: [0; super::verify::MAX_JIT_VIEWS],
+            local_list_hdrs: [std::ptr::null_mut(); super::verify::MAX_JIT_VIEWS],
             state: std::ptr::from_mut(state),
             reg_base,
             regs_ptr: std::ptr::null_mut(),
@@ -342,6 +404,79 @@ impl JitRuntimeContext {
             pending_error_pc: 0,
             pending_error_opcode: 0,
             stats: RuntimeBridgeStats::default(),
+            local_list_meta: [LocalListProvenance::default(); super::verify::MAX_JIT_VIEWS],
+            local_record_meta: None,
+            last_cloned_array: None,
+        }
+    }
+
+    /// Hand off a freshly constructed local record or local fixed scalar array
+    /// returned from a whole-function native JIT call to the caller frame's
+    /// `Locals` ownership tracker (`Records` / `Returns`), preserving exact
+    /// bounded-heap reclamation across loops without tracing GC.
+    pub(crate) fn handoff_native_return(&self, state: &mut InterpreterState, result: Value) {
+        use crate::interpreter::dispatch_table::handlers::memory_collections::Locals;
+        use crate::interpreter::heap::OBJECT_HEADER_SIZE;
+
+        if !result.is_regular_ptr() {
+            return;
+        }
+        let result_addr = result.as_ptr::<u8>().addr();
+        if let Some(rec) = self.local_record_meta
+            && !rec.record_ptr.is_null()
+            && rec.record_ptr.addr() == result_addr
+        {
+            if let Some(record_obj) = state
+                .heap
+                .get_object(rec.record_ptr.wrapping_add(OBJECT_HEADER_SIZE))
+            {
+                let mut field_objs: [Option<(crate::interpreter::heap::Object, crate::interpreter::heap::Object, usize)>;
+                    MAX_LOCAL_RECORD_FIELDS] = [const { None }; MAX_LOCAL_RECORD_FIELDS];
+                for (dst, entry) in field_objs
+                    .iter_mut()
+                    .zip(rec.fields.iter().take(rec.field_count))
+                {
+                    if let Some((owner_ptr, backing_ptr, len)) = *entry
+                        && let Some(owner_obj) =
+                            state.heap.get_object(owner_ptr.wrapping_add(OBJECT_HEADER_SIZE))
+                        && let Some(backing_obj) =
+                            state.heap.get_object(backing_ptr.wrapping_add(OBJECT_HEADER_SIZE))
+                    {
+                        *dst = Some((owner_obj, backing_obj, len));
+                    }
+                }
+                let _ = Locals::handoff_native_returned_record(
+                    state,
+                    &record_obj,
+                    &field_objs[..rec.field_count],
+                );
+            }
+            return;
+        }
+        for meta in &self.local_list_meta {
+            if !meta.owner_ptr.is_null()
+                && !meta.backing_ptr.is_null()
+                && meta.owner_ptr.addr() == result_addr
+            {
+                if let Some(owner_obj) = state
+                    .heap
+                    .get_object(meta.owner_ptr.wrapping_add(OBJECT_HEADER_SIZE))
+                    && let Some(backing_obj) = state
+                        .heap
+                        .get_object(meta.backing_ptr.wrapping_add(OBJECT_HEADER_SIZE))
+                {
+                    let _ = Locals::handoff_native_returned_array(
+                        state,
+                        meta.root_reg,
+                        meta.after_new_pc,
+                        meta.cap,
+                        &owner_obj,
+                        &backing_obj,
+                        result,
+                    );
+                }
+                return;
+            }
         }
     }
 }
@@ -1758,6 +1893,539 @@ pub(crate) unsafe extern "C" fn jit_rt_call_native_tagged(
         }
         Err(err) => bridge_err(ctx, call_pc, Opcode::Call, err),
     }
+}
+
+/// Packs `(view_idx, reg, vbc_pc)` into one 64-bit register argument for
+/// `jit_rt_new_list` / `jit_rt_drop_scalar_list` (Wave 5C-3B).
+#[inline]
+pub(crate) const fn pack_local_view_meta(view_idx: u8, reg: u16, vbc_pc: u32) -> u64 {
+    (view_idx as u64) | ((reg as u64) << 8) | ((vbc_pc as u64) << 32)
+}
+
+/// Packs `(field_idx, kind_tag, vbc_pc)` for `jit_rt_set_record_field`.
+#[inline]
+pub(crate) const fn pack_record_field_meta(field_idx: u16, kind_tag: u8, vbc_pc: u32) -> u64 {
+    (field_idx as u64) | ((kind_tag as u64) << 16) | ((vbc_pc as u64) << 32)
+}
+
+#[inline]
+pub(crate) const fn record_field_kind_tag(kind: ScalarSlotKind) -> u8 {
+    match kind {
+        ScalarSlotKind::Int => ELEM_KIND_INT,
+        ScalarSlotKind::Float => ELEM_KIND_FLOAT,
+        ScalarSlotKind::Bool => ELEM_KIND_BOOL,
+        ScalarSlotKind::Unit => ELEM_KIND_UNIT,
+        _ => ELEM_KIND_TAGGED,
+    }
+}
+
+/// Pure-Rust runtime bridge trampoline for `NewList` into a verified
+/// `ViewKind::LocalOwned` slot (Wave 5C-3B).
+pub(crate) unsafe extern "C" fn jit_rt_new_list(
+    ctx_ptr: *mut JitRuntimeContext,
+    packed_meta: u64,
+    capacity_hint: i64,
+    next_pc: i64,
+) -> u32 {
+    if ctx_ptr.is_null() {
+        return BRIDGE_DEOPT_AT_PC;
+    }
+    // SAFETY: `ctx_ptr` points to the live stack-allocated `JitRuntimeContext`.
+    let ctx = unsafe { &mut *ctx_ptr };
+    if ctx.state.is_null() || ctx.views.is_null() {
+        ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+        return BRIDGE_DEOPT_AT_PC;
+    }
+    // SAFETY: `ctx.state` is exclusively borrowed for this native window.
+    let state = unsafe { &mut *ctx.state };
+    if !pre_effect_guard(ctx, state) {
+        return BRIDGE_DEOPT_AT_PC;
+    }
+    let view_idx = (packed_meta & 0xFF) as usize;
+    let dst_reg = ((packed_meta >> 8) & 0xFFFF) as u16;
+    let vbc_pc = (packed_meta >> 32) as u32;
+    if view_idx >= ctx.view_count || view_idx >= super::verify::MAX_JIT_VIEWS {
+        ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+        return BRIDGE_DEOPT_AT_PC;
+    }
+    let cap: usize = if capacity_hint <= 0 {
+        verum_common::layout::DEFAULT_COLLECTION_CAPACITY as usize
+    } else {
+        capacity_hint as usize
+    };
+    let mut backing = match state.heap.alloc_array(TypeId::UNIT, cap) {
+        Ok(obj) => obj,
+        Err(err) => return bridge_err(ctx, vbc_pc, Opcode::NewList, err),
+    };
+    state.record_allocation();
+    let mut list_obj = match state.heap.alloc_list_header(
+        0,
+        cap,
+        Value::from_ptr(backing.as_ptr() as *mut u8),
+    ) {
+        Ok(obj) => obj,
+        Err(err) => {
+            // SAFETY: `backing` was just allocated here and never published.
+            let _ = unsafe { state.heap.free(backing) };
+            return bridge_err(ctx, vbc_pc, Opcode::NewList, err);
+        }
+    };
+    state.record_allocation();
+    // SAFETY: both freshly allocated headers belong exclusively to this producer.
+    unsafe {
+        backing.bind_list_owner(&mut list_obj, &state.heap);
+    }
+    // SAFETY: `view_idx < ctx.view_count` inside the live view array.
+    unsafe {
+        *ctx.views.add(view_idx) = JitArrayView {
+            data: backing.data_ptr().cast::<u64>(),
+            len: 0,
+        };
+    }
+    ctx.local_list_caps[view_idx] = cap as u64;
+    ctx.local_list_hdrs[view_idx] = list_obj.data_ptr().cast::<u64>();
+    ctx.local_list_meta[view_idx] = LocalListProvenance {
+        after_new_pc: next_pc as u32,
+        root_reg: Reg(dst_reg),
+        owner_ptr: list_obj.as_ptr() as *mut u8,
+        backing_ptr: backing.as_ptr() as *mut u8,
+        cap,
+    };
+    ctx.out_value = Value::from_ptr(list_obj.as_ptr() as *mut u8).to_bits() as i64;
+    ctx.stats.runtime_calls = ctx.stats.runtime_calls.saturating_add(1);
+    ctx.stats.native_continuations = ctx.stats.native_continuations.saturating_add(1);
+    ctx.stats.allocated_bytes = ctx
+        .stats
+        .allocated_bytes
+        .saturating_add((cap * std::mem::size_of::<Value>() + 24) as u64);
+    BRIDGE_OK
+}
+
+/// Pure-Rust slow-path runtime bridge trampoline for `ListPush` on a verified
+/// `ViewKind::LocalOwned` slot (handles growth, NaN canonicalization, wide
+/// boxed integers, and guarded/metered pushes) (Wave 5C-3B).
+pub(crate) unsafe extern "C" fn jit_rt_list_push_grow(
+    ctx_ptr: *mut JitRuntimeContext,
+    packed_meta: u64,
+    val_raw: i64,
+    elem_tag: i64,
+) -> u32 {
+    if ctx_ptr.is_null() {
+        return BRIDGE_DEOPT_AT_PC;
+    }
+    // SAFETY: `ctx_ptr` points to the live stack-allocated `JitRuntimeContext`.
+    let ctx = unsafe { &mut *ctx_ptr };
+    if ctx.state.is_null() || ctx.views.is_null() {
+        ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+        return BRIDGE_DEOPT_AT_PC;
+    }
+    // SAFETY: `ctx.state` is exclusively borrowed for this native window.
+    let state = unsafe { &mut *ctx.state };
+    if !pre_effect_guard(ctx, state) {
+        return BRIDGE_DEOPT_AT_PC;
+    }
+    let view_idx = (packed_meta & 0xFF) as usize;
+    let vbc_pc = (packed_meta >> 32) as u32;
+    if view_idx >= ctx.view_count || view_idx >= super::verify::MAX_JIT_VIEWS {
+        ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+        return BRIDGE_DEOPT_AT_PC;
+    }
+    let boxed = match elem_tag as u8 {
+        ELEM_KIND_FLOAT => Value::from_f64(f64::from_bits(val_raw as u64)),
+        ELEM_KIND_INT => match Value::try_from_i64(val_raw) {
+            Ok(v) => v,
+            Err(err) => return bridge_err(ctx, vbc_pc, Opcode::ListPush, err.into()),
+        },
+        _ => {
+            ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+            return BRIDGE_DEOPT_AT_PC;
+        }
+    };
+    let hdr = ctx.local_list_hdrs[view_idx];
+    let meta = &mut ctx.local_list_meta[view_idx];
+    // SAFETY: `view_idx < ctx.view_count` inside the live view array.
+    let view = unsafe { &mut *ctx.views.add(view_idx) };
+    if hdr.is_null() || view.data.is_null() || meta.owner_ptr.is_null() {
+        ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+        return BRIDGE_DEOPT_AT_PC;
+    }
+    let len = view.len as usize;
+    let cap = ctx.local_list_caps[view_idx] as usize;
+    if len >= cap {
+        let new_cap: usize = if cap == 0 {
+            verum_common::layout::DEFAULT_COLLECTION_CAPACITY as usize
+        } else {
+            match cap.checked_mul(2) {
+                Some(c) => c,
+                None => {
+                    return bridge_err(
+                        ctx,
+                        vbc_pc,
+                        Opcode::ListPush,
+                        InterpreterError::AllocationTooLarge {
+                            requested: usize::MAX,
+                            max_allowed: state.config.max_heap_size,
+                        },
+                    );
+                }
+            }
+        };
+        let mut new_backing = match state.heap.alloc_array(TypeId::UNIT, new_cap) {
+            Ok(obj) => obj,
+            Err(err) => return bridge_err(ctx, vbc_pc, Opcode::ListPush, err),
+        };
+        state.record_allocation();
+        if len > 0 {
+            // SAFETY: `view.data` holds `len` live `Value`s and `new_backing` holds `new_cap >= len`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    view.data.cast::<Value>(),
+                    new_backing.data_ptr().cast::<Value>(),
+                    len,
+                );
+            }
+        }
+        // SAFETY: `hdr` points to the live 3-Value `[len, cap, backing]` list payload.
+        unsafe {
+            *hdr.add(1) = Value::from_i64(new_cap as i64).to_bits();
+            *hdr.add(2) = Value::from_ptr(new_backing.as_ptr() as *mut u8).to_bits();
+        }
+        let owner_data = meta.owner_ptr.wrapping_add(crate::interpreter::heap::OBJECT_HEADER_SIZE);
+        if let Some(mut owner_obj) = state.heap.get_object(owner_data) {
+            // SAFETY: both headers belong exclusively to this producer.
+            unsafe {
+                new_backing.bind_list_owner(&mut owner_obj, &state.heap);
+            }
+            let old_backing_ptr = meta.backing_ptr;
+            if !old_backing_ptr.is_null()
+                && !state.heap.has_projections(old_backing_ptr.addr())
+                && let Some(old_obj) = state
+                    .heap
+                    .get_object(old_backing_ptr.wrapping_add(crate::interpreter::heap::OBJECT_HEADER_SIZE))
+                && old_obj.issued_to_list(owner_obj.header(), &state.heap)
+            {
+                // SAFETY: `old_obj` was issued exclusively to `owner_obj`, has
+                // zero projections, and `owner_obj` now points to `new_backing`.
+                let _ = unsafe { state.heap.free(old_obj) };
+            }
+        }
+        view.data = new_backing.data_ptr().cast::<u64>();
+        ctx.local_list_caps[view_idx] = new_cap as u64;
+        meta.backing_ptr = new_backing.as_ptr() as *mut u8;
+        meta.cap = new_cap;
+        ctx.stats.relocations = ctx.stats.relocations.saturating_add(1);
+        ctx.stats.allocated_bytes = ctx
+            .stats
+            .allocated_bytes
+            .saturating_add((new_cap * std::mem::size_of::<Value>()) as u64);
+    }
+    let new_len = len + 1;
+    // SAFETY: `len < cap` after optional growth; `hdr` points to the live list header.
+    unsafe {
+        *view.data.add(len) = boxed.to_bits();
+        *hdr = Value::from_i64(new_len as i64).to_bits();
+    }
+    view.len = new_len as u64;
+    ctx.stats.runtime_calls = ctx.stats.runtime_calls.saturating_add(1);
+    ctx.stats.native_continuations = ctx.stats.native_continuations.saturating_add(1);
+    BRIDGE_OK
+}
+
+/// Pure-Rust runtime bridge trampoline for `New` on a verified concrete non-Text
+/// record (Wave 5C-3B).
+pub(crate) unsafe extern "C" fn jit_rt_new_record(
+    ctx_ptr: *mut JitRuntimeContext,
+    packed_meta: u64,
+    type_id_raw: i64,
+    field_count_raw: i64,
+) -> u32 {
+    if ctx_ptr.is_null() {
+        return BRIDGE_DEOPT_AT_PC;
+    }
+    // SAFETY: `ctx_ptr` points to the live stack-allocated `JitRuntimeContext`.
+    let ctx = unsafe { &mut *ctx_ptr };
+    if ctx.state.is_null() {
+        ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+        return BRIDGE_DEOPT_AT_PC;
+    }
+    // SAFETY: `ctx.state` is exclusively borrowed for this native window.
+    let state = unsafe { &mut *ctx.state };
+    if !pre_effect_guard(ctx, state) {
+        return BRIDGE_DEOPT_AT_PC;
+    }
+    let vbc_pc = (packed_meta >> 32) as u32;
+    let type_id = TypeId(type_id_raw as u32);
+    let field_count = field_count_raw as usize;
+    let size = field_count.max(1) * std::mem::size_of::<Value>();
+    let obj = match state.heap.alloc_record_fields(type_id, size) {
+        Ok(o) => o,
+        Err(err) => return bridge_err(ctx, vbc_pc, Opcode::New, err),
+    };
+    state.record_allocation();
+    let ptr = obj.as_ptr() as *mut u8;
+    ctx.local_record_meta = Some(LocalRecordProvenance::new(ptr, field_count));
+    ctx.out_value = Value::from_ptr(ptr).to_bits() as i64;
+    ctx.stats.runtime_calls = ctx.stats.runtime_calls.saturating_add(1);
+    ctx.stats.native_continuations = ctx.stats.native_continuations.saturating_add(1);
+    ctx.stats.allocated_bytes = ctx.stats.allocated_bytes.saturating_add(size as u64);
+    BRIDGE_OK
+}
+
+/// Pure-Rust runtime bridge trampoline for `SetF` on a verified `OwnedRecord`
+/// (Wave 5C-3B).
+pub(crate) unsafe extern "C" fn jit_rt_set_record_field(
+    ctx_ptr: *mut JitRuntimeContext,
+    packed_meta: u64,
+    obj_raw: i64,
+    val_raw: i64,
+) -> u32 {
+    if ctx_ptr.is_null() {
+        return BRIDGE_DEOPT_AT_PC;
+    }
+    // SAFETY: `ctx_ptr` points to the live stack-allocated `JitRuntimeContext`.
+    let ctx = unsafe { &mut *ctx_ptr };
+    if ctx.state.is_null() {
+        ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+        return BRIDGE_DEOPT_AT_PC;
+    }
+    // SAFETY: `ctx.state` is exclusively borrowed for this native window.
+    let state = unsafe { &mut *ctx.state };
+    if !pre_effect_guard(ctx, state) {
+        return BRIDGE_DEOPT_AT_PC;
+    }
+    let field_idx = (packed_meta & 0xFFFF) as usize;
+    let kind_tag = ((packed_meta >> 16) & 0xFF) as u8;
+    let vbc_pc = (packed_meta >> 32) as u32;
+    let value = match kind_tag {
+        ELEM_KIND_INT => match Value::try_from_i64(val_raw) {
+            Ok(v) => v,
+            Err(err) => return bridge_err(ctx, vbc_pc, Opcode::SetF, err.into()),
+        },
+        ELEM_KIND_FLOAT => Value::from_f64(f64::from_bits(val_raw as u64)),
+        ELEM_KIND_BOOL => Value::from_bool(val_raw != 0),
+        ELEM_KIND_UNIT => Value::unit(),
+        ELEM_KIND_TAGGED => Value::from_bits(val_raw as u64),
+        _ => {
+            ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+            return BRIDGE_DEOPT_AT_PC;
+        }
+    };
+    let obj_val = Value::from_bits(obj_raw as u64);
+    if !obj_val.is_regular_ptr() {
+        ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+        return BRIDGE_DEOPT_AT_PC;
+    }
+    let obj_ptr = obj_val.as_ptr::<u8>();
+    let Some(bv) = state.heap.exact_backing(obj_ptr) else {
+        ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+        return BRIDGE_DEOPT_AT_PC;
+    };
+    let required = (field_idx + 1).saturating_mul(std::mem::size_of::<Value>());
+    if bv.payload_size.is_none_or(|sz| sz < required) {
+        ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+        return BRIDGE_DEOPT_AT_PC;
+    }
+    // SAFETY: `exact_backing` proved `bv.data` spans at least `(field_idx + 1) * 8` live bytes.
+    unsafe {
+        bv.data.cast::<Value>().add(field_idx).write(value);
+    }
+    if kind_tag == ELEM_KIND_TAGGED
+        && value.is_regular_ptr()
+        && let Some(rec) = ctx.local_record_meta.as_mut()
+        && rec.record_ptr.addr() == obj_ptr.addr()
+        && field_idx < rec.fields.len()
+        && let Some((owner_ptr, backing_ptr, len)) = ctx.last_cloned_array
+        && owner_ptr.addr() == value.as_ptr::<u8>().addr()
+    {
+        rec.fields[field_idx] = Some((owner_ptr, backing_ptr, len));
+        ctx.last_cloned_array = None;
+    }
+    ctx.stats.runtime_calls = ctx.stats.runtime_calls.saturating_add(1);
+    ctx.stats.native_continuations = ctx.stats.native_continuations.saturating_add(1);
+    BRIDGE_OK
+}
+
+/// Pure-Rust runtime bridge trampoline for `CloneTyped([Float|Int; N])`
+/// with exact `typed_copy_limits` budget and storage parity (Wave 5C-3B).
+pub(crate) unsafe extern "C" fn jit_rt_clone_scalar_list(
+    ctx_ptr: *mut JitRuntimeContext,
+    packed_meta: u64,
+    src_raw: i64,
+    expected_len_raw: i64,
+) -> u32 {
+    if ctx_ptr.is_null() {
+        return BRIDGE_DEOPT_AT_PC;
+    }
+    // SAFETY: `ctx_ptr` points to the live stack-allocated `JitRuntimeContext`.
+    let ctx = unsafe { &mut *ctx_ptr };
+    if ctx.state.is_null() {
+        ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+        return BRIDGE_DEOPT_AT_PC;
+    }
+    // SAFETY: `ctx.state` is exclusively borrowed for this native window.
+    let state = unsafe { &mut *ctx.state };
+    if !pre_effect_guard(ctx, state) {
+        return BRIDGE_DEOPT_AT_PC;
+    }
+    let vbc_pc = (packed_meta >> 32) as u32;
+    let Ok(expected_len) = usize::try_from(expected_len_raw) else {
+        ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+        return BRIDGE_DEOPT_AT_PC;
+    };
+    let alloc_bytes = match expected_len
+        .checked_mul(std::mem::size_of::<Value>())
+        .and_then(|b| b.checked_add(3 * std::mem::size_of::<Value>()))
+    {
+        Some(b) => b,
+        None => {
+            ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+            return BRIDGE_DEOPT_AT_PC;
+        }
+    };
+    // Exact `copy_typed` work (1 root step for scalar element `CopyNode::Identity`)
+    // and byte budget guards. Any refusal falls back cleanly to Tier-0 so
+    // `copy_typed` emits the exact diagnostic with zero mutations here.
+    if state.config.typed_copy_limits.max_work == 0
+        || alloc_bytes > state.config.typed_copy_limits.max_allocation_bytes
+    {
+        ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+        return BRIDGE_DEOPT_AT_PC;
+    }
+    let src_val = Value::from_bits(src_raw as u64);
+    let Some((src_data, len)) = list_storage::resolve_live_indexed_view::<false>(
+        state,
+        src_val,
+        list_storage::ViewStorage::Array {
+            length: Some(expected_len as u64),
+        },
+        false,
+    ) else {
+        ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+        return BRIDGE_DEOPT_AT_PC;
+    };
+    if len as usize != expected_len {
+        ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+        return BRIDGE_DEOPT_AT_PC;
+    }
+    let mut new_backing = match state.heap.alloc_array(TypeId::UNIT, expected_len) {
+        Ok(obj) => obj,
+        Err(err) => return bridge_err(ctx, vbc_pc, Opcode::Extended, err),
+    };
+    state.record_allocation();
+    if expected_len > 0 {
+        // SAFETY: `resolve_live_indexed_view` validated `expected_len` live `Value`s at `src_data`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                src_data.cast::<Value>(),
+                new_backing.data_ptr().cast::<Value>(),
+                expected_len,
+            );
+        }
+    }
+    let mut new_list = match state.heap.alloc_list_header(
+        expected_len,
+        expected_len,
+        Value::from_ptr(new_backing.as_ptr() as *mut u8),
+    ) {
+        Ok(obj) => obj,
+        Err(err) => {
+            // SAFETY: `new_backing` was just allocated here and never published.
+            let _ = unsafe { state.heap.free(new_backing) };
+            return bridge_err(ctx, vbc_pc, Opcode::Extended, err);
+        }
+    };
+    state.record_allocation();
+    // SAFETY: both freshly allocated headers belong exclusively to this producer.
+    unsafe {
+        new_backing.bind_list_owner(&mut new_list, &state.heap);
+    }
+    let owner_ptr = new_list.as_ptr() as *mut u8;
+    let backing_ptr = new_backing.as_ptr() as *mut u8;
+    ctx.last_cloned_array = Some((owner_ptr, backing_ptr, expected_len));
+    ctx.out_value = Value::from_ptr(owner_ptr).to_bits() as i64;
+    ctx.stats.runtime_calls = ctx.stats.runtime_calls.saturating_add(1);
+    ctx.stats.native_continuations = ctx.stats.native_continuations.saturating_add(1);
+    ctx.stats.allocated_bytes = ctx.stats.allocated_bytes.saturating_add(alloc_bytes as u64);
+    BRIDGE_OK
+}
+
+/// Pure-Rust runtime bridge trampoline for `DropTyped([Float|Int; N])` on a
+/// frame-local `ViewKind::LocalOwned` slot (Wave 5C-3B).
+///
+/// Frees the private backing + header deterministically once all ownership and
+/// projection guards pass, and retires `src_reg` to `Unit`. Any zero-budget
+/// refusal falls back cleanly to Tier-0 before mutating state.
+pub(crate) unsafe extern "C" fn jit_rt_drop_scalar_list(
+    ctx_ptr: *mut JitRuntimeContext,
+    packed_meta: u64,
+    src_raw: i64,
+    expected_len_raw: i64,
+) -> u32 {
+    if ctx_ptr.is_null() {
+        return BRIDGE_DEOPT_AT_PC;
+    }
+    // SAFETY: `ctx_ptr` points to the live stack-allocated `JitRuntimeContext`.
+    let ctx = unsafe { &mut *ctx_ptr };
+    if ctx.state.is_null() {
+        ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+        return BRIDGE_DEOPT_AT_PC;
+    }
+    // SAFETY: `ctx.state` is exclusively borrowed for this native window.
+    let state = unsafe { &mut *ctx.state };
+    if !pre_effect_guard(ctx, state) || state.config.typed_copy_limits.max_work == 0 {
+        ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+        return BRIDGE_DEOPT_AT_PC;
+    }
+    let view_idx = (packed_meta & 0xFF) as usize;
+    let src_reg = ((packed_meta >> 8) & 0xFFFF) as u16;
+    let val = Value::from_bits(src_raw as u64);
+    if !val.is_unit()
+        && val.is_regular_ptr()
+        && view_idx < ctx.view_count
+        && view_idx < super::verify::MAX_JIT_VIEWS
+    {
+        let meta = ctx.local_list_meta[view_idx];
+        // SAFETY: `view_idx < ctx.view_count` inside the live view array.
+        let view_len = unsafe { (*ctx.views.add(view_idx)).len };
+        let val_addr = val.as_ptr::<u8>().addr();
+        if !meta.owner_ptr.is_null()
+            && !meta.backing_ptr.is_null()
+            && meta.owner_ptr.addr() == val_addr
+            && view_len == expected_len_raw as u64
+            && !state.heap.has_projections(meta.owner_ptr.addr())
+            && !state.heap.has_projections(meta.backing_ptr.addr())
+            && let Some(owner_obj) = state
+                .heap
+                .get_object(meta.owner_ptr.wrapping_add(crate::interpreter::heap::OBJECT_HEADER_SIZE))
+            && let Some(backing_obj) = state
+                .heap
+                .get_object(meta.backing_ptr.wrapping_add(crate::interpreter::heap::OBJECT_HEADER_SIZE))
+            && backing_obj.issued_to_list(owner_obj.header(), &state.heap)
+        {
+            // SAFETY: both objects belong exclusively to this frame-local list,
+            // carry zero projections, and `src_reg` is retired immediately below.
+            let _ = unsafe { state.heap.free(backing_obj) };
+            let _ = unsafe { state.heap.free(owner_obj) };
+            // SAFETY: `view_idx < ctx.view_count`.
+            unsafe {
+                *ctx.views.add(view_idx) = JitArrayView::default();
+            }
+            ctx.local_list_caps[view_idx] = 0;
+            ctx.local_list_hdrs[view_idx] = std::ptr::null_mut();
+            ctx.local_list_meta[view_idx] = LocalListProvenance::default();
+        }
+    }
+    cbgr::retire_register(&mut state.registers, ctx.reg_base, Reg(src_reg));
+    if !ctx.regs_ptr.is_null() && usize::from(src_reg) < ctx.regs_len {
+        // SAFETY: `src_reg < ctx.regs_len` inside the live native register window.
+        unsafe {
+            *ctx.regs_ptr.add(usize::from(src_reg)) = Value::unit().to_bits() as i64;
+        }
+    }
+    ctx.out_value = Value::unit().to_bits() as i64;
+    ctx.stats.runtime_calls = ctx.stats.runtime_calls.saturating_add(1);
+    ctx.stats.native_continuations = ctx.stats.native_continuations.saturating_add(1);
+    BRIDGE_OK
 }
 
 #[cfg(test)]

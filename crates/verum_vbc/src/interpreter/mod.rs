@@ -58,7 +58,7 @@ pub(crate) mod dispatch_table;
 pub(crate) mod env_flags;
 mod error;
 pub mod gpu_simulator;
-mod heap;
+pub(crate) mod heap;
 mod image;
 pub(crate) use image::AdmittedBodies;
 pub use image::InterpreterImage;

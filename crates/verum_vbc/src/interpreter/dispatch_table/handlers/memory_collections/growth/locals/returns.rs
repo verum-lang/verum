@@ -197,6 +197,161 @@ impl Locals {
         active.building = depth;
         Some(())
     }
+
+    /// Hand off a private fixed-length scalar array constructed and returned by
+    /// a whole-function native JIT execution to the caller frame's `Returns`
+    /// tracker using the exact same `ReturnPlan` proof and replacement rules as
+    /// Tier-0 (`Returns::finish`).
+    pub(crate) fn handoff_native_returned_array(
+        state: &mut InterpreterState,
+        root: Reg,
+        after_new: u32,
+        capacity: usize,
+        owner: &Object,
+        backing: &Object,
+        result: Value,
+    ) -> Maybe<()> {
+        let frame = state.call_stack.current()?;
+        let f = state.module.get_function(frame.function)?;
+        let TypeRef::Array { length, .. } = &f.return_type else {
+            return None;
+        };
+        let parent = state.call_stack.parent()?;
+        let depth = state.call_stack.depth();
+        let parent_depth = depth.checked_sub(1)?;
+        let site = Site {
+            producer: frame.function,
+            root,
+            after_new,
+            caller: parent.function,
+            resume: frame.return_pc,
+            output: frame.return_reg,
+        };
+        if *length > capacity as u64
+            || !eligible(state, FunctionId(site.producer.0.max(site.caller.0)))
+            || !frame.parameter_convention_checked
+            || !parent.parameter_convention_checked
+            || frame.operand_end != u32::MAX
+            || parent.operand_end != u32::MAX
+            || frame.caller_base != parent.reg_base
+            || parent.pc != site.resume
+            || frame.reg_count != f.register_count
+            || root.0 >= frame.reg_count
+            || parent.reg_count != state.module.get_function(site.caller)?.register_count
+            || site.output.0 >= parent.reg_count
+            || parent.reg_base.checked_add(u32::from(parent.reg_count))? != frame.reg_base
+            || frame.reg_base.checked_add(u32::from(frame.reg_count))? as usize
+                != state.registers.top()
+            || owner.type_id() != TypeId::LIST
+            || !matches!(backing.type_id(), TypeId::LIST | TypeId::UNIT)
+        {
+            return None;
+        }
+        if let Some(floor) = state.transient.host.floor()
+            && (parent_depth <= floor
+                || !state.registers.no_slot_refs(frame.reg_base, [root]))
+        {
+            return None;
+        }
+        let active = &mut state.transient.local_lists.returned;
+        if active.pending.is_some() || active.awaiting || active.depth > parent_depth {
+            return None;
+        }
+        let hint = site.caller.0.wrapping_mul(31) ^ site.resume ^ site.after_new.rotate_left(3);
+        let index = active.cache.slot(hint, site, || {
+            ReturnPlan::prove(
+                &state.module,
+                site.producer,
+                root,
+                site.after_new,
+                site.caller,
+                site.resume,
+                site.output,
+            )
+        })?;
+        let (saved, plan) = state.transient.local_lists.returned.cache.selected(index)?;
+        if *saved != site || plan.binding.0 >= parent.reg_count || !plan.permitted(state) {
+            return None;
+        }
+        if state.transient.host.floor().is_some()
+            && (!state.registers.no_slot_refs(parent.reg_base, [site.output, plan.binding])
+                || plan.producer_local.is_some_and(|local| {
+                    !state.registers.no_slot_refs(frame.reg_base, [local])
+                })
+                || plan.reader.is_some_and(|reader| {
+                    !state.registers.no_slot_refs(parent.reg_base, [reader])
+                }))
+        {
+            return None;
+        }
+        for (_, old) in state
+            .transient
+            .local_lists
+            .returned
+            .held
+            .iter()
+            .rev()
+            .take_while(|(d, _)| *d == parent_depth)
+        {
+            let slots = [old.binding, old.site.output];
+            if old.site != site && (slots.contains(&plan.binding) || slots.contains(&site.output)) {
+                return None;
+            }
+        }
+        let owner_alloc = Allocation::issued(owner);
+        let backing_alloc = Allocation::issued(backing);
+        live_array(
+            state,
+            (&owner_alloc, &backing_alloc),
+            capacity,
+            plan.length,
+            result,
+            Value::unit(),
+            ArrayAccess::Direct,
+        )?;
+        let ticket = Ticket {
+            site,
+            base: parent.reg_base,
+            binding: plan.binding,
+            generation: slot_generation(state, parent.reg_base, plan.binding)?,
+            slot: slot_generation(state, frame.reg_base, root)?,
+            producer_local: plan.producer_local.and_then(|reg| {
+                slot_generation(state, frame.reg_base, reg).map(|stamp| (reg, stamp))
+            }),
+            after_ret: plan.after_ret,
+            after_cleanup: plan.after_cleanup,
+            owner: owner_alloc,
+            backing: backing_alloc,
+            capacity,
+            length: plan.length,
+            value: result,
+            reader: match plan.reader {
+                Some(r) if r.0 < parent.reg_count => {
+                    Some((r, slot_generation(state, parent.reg_base, r)?))
+                }
+                Some(_) => return None,
+                None => None,
+            },
+            lifetime: Lifetime::Binding,
+        };
+        let active = &mut state.transient.local_lists.returned;
+        if let Some((_, prior)) = active
+            .held
+            .iter_mut()
+            .rev()
+            .take_while(|(d, _)| *d == parent_depth)
+            .find(|(_, t)| t.lifetime != Lifetime::Reader && t.site == ticket.site)
+        {
+            let previous = std::mem::replace(prior, ticket);
+            if previous.release(state, parent_depth, result, false).is_some() {
+                Returns::retain_reader(state, parent_depth, result, previous);
+            }
+        } else if active.held.len() < MAX_HELD && active.held.try_reserve_exact(1).is_ok() {
+            active.depth = parent_depth;
+            active.held.push((parent_depth, ticket));
+        }
+        Some(())
+    }
 }
 
 impl Returns {

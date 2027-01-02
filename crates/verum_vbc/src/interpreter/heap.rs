@@ -1039,7 +1039,7 @@ impl Object {
     /// # Safety
     /// Both objects must be distinct live allocations on the same heap.
     /// Both headers must be exclusively writable.
-    pub(in crate::interpreter) unsafe fn bind_list_owner(&mut self, owner: &mut Object, heap: &Heap) {
+    pub(crate) unsafe fn bind_list_owner(&mut self, owner: &mut Object, heap: &Heap) {
         if self.epoch() == owner.epoch()
             && let Some(stamp) = heap.projection_export_stamp().and_then(|s| u32::try_from(s).ok())
         {
@@ -1051,7 +1051,7 @@ impl Object {
         }
     }
 
-    pub(in crate::interpreter) fn issued_to_list(&self, owner: &ObjectHeader, heap: &Heap) -> bool {
+    pub(crate) fn issued_to_list(&self, owner: &ObjectHeader, heap: &Heap) -> bool {
         let h = self.header();
         h.storage_link != 0
             && h.storage_link == owner.generation

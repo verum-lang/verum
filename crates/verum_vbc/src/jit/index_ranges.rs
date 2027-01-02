@@ -91,7 +91,12 @@ fn transfer(region: &VerifiedScalarRegion, item: &VerifiedInstruction, regs: &mu
         I::LoadI { dst, value } => (dst, Range::exact(value)),
         I::LoadSmallI { dst, value } => (dst, Range::exact(i64::from(value))),
         I::Len { dst, arr, .. } => {
-            let length_of = view(item, arr);
+            let length_of = view(item, arr).filter(|&v| {
+                !matches!(
+                    region.view_params.get(usize::from(v)).map(|vp| vp.kind),
+                    Some(super::verify::ViewKind::LocalOwned { .. })
+                )
+            });
             let range = length_of
                 .and_then(|v| view_fixed_len(region, v))
                 .and_then(|n| i64::try_from(n).ok())

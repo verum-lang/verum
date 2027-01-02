@@ -1146,9 +1146,11 @@ fn prepared_array_call_resumes_once_then_reborrows_the_rebound_receiver() {
         assert_eq!(dispatch_loop_table(s).unwrap().try_as_f64(), Some(expected));
         assert_eq!(s.stats.cbgr_stats.tier0_refs, refs + 8);
         assert_eq!(s.heap.stats().total_allocs, allocated + 2);
+        // Both the local-array producer `MAKE` (whole-function native JIT) and
+        // the trailing reader group now complete natively (+2 exits total).
         assert_eq!(
             s.baseline_jit().unwrap().live_frame_exits().returned,
-            exits + 1
+            exits + 2
         );
         assert!(s.call_stack.is_empty());
         assert_eq!(hits(&vm), (groups.0 + 1, groups.1 + 6));

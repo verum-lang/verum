@@ -746,7 +746,13 @@ impl OsrWrite {
             K::Float => Some(Self::Float(dst)),
             K::Bool => Some(Self::Bool(dst)),
             K::Unit => Some(Self::Unit(dst)),
-            K::TaggedValue | K::TextList => Some(Self::TaggedValue(dst)),
+            K::TaggedValue
+            | K::TextList
+            | K::OwnedRecord { .. }
+            | K::ArrayView {
+                param_idx: verify::LOCAL_OWNED_VIEW_PARAM,
+                ..
+            } => Some(Self::TaggedValue(dst)),
             K::ArrayView {
                 source_field: Some((owner, index)),
                 ..
@@ -2131,7 +2137,13 @@ fn box_slot_value(raw: i64, kind: ScalarSlotKind) -> InterpreterResult<Value> {
     match kind {
         ScalarSlotKind::Float => Ok(Value::from_f64(f64::from_bits(raw as u64))),
         ScalarSlotKind::Bool => Ok(Value::from_bool(raw != 0)),
-        ScalarSlotKind::TaggedValue | ScalarSlotKind::TextList => Ok(Value::from_bits(raw as u64)),
+        ScalarSlotKind::TaggedValue
+        | ScalarSlotKind::TextList
+        | ScalarSlotKind::OwnedRecord { .. }
+        | ScalarSlotKind::ArrayView {
+            param_idx: verify::LOCAL_OWNED_VIEW_PARAM,
+            ..
+        } => Ok(Value::from_bits(raw as u64)),
         ScalarSlotKind::Unit
         | ScalarSlotKind::ArrayView { .. }
         | ScalarSlotKind::RecordView { .. } => Ok(Value::unit()),
@@ -2697,6 +2709,9 @@ fn run_bridged_window(
         #[cfg(feature = "dispatch_samples")]
         physical,
     )?;
+    if exit.status == STATUS_NORMAL_RETURN {
+        ctx.handoff_native_return(state, Value::from_bits(exit.value as u64));
+    }
     *completed = Some(BridgeExit {
         stats: ctx.stats,
         fault: ctx
@@ -3206,6 +3221,7 @@ fn materialize_live_regs(
             source_field,
             ..
         } = kind
+            && param_idx != verify::LOCAL_OWNED_VIEW_PARAM
         {
             if let Some((owner_view_idx, field_idx)) = source_field {
                 // Restore the exact live field Value read by `GetF` on deopt so
