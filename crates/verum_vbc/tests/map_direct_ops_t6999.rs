@@ -467,6 +467,23 @@ implement<K, V> Map<K, V> {
         }
         Maybe.None
     }
+
+    // This standalone module has no stdlib Drop implementation. Consume
+    // occupied slots before releasing the table, as Map.drop does.
+    fn release_table(&mut self) {
+        let mut index = 0;
+        while index < self.cap {
+            let slot = unsafe { self.entries.offset(index) };
+            if unsafe { (*slot).hash } != 0 {
+                let _removed: Slot<K, V> = unsafe { @intrinsic("map_storage_take", self, index, 0) };
+            }
+            index = index + 1;
+        }
+        unsafe { @intrinsic("cbgr_deallocate", self.entries as *mut Byte); }
+        self.entries = 0 as *mut Slot<K, V>;
+        self.cap = 0;
+        self.len = 0;
+    }
 }
 
 public fn exercise_direct_map_ops() -> Int {
@@ -507,6 +524,7 @@ public fn exercise_direct_map_ops() -> Int {
     let final_h1 = m.get("long_route_key_one").unwrap();
     let final_h2 = m.get("long_route_key_two").unwrap();
     let final_miss = m.get("absent_long_key").unwrap_or(7);
+    m.release_table();
     acc + final_a + final_h1 + final_h2 + final_miss
 }
 
@@ -563,7 +581,13 @@ public fn exercise_empty_key() -> Int {{
         let mut vm = Interpreter::try_new_validated(module.clone()).unwrap();
         vm.state.config.max_instructions = limit;
         assert_eq!(vm.execute_function(f).unwrap().try_as_i64(), Some(1));
-        vm.state.global_instruction_count
+        let first = vm.state.global_instruction_count;
+        let warm = vm.state.heap.object_count();
+        assert_eq!(vm.state.cbgr_allocations.len(), 0);
+        assert_eq!(vm.execute_function(f).unwrap().try_as_i64(), Some(1));
+        assert_eq!(vm.state.heap.object_count(), warm);
+        assert_eq!(vm.state.cbgr_allocations.len(), 0);
+        first
     };
     let direct = run(0);
     let ordinary = run(200_000);
@@ -605,18 +629,19 @@ fn direct_map_get_insert_and_maybe_unwrap_preserve_semantics_and_zero_leaks() {
         "direct Map.get/insert fast-path should cut VBC instructions sharply: fast={fast_insns} metered={metered_insns}"
     );
 
-    // 2. Heap leak check: running exercise_direct_map_ops repeatedly leaks zero Text/Maybe heap objects
-    //    (each call only allocates its own cbgr_allocate table, never managed heap Text/Maybe leaks).
-    let heap_before = vm_fast.state.heap.object_count();
-    let _ = vm_fast.execute_function(f_ok).unwrap();
-    let heap_after_1 = vm_fast.state.heap.object_count();
-    let _ = vm_fast.execute_function(f_ok).unwrap();
-    let heap_after_2 = vm_fast.state.heap.object_count();
-    assert_eq!(
-        heap_after_2 - heap_after_1,
-        heap_after_1 - heap_before,
-        "repeated Map.get/insert must not accumulate extra heap objects"
-    );
+    // Equal successive deltas would also accept a constant leak per call.
+    for vm in [&mut vm_fast, &mut vm_metered] {
+        let warm = vm.state.heap.object_count();
+
+        assert_eq!(vm.state.cbgr_allocations.len(), 0);
+        for _ in 0..4 {
+            let value = vm.execute_function(f_ok).unwrap();
+            assert_eq!(value.try_as_i64(), Some(fast_res));
+
+            assert_eq!(vm.state.heap.object_count(), warm);
+            assert_eq!(vm.state.cbgr_allocations.len(), 0);
+        }
+    }
 
     // 3. Direct Maybe.{unwrap_or, unwrap}<Scalar> under canonical module core.base.maybe.
     let maybe_src = r#"
