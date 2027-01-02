@@ -157,3 +157,37 @@ fn a_scalar_alias_needs_the_physical_carrier_and_a_matching_parent() {
     method(&mut m, "Byte.other", Some(A));
     check(&mut m, &[(TypeId::U8, "read", selected)]);
 }
+
+#[test]
+fn qualified_context_lookup_keeps_every_owner_across_append_and_edit() {
+    let mut m = VbcModule::new("app".into());
+    let name = m.intern_string("Reader");
+    let left = m.intern_string("left");
+    let right = m.intern_string("right");
+    let a = m.intern_string("left.Reader");
+    let b = m.intern_string("right.Reader");
+    let row = |id, origin| TypeDescriptor {
+        id,
+        name,
+        origin_module: Some(origin),
+        kind: TypeKind::Protocol,
+        structural_context_methods: Some(Default::default()),
+        ..Default::default()
+    };
+    m.types.push(row(A, left));
+    assert_eq!(m.structural_context(a.0).unwrap().id, A);
+    assert!(m.structural_context(b.0).is_err());
+
+    // The index already exists. Appending the second declaration spills its
+    // positions. A conflicting declaration must affect only its own owner.
+    m.types.push(row(B, right));
+    assert_eq!(m.structural_context(a.0).unwrap().id, A);
+    assert_eq!(m.structural_context(b.0).unwrap().id, B);
+    m.types.push(row(P, left));
+    assert!(m.structural_context(a.0).is_err());
+    assert_eq!(m.structural_context(b.0).unwrap().id, B);
+
+    m.types[2].origin_module = Some(right);
+    assert_eq!(m.structural_context(a.0).unwrap().id, A);
+    assert!(m.structural_context(b.0).is_err());
+}

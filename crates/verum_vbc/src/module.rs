@@ -407,7 +407,9 @@ impl TypePositions {
 
 #[derive(Debug, Clone, Default)]
 struct TypeLookupIndex {
-    by_name: Map<StringId, List<usize>>,
+    // Keep one position inline. Equal spellings in distinct scopes must
+    // still retain every candidate in descriptor order.
+    by_name: Map<StringId, SmallVec<[usize; 1]>>,
     // A linked scalar carrier can contain rows from both word declarations.
     word_rows: Map<TypeId, List<(usize, usize)>>,
     structural: HashMap<TypeKind, Vec<TypeId>>,
