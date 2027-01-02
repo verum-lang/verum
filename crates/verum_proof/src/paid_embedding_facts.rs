@@ -279,3 +279,63 @@ pub(crate) fn verify_in(
         pivot_mentions,
     })
 }
+
+impl Approval<'_> {
+    /// Enumerate raw pivot occurrences before any evidence. This establishes
+    /// only the physical request. Full row support and the projection of the
+    /// two ordinals are separate obligations of the subsequent joint replay.
+    pub fn physical_pivots(
+        self,
+        axes: [crate::paid_embedding::Sequence<'_>; 2],
+        positions: [usize; 2],
+    ) -> Result<[Box<[Contact]>; 2], Error> {
+        use crate::paid_embedding::{Axis, Failure};
+        self.pin()?;
+        for (side, axis) in axes.iter().enumerate() {
+            if axis.owner != self.sources[side].owner {
+                return Err(Error::Owner(side));
+            }
+            if !axis.text.trim_ascii_end().ends_with('?') {
+                return Err(Error::Unsupported);
+            }
+        }
+        let axes = Axis::for_relation(axes).map_err(|e| match e {
+            Failure::Limit => Error::Limit,
+            _ => Error::Unsupported,
+        })?;
+        let collect = |side: usize| -> Result<Box<[Contact]>, Error> {
+            let source = self.sources[side];
+            let axis = &axes[side];
+            let position = positions[side];
+            let query = axis
+                .words()
+                .get(position)
+                .ok_or(Error::Mask { side, position })?
+                .span();
+            let word = axis.spelling(position);
+            let mut raw = [(0, Span { start: 0, end: 0 }); WIDTH];
+            let n = mentions(source.facts, &mut raw)?;
+            if n + axis.words().len() > WIDTH {
+                return Err(Error::Limit);
+            }
+            let contacts = raw[..n]
+                .iter()
+                .filter_map(|&(row, mention)| {
+                    word.eq_ignore_ascii_case(&source.facts[mention.start..mention.end])
+                        .then_some(Contact {
+                            side,
+                            position,
+                            query,
+                            row,
+                            mention,
+                        })
+                })
+                .collect::<Box<[_]>>();
+            if contacts.is_empty() {
+                return Err(Error::Mask { side, position });
+            }
+            Ok(contacts)
+        };
+        Ok([collect(0)?, collect(1)?])
+    }
+}

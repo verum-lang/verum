@@ -18,6 +18,64 @@ use serde_json::{Value, json};
 use std::{env, ffi::OsString, io, process::ExitCode};
 use verum_proof::{paid_embedding_facts as facts, paid_embedding_joint as joint};
 
+const PIVOTS: &str = "verum-ascii-embedding-joint-pivots/1";
+
+fn pivot_version(version: &Value) -> Value {
+    let mut v = version.clone();
+    v["joint_profile"] = json!(joint::PROFILE);
+    v["profile"] = json!(PIVOTS);
+    v
+}
+
+fn fields(c: &facts::Contact) -> [usize; 7] {
+    [
+        c.side,
+        c.position,
+        c.query.start,
+        c.query.end,
+        c.row,
+        c.mention.start,
+        c.mention.end,
+    ]
+}
+
+// Bind independently approved source bytes, selected anchor and every
+// occurrence, including rows that may subsequently prove incomplete.
+fn pivot_pin(
+    checker: [u8; 32],
+    jp: [u8; 32],
+    dp: [u8; 32],
+    targets: &[Box<[facts::Contact]>; 2],
+) -> [u8; 32] {
+    let mut h = blake3::Hasher::new_derive_key(PIVOTS);
+    h.update(&checker);
+    h.update(&jp);
+    h.update(&dp);
+    for axis in targets {
+        h.update(&(axis.len() as u64).to_le_bytes());
+        for c in axis {
+            for n in fields(c) {
+                h.update(&(n as u64).to_le_bytes());
+            }
+        }
+    }
+    h.finalize().into()
+}
+
+fn describe_site(site: &joint::PivotSite<'_>) -> Value {
+    let mut v = json!({"index":site.index, "contact":fields(&site.contact)});
+    match &site.placement {
+        Some(p) => {
+            let event = p.event();
+            v["status"] = json!("possible");
+            v["event"] = json!([event.start, event.end]);
+            v["indices"] = json!(p.indices().collect::<Box<[_]>>());
+        }
+        None => v["status"] = json!("no_full_row"),
+    }
+    v
+}
+
 fn run(args: &[OsString], version: &Value, out: &mut Value) -> Result<()> {
     let anchor = &version["anchor"];
     with_registration(args, anchor, out, |input: Admission<'_>, out| {
@@ -38,10 +96,28 @@ fn run(args: &[OsString], version: &Value, out: &mut Value) -> Result<()> {
             reject_facts(out, facts::Error::Owner(side));
             return Ok(());
         }
-        let (mode, expected) = if args[0] == "--replay-facts" {
-            (Mode::Facts, fp)
+        let (mode, expected, targets) = if args[0] == "--freeze-pivots"
+            || args[0] == "--replay-pivots"
+        {
+            out["stage"] = json!("pivots");
+            // Admission checked every ordinal against both masks and the
+            // extension's image. Use the chosen slot, never the pivot rank.
+            let i = input.selection.slots[input.selection.pivot];
+            let j = input.prior.embedding[i];
+            let sites = match prior.physical_pivots([input.plan.left, input.plan.right], [i, j]) {
+                Ok(sites) => sites,
+                Err(e) => {
+                    reject_facts(out, e);
+                    return Ok(());
+                }
+            };
+            let checker = hash(version["checker"].as_str().ok_or(Reject::Malformed)?)?;
+            let vp = pivot_pin(checker, jp, hash(dp)?, &sites);
+            (Mode::Joint, vp, Some(sites))
+        } else if args[0] == "--replay-facts" {
+            (Mode::Facts, fp, None)
         } else {
-            (Mode::Joint, jp)
+            (Mode::Joint, jp, None)
         };
         if args[0] != "--freeze" && hash(args[9].to_str().ok_or(Reject::Malformed)?)? != expected {
             return Err(Reject::ApprovalMismatch);
@@ -51,6 +127,13 @@ fn run(args: &[OsString], version: &Value, out: &mut Value) -> Result<()> {
         out["sources_blake3"] = json!(dp);
         out["facts_pin"] = json!(blake3::Hash::from_bytes(fp).to_hex().as_str());
         out["approval"] = json!(blake3::Hash::from_bytes(expected).to_hex().as_str());
+        if targets.is_some() {
+            out["joint_pin"] = json!(blake3::Hash::from_bytes(jp).to_hex().as_str());
+            if args[0] == "--freeze-pivots" {
+                out["outcome"] = json!("frozen_pivots");
+                return Ok(());
+            }
+        }
         if args[0] == "--freeze" {
             out["outcome"] = json!("frozen");
             return Ok(());
@@ -63,11 +146,51 @@ fn run(args: &[OsString], version: &Value, out: &mut Value) -> Result<()> {
         bound.with_packet(mode, &raw, |item, packet| {
             let checked = match packet {
                 Evidence::Joint(complete) => {
-                    match joint::verify_with(
-                        jp, prior, input.selection, input.prior, item, complete, Some(input.prepared),
-                    ) {
+                    let result = if let Some(targets) = &targets {
+                        let verified = match joint::verify_pivots_with(
+                            jp,
+                            prior,
+                            input.selection,
+                            input.prior,
+                            item,
+                            complete,
+                            Some(input.prepared),
+                        ) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                reject_joint(out, e);
+                                return Ok(());
+                            }
+                        };
+                        if !verified
+                            .sites
+                            .iter()
+                            .map(|s| &s.contact)
+                            .eq(targets.iter().flat_map(|a| a.iter()))
+                        {
+                            return Err(Reject::InputMismatch);
+                        }
+                        out["sites"] =
+                            Value::Array(verified.sites.iter().map(describe_site).collect());
+                        Ok(verified.checked)
+                    } else {
+                        joint::verify_with(
+                            jp,
+                            prior,
+                            input.selection,
+                            input.prior,
+                            item,
+                            complete,
+                            Some(input.prepared),
+                        )
+                    };
+                    match result {
                         Ok(got) => {
-                            out["outcome"] = json!("checked_joint");
+                            out["outcome"] = json!(if targets.is_some() {
+                                "checked_pivots"
+                            } else {
+                                "checked_joint"
+                            });
                             out["coverage"] = json!(got.coverage.map(|v| match v {
                                 joint::Coverage::Covered(n) => json!({"kind":"covered","rows":n}),
                                 joint::Coverage::Split => json!({"kind":"split"}),
@@ -109,15 +232,24 @@ fn main() -> ExitCode {
     if args.len() == 1 && args[0] == "--identity" {
         return output(&version, 0);
     }
-    if !((args.len() == 9 && args[0] == "--freeze")
+    if args.len() == 1 && args[0] == "--identity-pivots" {
+        return output(&pivot_version(&version), 0);
+    }
+    let pivots = args.len() == 10 && (args[0] == "--freeze-pivots" || args[0] == "--replay-pivots");
+    if !(pivots
+        || (args.len() == 9 && args[0] == "--freeze")
         || (args.len() == 10 && (args[0] == "--replay" || args[0] == "--replay-facts")))
     {
         eprintln!(
-            "usage: paid-embedding-joint --identity | (--freeze | --replay-facts | --replay) PLAN PPIN SCOPE SPIN ANCHOR HPIN SOURCES DPIN [FPIN|JPIN] < PACKET"
+            "usage: paid-embedding-joint --identity | --identity-pivots | (--freeze | --replay-facts | --replay | --freeze-pivots | --replay-pivots) PLAN PPIN SCOPE SPIN ANCHOR HPIN SOURCES DPIN [FPIN|JPIN|VPIN] < PACKET"
         );
         return ExitCode::from(2);
     }
-    let mut out = version.clone();
+    let mut out = if pivots {
+        pivot_version(&version)
+    } else {
+        version.clone()
+    };
     if args[0] == "--replay-facts" {
         out["profile"] = json!(facts::PROFILE);
     }

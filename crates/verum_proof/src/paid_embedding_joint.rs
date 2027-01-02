@@ -266,3 +266,144 @@ pub(crate) fn verify_in(
         coverage,
     })
 }
+
+/// One full injection for a specific physical pivot in one covering row.
+/// The canonical witness is borrowed. At most two assignments change.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Placement<'a> {
+    row: Row<'a>,
+    pivot: (usize, usize),
+    displaced: Option<(usize, usize)>,
+}
+
+impl Placement<'_> {
+    pub fn event(&self) -> Span {
+        self.row.event
+    }
+
+    /// Global contact indices in full mask order. No mention occurs twice.
+    pub fn indices(&self) -> impl ExactSizeIterator<Item = usize> + '_ {
+        self.row.indices.iter().enumerate().map(|(rank, &normal)| {
+            if rank == self.pivot.0 {
+                self.pivot.1
+            } else if let Some((other, replacement)) = self.displaced
+                && other == rank
+            {
+                replacement
+            } else {
+                normal
+            }
+        })
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct PivotSite<'a> {
+    /// Global ordinal in Evidence::facts.contacts, including incomplete rows.
+    pub index: usize,
+    pub contact: facts::Contact,
+    /// None iff no full injection in this row can use this occurrence.
+    pub placement: Option<Placement<'a>>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Pivots<'a> {
+    pub checked: Checked,
+    /// Exhaustive in the original (side, occurrence) order.
+    pub sites: Box<[PivotSite<'a>]>,
+}
+
+/// Report which occurrences of the approved pivot can occur in a full
+/// mask injection. Every spelling class forms a complete bipartite graph
+/// inside its row. Any pivot edge in a covering row therefore extends:
+/// use its free mention, or exchange it with the current occupant.
+/// These are alternatives, not a simultaneous assignment of several
+/// independently chosen edges or evidence of a rule's actual execution.
+pub fn verify_pivots<'a>(
+    approved: [u8; 32],
+    prior: facts::Approval<'_>,
+    selection: anchor::Approval<'_>,
+    extension: ext::Approval<'_>,
+    item: Submission<'_>,
+    evidence: Evidence<'a>,
+) -> Result<Pivots<'a>, Error> {
+    verify_pivots_with(approved, prior, selection, extension, item, evidence, None)
+}
+
+/// As in verify_with, the scoped matrix may only be reused when it owns
+/// the exact admitted axes, scopes and relation.
+pub fn verify_pivots_with<'a>(
+    approved: [u8; 32],
+    prior: facts::Approval<'_>,
+    selection: anchor::Approval<'_>,
+    extension: ext::Approval<'_>,
+    item: Submission<'_>,
+    evidence: Evidence<'a>,
+    prepared: Option<&crate::paid_embedding_relation::Prepared<'_>>,
+) -> Result<Pivots<'a>, Error> {
+    let checked = verify_with(
+        approved, prior, selection, extension, item, evidence, prepared,
+    )?;
+    let pivot = checked.facts.anchor.pivot;
+    let contacts = evidence.facts.contacts;
+    // Complete replay bounded fact fields (4096 bytes), rows (2 * WIDTH)
+    // and ranks (WIDTH), checked all addresses, and excluded double use.
+    let mut owner = prior
+        .sources
+        .map(|s| std::iter::repeat_n(u8::MAX, s.facts.len()).collect::<Box<[_]>>());
+    let mut covered = [[u16::MAX; WIDTH]; 2];
+    for (index, row) in evidence.rows.iter().enumerate() {
+        covered[row.side][row.row] = index as u16;
+        for (rank, &i) in row.indices.iter().enumerate() {
+            owner[row.side][contacts[i].mention.start] = rank as u8;
+        }
+    }
+    let sites = contacts
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|(_, c)| c.position == pivot.positions[c.side])
+        .map(|(index, contact)| {
+            let side = contact.side;
+            let rank = pivot.mask_ranks[side];
+            let row_index = usize::from(covered[side][contact.row]);
+            let placement = if let Some(&row) = evidence.rows.get(row_index) {
+                let used = owner[side][contact.mention.start];
+                let displaced = if used == u8::MAX || usize::from(used) == rank {
+                    None
+                } else {
+                    let other = usize::from(used);
+                    // Swap mentions, never raw indices. The displaced rank
+                    // keeps its own absolute query position and byte range.
+                    let replacement = facts::Contact {
+                        mention: contacts[row.indices[rank]].mention,
+                        ..contacts[row.indices[other]]
+                    };
+                    let key = |c: &facts::Contact| (c.side, c.position, c.mention.start);
+                    let k = contacts
+                        .binary_search_by_key(&key(&replacement), key)
+                        .ok()
+                        .filter(|&i| contacts[i] == replacement)
+                        .ok_or(Error::Address {
+                            index: row_index,
+                            rank: other,
+                        })?;
+                    Some((other, k))
+                };
+                Some(Placement {
+                    row,
+                    pivot: (rank, index),
+                    displaced,
+                })
+            } else {
+                None
+            };
+            Ok(PivotSite {
+                index,
+                contact,
+                placement,
+            })
+        })
+        .collect::<Result<Box<[_]>, Error>>()?;
+    Ok(Pivots { checked, sites })
+}

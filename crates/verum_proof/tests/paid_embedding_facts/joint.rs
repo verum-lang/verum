@@ -291,6 +291,54 @@ fn reindexing_cannot_hide_lost_or_reordered_contacts_on_either_side() {
     assert_eq!(got.coverage, [Covered(1); 2]);
     assert_eq!(got.facts.contacts, [4, 5]);
     assert_eq!(got.facts.pivot_mentions, [2; 2]);
+    // An alternative physical pivot needs the opposite contact on the
+    // displaced rank. Interchanging raw contact indices would change query.
+    let canonical = [
+        Row {
+            event: s(0, 7),
+            indices: &picks[..2],
+            ..LEFT
+        },
+        Row {
+            event: s(0, 11),
+            indices: &picks[2..],
+            ..RIGHT
+        },
+    ];
+    let mut facts = proof(prior, &all);
+    facts.anchor.bindings = PIVOT;
+    let placements = joint::verify_pivots(
+        pin,
+        prior,
+        selection,
+        ext,
+        item,
+        joint::Evidence {
+            pin,
+            closed: true,
+            facts,
+            rows: &canonical,
+        },
+    )
+    .unwrap();
+    assert_eq!(placements.sites.len(), 4);
+    for (site, (id, want)) in placements.sites.iter().zip([
+        (2, &[1, 2][..]),
+        (3, &[0, 3][..]),
+        (6, &[5, 6, 8][..]),
+        (7, &[4, 7, 8][..]),
+    ]) {
+        assert_eq!(site.index, id);
+        assert_eq!(site.contact, all[id]);
+        assert!(
+            site.placement
+                .as_ref()
+                .unwrap()
+                .indices()
+                .eq(want.iter().copied())
+        );
+    }
+
     for i in 0..8 {
         for j in i + 1..8 {
             let mut changed = all;
@@ -537,4 +585,187 @@ fn full_scene_width_keeps_the_last_row_and_global_contact_128() {
     assert_eq!(check(&rows), Err(Error::Address { index: 189, rank: 1 }));
     rows[126].indices = &[125];
     assert_eq!(check(&rows), Err(Error::Address { index: 126, rank: 0 }));
+}
+
+#[test]
+fn all_physical_pivots_survive_a_word_insertion_and_a_row_split() {
+    use super::{A, F, Image, L, Witness, anchor, count};
+
+    const IMAGES: &[Image] = &[
+        Image {
+            left: s(0, 3),
+            right: s(0, 3),
+        },
+        Image {
+            left: s(4, 7),
+            right: s(10, 13),
+        },
+    ];
+    const BINDING: &[anchor::Binding] = &[anchor::Binding {
+        positions: [1, 2],
+        mask_ranks: [0, 1],
+        image: IMAGES[1],
+    }];
+    const SHORT: &[super::Count<'static>] = &[count("Who", 1, 0), count("Sol", 1, 1)];
+    const LONG: &[super::Count<'static>] =
+        &[count("Who", 1, 0), count("ships", 1, 1), count("Sol", 1, 1)];
+    let (mut prior, mut a, mut x, mut item) = fixture();
+    item.plan.left.text = "Who Sol?";
+    item.plan.right.text = "Who ships Sol?";
+    item.plan.relation = &[A, F, F, F, F, A];
+    item.plan_bytes = b"Who Sol?\nWho ships Sol?\n";
+    item.scope_bytes = b"1\n1 2\n";
+    x.slot.ppin = blake3::hash(item.plan_bytes).into();
+    x.slot.spin = blake3::hash(item.scope_bytes).into();
+    x.slot.root = item.plan.pin().unwrap();
+    x.slot.masks = [&[1], &[1, 2]];
+    for (side, scope) in item.scopes.iter_mut().enumerate() {
+        scope.mask = x.slot.masks[side];
+        scope.counts = [SHORT, LONG][side];
+    }
+    x.embedding = &[0, 2];
+    x.projected = &[2];
+    x.pattern = &[L("Who"), L("Sol")];
+    x.expanded = &[L("Who"), L("ships"), L("Sol")];
+    item.evidence.pin = x.slot.root;
+    item.evidence.earliest = Witness::Full(IMAGES);
+    item.evidence.latest = Witness::Full(IMAGES);
+    a.slots = &[1];
+    a.extension_pin = x.pin().unwrap();
+    prior.anchor_pin = a.pin().unwrap();
+    prior.sources[0].facts = "Mira Sol.";
+    prior.sources[1].facts = "Kira Sol ships. Sol!";
+    let mut together = prior;
+    // A single byte joins the rows without changing either Sol address.
+    together.sources[1].facts = "Kira Sol ships  Sol!";
+    let split_pin = joint::pin(prior.pin().unwrap());
+    let joined_pin = joint::pin(together.pin().unwrap());
+    assert_ne!(split_pin, joined_pin);
+    let mut contacts = [
+        hit(0, 1, s(4, 7), 0, s(5, 8)),
+        hit(1, 1, s(4, 9), 0, s(9, 14)),
+        hit(1, 2, s(10, 13), 0, s(5, 8)),
+        hit(1, 2, s(10, 13), 1, s(16, 19)),
+    ];
+    let mut rows = [
+        Row {
+            event: s(0, 8),
+            indices: &[0],
+            ..LEFT
+        },
+        Row {
+            event: s(0, 14),
+            indices: &[1, 2],
+            ..RIGHT
+        },
+    ];
+    let facts = facts::Evidence {
+        anchor: anchor::Evidence {
+            pin: prior.anchor_pin,
+            bindings: BINDING,
+        },
+        ..proof(prior, &contacts)
+    };
+    let evidence = joint::Evidence {
+        pin: split_pin,
+        closed: true,
+        facts,
+        rows: &rows,
+    };
+    assert_eq!(
+        joint::verify_pivots(
+            split_pin,
+            prior,
+            a,
+            x,
+            item,
+            joint::Evidence {
+                closed: false,
+                ..evidence
+            }
+        ),
+        Err(Error::Open)
+    );
+    let result = joint::verify_pivots(split_pin, prior, a, x, item, evidence).unwrap();
+    assert_eq!(result.checked.facts.anchor.pivot, BINDING[0]);
+    assert_eq!(result.sites.len(), 3);
+    for (site, id) in result.sites.iter().zip([0, 2, 3]) {
+        assert_eq!(site.index, id);
+        assert_eq!(site.contact, contacts[id]);
+    }
+    assert!(
+        result.sites[0]
+            .placement
+            .as_ref()
+            .unwrap()
+            .indices()
+            .eq([0])
+    );
+    let first = result.sites[1].placement.as_ref().unwrap();
+    assert_eq!(first.event(), s(0, 14));
+    assert!(first.indices().eq([1, 2]));
+    assert!(result.sites[2].placement.is_none());
+    assert_eq!(
+        joint::verify_pivots(split_pin, together, a, x, item, evidence),
+        Err(Error::Facts(facts::Error::Approval))
+    );
+    let moved = [
+        rows[0],
+        Row {
+            indices: &[1, 3],
+            ..rows[1]
+        },
+    ];
+    assert_eq!(
+        joint::verify_pivots(
+            split_pin,
+            prior,
+            a,
+            x,
+            item,
+            joint::Evidence {
+                rows: &moved,
+                ..evidence
+            }
+        ),
+        Err(Error::Address { index: 1, rank: 1 })
+    );
+    assert_eq!(
+        joint::verify_pivots(
+            split_pin,
+            prior,
+            a,
+            x,
+            item,
+            joint::Evidence {
+                facts: facts::Evidence {
+                    contacts: &contacts[..3],
+                    ..facts
+                },
+                ..evidence
+            }
+        ),
+        Err(Error::Facts(facts::Error::Missing(3)))
+    );
+
+    contacts[3].row = 0;
+    rows[1].event = s(0, 19);
+    let facts = facts::Evidence {
+        anchor: anchor::Evidence {
+            pin: together.anchor_pin,
+            bindings: BINDING,
+        },
+        ..proof(together, &contacts)
+    };
+    let evidence = joint::Evidence {
+        pin: joined_pin,
+        closed: true,
+        facts,
+        rows: &rows,
+    };
+    let result = joint::verify_pivots(joined_pin, together, a, x, item, evidence).unwrap();
+    assert_eq!(result.sites.len(), 3);
+    let second = result.sites[2].placement.as_ref().unwrap();
+    assert_eq!(second.event(), s(0, 19));
+    assert!(second.indices().eq([1, 3]));
 }
