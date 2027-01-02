@@ -156,6 +156,35 @@ fn matrix_reuse_cannot_promote_reapproved_masks_or_an_unvisited_cell() {
 }
 
 #[test]
+fn right_indices_include_the_uncovered_left_tail() {
+    let (mut prior, _, _, _) = fixture();
+    prior.sources[0].facts = "A tags box. Box!";
+    // The second left row adds a contact but no row proof. Right-side
+    // facts are unchanged and all their global addresses move by one.
+    let mut records = [ALL[0]; 10];
+    records[..2].copy_from_slice(&ALL[..2]);
+    records[2] = hit(0, 2, s(9, 12), 1, s(12, 15));
+    records[3..].copy_from_slice(&ALL[2..]);
+    let right = Row { indices: &[3, 4, 7, 8], ..RIGHT };
+    let got = replay(prior, &records, &[LEFT, right]).unwrap();
+    assert_eq!(got.facts.contacts, [3, 7]);
+    assert_eq!(got.coverage, [Covered(1); 2]);
+
+    let local = Row { indices: &[0, 1, 4, 5], ..RIGHT };
+    for bad in [local, RIGHT] {
+        assert_eq!(
+            replay(prior, &records, &[LEFT, bad]),
+            Err(Error::Address { index: 1, rank: 0 })
+        );
+    }
+    // Completeness of the entire contact stream precedes row addresses.
+    assert_eq!(
+        replay(prior, &records[..9], &[LEFT, local]),
+        Err(Error::Facts(facts::Error::Missing(9)))
+    );
+}
+
+#[test]
 fn equal_mentions_cannot_be_spent_twice_or_swapped() {
     let (prior, _, _, _) = fixture();
     let check = |right: Row<'_>| replay(prior, &ALL, &[LEFT, right]);

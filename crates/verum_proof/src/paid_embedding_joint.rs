@@ -113,6 +113,7 @@ fn side_coverage(
     text: &str,
     mask: &[usize],
     evidence: Evidence<'_>,
+    indices: std::ops::Range<usize>,
     next: &mut usize,
 ) -> Result<Coverage, Error> {
     let mut ranges = [Span { start: 0, end: 0 }; WIDTH];
@@ -121,10 +122,12 @@ fn side_coverage(
     let mut matched = [0usize; WIDTH];
     let mut chosen = [0usize; WIDTH];
     let mut k = 0;
-    for (index, c) in evidence.facts.contacts.iter().enumerate() {
-        if c.side != side {
-            continue;
-        }
+    let contacts = evidence
+        .facts
+        .contacts
+        .get(indices.clone())
+        .ok_or(Error::Limit)?;
+    for (index, c) in indices.zip(contacts) {
         let rank = matched.get_mut(c.row).ok_or(Error::Limit)?;
         if mask.get(*rank) != Some(&c.position) {
             continue;
@@ -239,12 +242,18 @@ pub(crate) fn verify_in(
     let (extension, _) = replay.inputs();
     let mut next = 0;
     let mut coverage = [Coverage::Split; 2];
-    for (side, status) in coverage.iter_mut().enumerate() {
-        *status = side_coverage(
+    // Facts replay verified every contact in side order. Partition at the
+    // full left count, including contacts in rows that did not cover. Keep
+    // global indices for both the row chains and the supplied addresses.
+    let mid = facts.contacts[0];
+    let ranges = [0..mid, mid..evidence.facts.contacts.len()];
+    for (side, indices) in ranges.into_iter().enumerate() {
+        coverage[side] = side_coverage(
             side,
             prior.sources[side].facts,
             extension.slot.masks[side],
             evidence,
+            indices,
             &mut next,
         )?;
     }
