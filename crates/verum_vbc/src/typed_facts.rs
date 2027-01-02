@@ -433,44 +433,66 @@ impl TypedExecutionFacts {
             )
         }
 
-        let func_count = module.functions.len();
-        let mut eligible = vec![false; func_count];
-        let mut local_pure = vec![false; func_count];
-        let mut local_may_throw = vec![true; func_count];
-        let mut direct_callees: Vec<Vec<usize>> = vec![Vec::new(); func_count];
-        let mut digests: Vec<[u8; 32]> = vec![[0u8; 32]; func_count];
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        struct CallProperties {
+            pure_no_alloc: bool,
+            may_throw: bool,
+        }
 
-        for (idx, desc) in module.functions.iter().enumerate() {
-            if desc.id.0 as usize != idx
-                || desc.func_id_base != 0
-                || desc.bytecode_length == 0
-                || desc.is_generic
-                || !desc.type_params.is_empty()
-                || desc.invocation_type_params != 0
-                || desc.closure_capture_count.is_some()
-                || desc.is_generator
-                || !desc.contexts.is_empty()
-                || desc.requires_intrinsic_implementation()
-            {
-                continue;
+        impl CallProperties {
+            const UNKNOWN: Self = Self {
+                pure_no_alloc: false,
+                may_throw: true,
+            };
+
+            fn inherit(&mut self, callee: Self) {
+                self.pure_no_alloc &= callee.pure_no_alloc;
+                self.may_throw |= callee.may_throw;
             }
-            let start = desc.bytecode_offset as usize;
-            let Some(end) = start.checked_add(desc.bytecode_length as usize) else {
-                continue;
-            };
-            let Some(body) = module.bytecode.get(start..end) else {
-                continue;
-            };
-            eligible[idx] = true;
-            digests[idx] = *blake3::hash(body).as_bytes();
+        }
 
-            let mut is_pure = true;
-            let mut throws = false;
-            let mut cursor = 0usize;
-            while cursor < body.len() {
+        #[derive(Clone, Copy)]
+        enum Visit {
+            Omitted,
+            Fresh,
+            Active(u32),
+            Done(CallProperties),
+        }
+
+        struct Frame {
+            function: u32,
+            low: u32,
+            cursor: u32,
+            properties: CallProperties,
+        }
+
+        fn enter(function: u32, active: &mut List<u32>, state: &mut [Visit]) -> Frame {
+            // Only distinct, eligible FunctionIds enter. Before pushing one
+            // more, at most u32::MAX other IDs can be on the stack.
+            let low = u32::try_from(active.len()).expect("active FunctionId index");
+            state[function as usize] = Visit::Active(low);
+            active.push(function);
+            Frame {
+                function,
+                low,
+                cursor: 0,
+                properties: CallProperties {
+                    pure_no_alloc: true,
+                    may_throw: false,
+                },
+            }
+        }
+
+        // Suspend only for a previously unseen function. Calls to open
+        // or closed functions keep the same body slice and local cursor.
+        fn next_child(module: &VbcModule, state: &[Visit], frame: &mut Frame) -> Option<u32> {
+            let desc = &module.functions[frame.function as usize];
+            let start = desc.bytecode_offset as usize;
+            let body = &module.bytecode[start..start + desc.bytecode_length as usize];
+            let mut cursor = frame.cursor as usize;
+            while cursor < body.len() && frame.properties != CallProperties::UNKNOWN {
                 let Ok(instr) = decode_instruction(body, &mut cursor) else {
-                    is_pure = false;
-                    throws = true;
+                    frame.properties = CallProperties::UNKNOWN;
                     break;
                 };
                 match &instr {
@@ -503,82 +525,117 @@ impl TypedExecutionFacts {
                             .is_some() => {}
                     Instruction::BinaryI { op, .. } => {
                         if matches!(op, BinaryIntOp::Div | BinaryIntOp::Mod) {
-                            throws = true;
+                            frame.properties.may_throw = true;
                         }
                     }
                     Instruction::LoadK { const_id, .. } => {
                         match module.constants.get(*const_id as usize) {
                             Some(Constant::Int(_) | Constant::Float(_)) => {}
                             _ => {
-                                is_pure = false;
+                                frame.properties.pure_no_alloc = false;
                             }
                         }
                     }
                     Instruction::DropTyped { type_ref, .. }
                     | Instruction::CloneTyped { type_ref, .. } => {
                         if !is_trivial_scalar_type(type_ref) {
-                            is_pure = false;
-                            throws = true;
+                            frame.properties = CallProperties::UNKNOWN;
                         }
                     }
                     Instruction::Call { func_id, .. } => {
-                        let target = *func_id as usize;
-                        if target < func_count {
-                            direct_callees[idx].push(target);
-                        } else {
-                            is_pure = false;
-                            throws = true;
+                        match state.get(*func_id as usize).copied() {
+                            Some(Visit::Fresh) => {
+                                // Cursor is relative to a checked u32-length body.
+                                frame.cursor = u32::try_from(cursor).expect("body cursor");
+                                return Some(*func_id);
+                            }
+                            Some(Visit::Active(index)) => frame.low = frame.low.min(index),
+                            Some(Visit::Done(summary)) => frame.properties.inherit(summary),
+                            Some(Visit::Omitted) | None => {
+                                frame.properties = CallProperties::UNKNOWN
+                            }
                         }
                     }
                     _ => {
-                        is_pure = false;
-                        throws = true;
+                        frame.properties = CallProperties::UNKNOWN;
                     }
                 }
             }
-            local_pure[idx] = is_pure;
-            local_may_throw[idx] = throws;
+            None
         }
 
-        // Fixed-point propagation: a function stays `pure_no_alloc` only if
-        // every direct callee is also `eligible && pure_no_alloc`.
-        let mut pure = local_pure;
-        let mut may_throw = local_may_throw;
-        loop {
-            let mut changed = false;
-            for idx in 0..func_count {
-                if !eligible[idx] {
-                    continue;
-                }
-                if pure[idx] {
-                    for &callee in &direct_callees[idx] {
-                        if !eligible[callee] || !pure[callee] {
-                            pure[idx] = false;
-                            changed = true;
-                            break;
-                        }
-                    }
-                }
-                if !may_throw[idx] {
-                    for &callee in &direct_callees[idx] {
-                        if !eligible[callee] || may_throw[callee] {
-                            may_throw[idx] = true;
-                            changed = true;
-                            break;
-                        }
-                    }
-                }
+        let mut state = List::from_elem(Visit::Omitted, module.functions.len());
+        for (idx, desc) in module.functions.iter().enumerate() {
+            if desc.id.0 as usize != idx
+                || desc.func_id_base != 0
+                || desc.bytecode_length == 0
+                || desc.is_generic
+                || !desc.type_params.is_empty()
+                || desc.invocation_type_params != 0
+                || desc.closure_capture_count.is_some()
+                || desc.is_generator
+                || !desc.contexts.is_empty()
+                || desc.requires_intrinsic_implementation()
+            {
+                continue;
             }
-            if !changed {
-                break;
+            let start = desc.bytecode_offset as usize;
+            let Some(end) = start.checked_add(desc.bytecode_length as usize) else {
+                continue;
+            };
+            if end <= module.bytecode.len() {
+                state[idx] = Visit::Fresh;
             }
         }
+
+        // Iterative Tarjan traversal. Stack positions order only open
+        // vertices and can be reused once a component closes. A suspended
+        // caller holds its decoder position, never an adjacency list.
+        let mut active = List::new();
+        let mut frames = List::new();
+        for (idx, desc) in module.functions.iter().enumerate() {
+            if !matches!(state[idx], Visit::Fresh) {
+                continue;
+            }
+            let mut frame = enter(desc.id.0, &mut active, &mut state);
+            loop {
+                if let Some(target) = next_child(module, &state, &mut frame) {
+                    frames.push(frame);
+                    frame = enter(target, &mut active, &mut state);
+                    continue;
+                }
+
+                let root = frame.low as usize;
+                if active[root] == frame.function {
+                    // Every member reaches the entire component. Its local
+                    // restrictions and those of closed callees have already
+                    // flowed up the DFS tree into this one summary.
+                    for &member in &active.as_slice()[root..] {
+                        state[member as usize] = Visit::Done(frame.properties);
+                    }
+                    active.truncate(root);
+                }
+                let Some(mut parent) = frames.pop() else {
+                    break;
+                };
+                // Closed children have a higher index than the parent. Only
+                // an open child's lowlink can bring the parent further back.
+                parent.low = parent.low.min(frame.low);
+                parent.properties.inherit(frame.properties);
+                frame = parent;
+            }
+            debug_assert!(active.is_empty());
+        }
+        drop((frames, active));
 
         let mut facts = Self::new();
         for (idx, desc) in module.functions.iter().enumerate() {
-            if !eligible[idx] {
+            let Visit::Done(properties) = state[idx] else {
                 continue;
-            }
+            };
+            // Always seal the full checked body, including any skipped tail.
+            let bytecode_digest =
+                Self::function_bytecode_digest(module, desc.id).expect("checked function body");
             let mut param_reps = List::with_capacity(desc.params.len());
             let mut param_ownership = List::with_capacity(desc.params.len());
             for (p_idx, p) in desc.params.iter().enumerate() {
@@ -611,9 +668,9 @@ impl TypedExecutionFacts {
                 param_ownership,
                 return_rep,
                 return_ownership,
-                pure_no_alloc: pure[idx],
-                may_throw: may_throw[idx],
-                bytecode_digest: digests[idx],
+                pure_no_alloc: properties.pure_no_alloc,
+                may_throw: properties.may_throw,
+                bytecode_digest,
             });
         }
         facts

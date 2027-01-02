@@ -327,3 +327,247 @@ fn prune_rejects_changed_helper_until_rederived_and_preserves_caller_facts() {
     }
     assert_eq!(facts, &TypedExecutionFacts::derive_for_module(image.module()));
 }
+
+mod propagation_oracle {
+    use super::*;
+    use verum_common::List;
+    use verum_vbc::{
+        instruction::{BinaryIntOp, RegRange},
+        module::Constant,
+        types::TypeRef,
+    };
+
+    const IMPURE: u8 = 1;
+    const THROWS: u8 = 2;
+    const NEW_LIST: u8 = 4;
+
+    fn graph() -> (VbcModule, u32) {
+        let mut module = VbcModule::new("propagation".into());
+        let text = module.intern_string("literal");
+        let literal = module.add_constant(Constant::String(text));
+        (module, literal.0)
+    }
+
+    fn node(module: &mut VbcModule, literal: u32, flags: u8, calls: impl IntoIterator<Item = u32>) {
+        let idx = module.functions.len() as u32;
+        let mut desc = FunctionDescriptor::new(module.intern_string(&format!("f{idx}")));
+        desc.id = FunctionId(idx);
+        desc.register_count = 2;
+        desc.return_type = TypeRef::Concrete(TypeId::INT);
+        desc.bytecode_offset = module.bytecode.len() as u32;
+        let mut emit = |op| {
+            encode_instruction(&op, &mut module.bytecode);
+        };
+        emit(Instruction::LoadI {
+            dst: Reg(0),
+            value: 1,
+        });
+        if flags & IMPURE != 0 {
+            emit(Instruction::LoadK {
+                dst: Reg(1),
+                const_id: literal,
+            });
+        }
+        if flags & THROWS != 0 {
+            emit(Instruction::BinaryI {
+                op: BinaryIntOp::Div,
+                dst: Reg(0),
+                a: Reg(0),
+                b: Reg(0),
+            });
+        }
+        if flags & NEW_LIST != 0 {
+            emit(Instruction::NewList {
+                dst: Reg(1),
+                capacity_hint: 3,
+            });
+        }
+        for func_id in calls {
+            emit(Instruction::Call {
+                dst: Reg(0),
+                func_id,
+                args: RegRange::new(Reg(0), 0),
+            });
+        }
+        emit(Instruction::Ret { value: Reg(0) });
+        desc.bytecode_length = module.bytecode.len() as u32 - desc.bytecode_offset;
+        module.add_function(desc);
+    }
+
+    #[test]
+    fn conservative_calls_and_bodies_leave_unrelated_nodes_unchanged() {
+        let (mut module, literal) = graph();
+        // 1 and 2 form a cycle. Each path contributes one restriction.
+        // The edge to 2 is repeated on both sides of the call to 3.
+        node(&mut module, literal, 0, [1]);
+        node(&mut module, literal, 0, [2, 3, 2]);
+        node(&mut module, literal, 0, [1, 4]);
+        node(&mut module, literal, IMPURE, []);
+        node(&mut module, literal, THROWS, []);
+        node(&mut module, literal, 0, [6]);
+        node(&mut module, literal, NEW_LIST, [10]);
+        node(&mut module, literal, 0, [8]);
+        node(&mut module, literal, 0, []);
+        node(&mut module, literal, 0, [99]);
+        node(&mut module, literal, 0, [10]);
+        module.functions[8].is_generic = true;
+
+        let facts = TypedExecutionFacts::derive_for_module(&module);
+        assert_eq!(facts.len(), 10);
+        assert!(facts.get(FunctionId(8)).is_none());
+        for idx in [0, 1, 2, 3, 4, 5, 6, 7, 9, 10] {
+            let fact = facts.get(FunctionId(idx)).unwrap();
+            let expected = match idx {
+                3 => (false, false),
+                4 => (true, true),
+                10 => (true, false),
+                _ => (false, true),
+            };
+            assert_eq!((fact.pure_no_alloc, fact.may_throw), expected, "node {idx}");
+        }
+
+        // NewList already precludes both guarantees. The later call and
+        // return still belong to the sealed bytecode.
+        facts.verify_against(&module).unwrap();
+        let body = &module.functions[6];
+        let last = (body.bytecode_offset + body.bytecode_length - 1) as usize;
+        module.bytecode[last] ^= 1;
+        assert!(matches!(
+            facts.verify_against(&module),
+            Err(TypedFactsError::BytecodeDigestMismatch(FunctionId(6)))
+        ));
+    }
+
+    fn check(module: &VbcModule, expected: &[u8]) {
+        let facts = TypedExecutionFacts::derive_for_module(module);
+        assert_eq!(facts.len(), expected.len());
+        for (idx, &mask) in expected.iter().enumerate() {
+            let fact = facts.get(FunctionId(idx as u32)).unwrap();
+            assert_eq!(
+                (fact.pure_no_alloc, fact.may_throw),
+                (mask & IMPURE == 0, mask & THROWS != 0),
+                "function {idx}"
+            );
+        }
+    }
+
+    #[test]
+    fn all_three_node_call_graphs_and_all_restriction_states_match_reachability() {
+        let (mut module, literal) = graph();
+        let mut expected = List::new();
+        // All 512 directed three-node graphs including self edges. Also
+        // vary all 4^3 local states on a cycle that reaches a later leaf.
+        let shapes = (0..512u16).map(|edges| (edges, (edges ^ (edges >> 3)) as u8 & 63));
+        let states = (0..64u8).map(|bits| (0b000_101_010u16, bits));
+        for (edges, bits) in shapes.chain(states) {
+            let base = module.functions.len() as u32;
+            let direct = [0u32, 3, 6].map(|shift| ((edges >> shift) & 7) as u8);
+            let local = [0u32, 2, 4].map(|shift| (bits >> shift) & 3);
+            // Warshall closure over the original adjacency matrix. A
+            // function inherits all restrictions reachable along any path.
+            let mut reach = direct;
+            for via in 0..3 {
+                reach[via] |= 1 << via;
+                let through = reach[via];
+                for row in &mut reach {
+                    if *row & (1 << via) != 0 {
+                        *row |= through;
+                    }
+                }
+            }
+            for i in 0..3 {
+                let calls = (0u32..3)
+                    .filter(|&j| direct[i] & (1 << j) != 0)
+                    .map(|j| base + j);
+                node(&mut module, literal, local[i], calls);
+                let mut mask = 0;
+                for (j, &restriction) in local.iter().enumerate() {
+                    if reach[i] & (1 << j) != 0 {
+                        mask |= restriction;
+                    }
+                }
+                expected.push(mask);
+            }
+        }
+        check(&module, &expected);
+    }
+
+    #[test]
+    fn deep_forward_chain_inherits_both_restrictions_from_the_last_function() {
+        const N: u32 = 4096;
+        let (mut module, literal) = graph();
+        for i in 0..N {
+            let last = i + 1 == N;
+            node(
+                &mut module,
+                literal,
+                if last { IMPURE | THROWS } else { 0 },
+                (!last).then_some(i + 1),
+            );
+        }
+        check(&module, &List::from_elem(IMPURE | THROWS, N as usize));
+    }
+
+    #[test]
+    fn completed_sibling_still_on_the_component_stack_receives_later_restrictions() {
+        let (mut module, literal) = graph();
+        node(&mut module, literal, 0, [1, 2, 3]);
+        node(&mut module, literal, IMPURE, [0]);
+        node(&mut module, literal, 0, [1]);
+        node(&mut module, literal, THROWS, [2]);
+        node(&mut module, literal, 0, [2]);
+        check(&module, &[IMPURE | THROWS; 5]);
+    }
+
+    #[test]
+    fn dense_dag_scans_all_edges_after_the_first_child_returns() {
+        const N: u32 = 96;
+        let (mut module, literal) = graph();
+        for idx in 0..N {
+            // The single restriction cannot saturate a node. All edges
+            // are visited, including those to already closed children.
+            let flags = if idx + 1 == N { THROWS } else { 0 };
+            node(&mut module, literal, flags, idx + 1..N);
+        }
+        check(&module, &[THROWS; N as usize]);
+    }
+
+    #[test]
+    fn invalid_targets_cannot_close_a_cycle_as_pure() {
+        use verum_vbc::encoding::{encode_reg, encode_reg_range, encode_varint};
+        use verum_vbc::instruction::Opcode;
+
+        let (mut module, literal) = graph();
+        node(&mut module, literal, 0, [1]);
+        node(&mut module, literal, 0, [0, 2]);
+        node(&mut module, literal, 0, []);
+        node(&mut module, literal, 0, [u32::MAX]);
+        node(&mut module, literal, 0, []);
+        let start = module.bytecode.len();
+        module.bytecode.push(Opcode::Call.to_byte());
+        encode_reg(Reg(0), &mut module.bytecode);
+        // Truncation to u32 would silently turn this into a call to 0.
+        encode_varint(1u64 << 32, &mut module.bytecode);
+        encode_reg_range(RegRange::new(Reg(0), 0), &mut module.bytecode);
+        module.functions[2].bytecode_offset = start as u32;
+        module.functions[2].bytecode_length = (module.bytecode.len() - start) as u32;
+        let both = IMPURE | THROWS;
+        let expected = [both, both, both, both, 0];
+        check(&module, &expected);
+        // The same body also has to stop on an incomplete target varint.
+        module.functions[2].bytecode_length = 3;
+        check(&module, &expected);
+
+        // A descriptor with an invalid extent is omitted. Its callers
+        // retain their conservative result, including the earlier back edge.
+        module.functions[2].bytecode_offset = u32::MAX;
+        module.functions[2].bytecode_length = u32::MAX;
+        let facts = TypedExecutionFacts::derive_for_module(&module);
+        assert!(facts.get(FunctionId(2)).is_none());
+        for id in [0, 1] {
+            let fact = facts.get(FunctionId(id)).unwrap();
+            assert!(!fact.pure_no_alloc && fact.may_throw);
+        }
+        facts.verify_against(&module).unwrap();
+    }
+}
