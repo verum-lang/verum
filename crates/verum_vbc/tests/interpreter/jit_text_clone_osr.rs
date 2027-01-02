@@ -176,3 +176,123 @@ fn rejected_word_resumes_at_clone_but_copy_budget_failure_is_final() {
         assert_eq!(errors[0], errors[1]);
     }
 }
+
+/// Tier 0 owns the method in both graphs. Move the same branch across a
+/// heap clone to require a cold resume before, then after, the copy.
+#[test]
+fn cold_push_uses_the_single_restored_text_and_resumes_after_publication() {
+    use verum_vbc::{instruction::RegRange, interpreter::InterpreterError};
+
+    for clone_first in [false, true] {
+        let mut m = VbcModule::new("push_boundary".into());
+        let method_id = m.intern_string("core.collections.list.List.push").0;
+        let text = TypeRef::Concrete(TypeId::TEXT);
+        #[rustfmt::skip]
+        let mut body = [
+            I::LoadSmallI { dst: Reg(3), value: 0 },
+            I::Len { dst: Reg(4), arr: Reg(0), type_hint: 1 },
+            I::CmpI { op: CompareOp::Lt, dst: Reg(5), a: Reg(3), b: Reg(4) },
+            I::JmpNot { cond: Reg(5), offset: 12 }, // 3 -> 15
+            I::GetE { dst: Reg(6), arr: Reg(0), idx: Reg(3) },
+            // Infer the element on the hot path even when the clone is deferred.
+            text_binary(TextSubOpcode::ByteLen, Reg(5), Reg(6)),
+            I::CloneTyped { dst: Reg(7), src: Reg(6), type_ref: text.clone() },
+            I::JmpCmp { op: CompareOp::Ne, a: Reg(3), b: Reg(2), offset: 5 }, // 7 -> 12
+            I::RefLocal { dst: Reg(8), src: Reg(1) },
+            I::SetCallWitness { type_args: vec![text.clone()] },
+            I::CallM { dst: Reg(9), receiver: Reg(8), method_id, args: RegRange::new(Reg(7), 1) },
+            I::Jmp { offset: 4 }, // 11 -> 15
+            I::DropTyped { src: Reg(7), type_ref: text },
+            I::UnaryI { op: UnaryIntOp::Inc, dst: Reg(3), src: Reg(3) },
+            I::Jmp { offset: -13 }, // 14 -> 1
+            I::Len { dst: Reg(4), arr: Reg(1), type_hint: 1 },
+            I::Ret { value: Reg(4) },
+        ];
+        if !clone_first {
+            body.swap(6, 7);
+            body[6] = I::JmpCmp { op: CompareOp::Ne, a: Reg(3), b: Reg(2), offset: 7 }; // 6 -> 13
+            body[12] = I::Nop;
+        }
+        let mut f = FunctionDescriptor::new(m.intern_string("append_one"));
+        f.id = FunctionId(0);
+        f.params.push(list_text_param(&mut m, "rows"));
+        f.params.push(list_text_param(&mut m, "out"));
+        f.params.push(ParamDescriptor {
+            name: m.intern_string("stop"),
+            type_ref: TypeRef::Concrete(TypeId::INT),
+            ..Default::default()
+        });
+        f.register_count = 10;
+        f.return_type = TypeRef::Concrete(TypeId::INT);
+        f.bytecode_length = encode_instructions_with_fixup(&body, &mut m.bytecode) as u32;
+        let id = m.add_function(f);
+        m.header.function_table_count = 1;
+        m.typed_facts = TypedExecutionFacts::derive_for_module(&m);
+        let mut offset = 0;
+        let pcs = body.map(|_| {
+            let pc = offset as u32;
+            decode_instruction(&m.bytecode, &mut offset).unwrap();
+            pc
+        });
+        let loops = verify_osr_loop_regions(&m, id, &m.typed_facts);
+        assert_eq!(loops.len(), 1, "clone_first={clone_first}");
+        let region = &loops[0].region;
+        let first_exit = if clone_first { 8 } else { 7 };
+        assert!(region.instructions[region.pc_to_index[&pcs[first_exit]]].deopt_to_tier0);
+        let bytes = serialize_interpreter_cache(&mut m).unwrap();
+        for limit in [0_u64, 8, 9, 10, 11, 10000] {
+            let mut reference = None;
+            for native in [false, true] {
+                if native && !host_supports_native_jit() {
+                    continue;
+                }
+                let mut vm = instantiate(&bytes, native, limit);
+                let rows = alloc_text_list(&mut vm, &["long incoming text"]);
+                let out = alloc_text_list(&mut vm, &["old"]); // full, must grow
+                let before = vm.state.heap.stats().total_allocs;
+                let result = vm.execute_function_with_args(id, &[rows, out, Value::from_i64(0)]);
+                let stopped = (8..=11).contains(&limit);
+                let committed = !stopped || limit == 11;
+                if stopped {
+                    assert!(matches!(result, Err(InterpreterError::InstructionLimitExceeded {
+                        count, limit: cap
+                    }) if count == limit + 1 && cap == limit));
+                    assert_eq!(vm.state.call_stack.current().unwrap().pc, pcs[limit as usize]);
+                    // A stopped top-level host call clears its pending witness.
+                    // The actual register loan survives for the debugger.
+                    assert!(vm.state.pending_call_witness.is_none());
+                    if limit >= 9 {
+                        let loan = vm.state.get_reg(Reg(8));
+                        assert!(loan.is_cbgr_regref() && loan.cbgr_regref_is_mut());
+                        let slot = loan.cbgr_regref_abs();
+                        let regs = &vm.state.registers;
+                        assert_eq!(regs.get_absolute(slot).to_bits(), out.to_bits());
+                        assert_eq!(loan.cbgr_regref_generation(), regs.get_generation(slot));
+                    }
+                } else {
+                    assert_eq!(result.unwrap().try_as_i64(), Some(2));
+                    if native {
+                        let cache = vm.state.baseline_jit().unwrap();
+                        assert!(cache.live_frame_exits().deoptimized > 0);
+                        assert_eq!(cache.runtime_bridge_stats().allocated_bytes > 0, clone_first);
+                    }
+                }
+                let values = vm.state.list_elements(out).unwrap();
+                assert_eq!(values.len(), 1 + usize::from(committed));
+                assert_eq!(guest_text_to_string(&vm, values[0]), "old");
+                let copy = if committed { values[1] } else { vm.state.get_reg(Reg(7)) };
+                assert_ne!(copy.to_bits(), vm.state.list_elements(rows).unwrap()[0].to_bits());
+                assert_eq!(guest_text_to_string(&vm, copy), "long incoming text");
+                if stopped && committed {
+                    assert_eq!(vm.state.get_reg(Reg(7)).to_bits(), copy.to_bits());
+                    assert_eq!(vm.state.get_reg(Reg(9)), Value::unit());
+                }
+                let outcome = (
+                    vm.state.heap.stats().total_allocs - before,
+                    (limit != 0).then_some(vm.state.global_instruction_count),
+                );
+                assert_eq!(*reference.get_or_insert(outcome), outcome);
+            }
+        }
+    }
+}
