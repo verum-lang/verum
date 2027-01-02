@@ -334,17 +334,17 @@ impl Growth {
         });
         let mut complete = None;
         let in_place = reserved.as_ref().and_then(|start| {
-            if overlap || state.transient.observes_branch() {
+            if state.transient.observes_branch() {
                 return None;
             }
             let seed = seed.as_ref()?;
             let value = seed.value?;
             let fill = start.visit.window(state, initial, value, false)?;
-            Some((start, seed, value, fill))
+            Some((seed, value, fill))
         });
         let prefix = in_place
             .as_ref()
-            .map(|(_, _, value, fill)| (fill.len, *value));
+            .map(|(_, value, fill)| (fill.len, *value));
         let (owner, backing) =
             super::super::Storage::List.allocate_with(state, initial, prefix, |state| {
                 let visit = &start.as_ref()?.visit;
@@ -413,10 +413,14 @@ impl Growth {
             // Both ownership proofs must see the original after-NewList PC
             // and the ordinary LIST backing. A builder observes each append.
             let builder = Locals::builder(state, list, initial, &owner, &backing, retired);
-            if state.call_stack.depth() > 1 {
-                Locals::return_candidate(state, list, initial, &owner, &backing);
-            }
-            if let Some((start, seed, value, fill)) = in_place {
+            let returned = if state.call_stack.depth() > 1 {
+                Locals::return_candidate(state, list, initial, &owner, &backing)
+            } else {
+                None
+            };
+            if let Some(start) = reserved
+                && let Some((seed, value, fill)) = in_place
+            {
                 if builder.is_none()
                     && super::slot_generation(state, start.base, list) == Some(start.slot)
                     && !state.transient.observes_branch()
@@ -431,7 +435,21 @@ impl Growth {
                             .write(Value::from_i64(fill.len as i64));
                     }
                     seed.publish(state);
-                    fill.publish(state, start.visit.after_push);
+                    if returned.is_none() {
+                        let producer = Self {
+                            owner: super::Allocation::issued(&owner),
+                            backing: super::Allocation::issued(&backing),
+                            function: start.function,
+                            base: start.base,
+                            list,
+                            slot: start.slot,
+                            capacity: initial,
+                            visit: start.visit,
+                        };
+                        producer.commit(state, &backing, initial, fill);
+                    } else {
+                        fill.publish(state, start.visit.after_push);
+                    }
                 } else if value.to_bits() != 0 {
                     // SAFETY: no guest instruction ran. Builder and return
                     // checks retain identity only. Restore the exact ordinary

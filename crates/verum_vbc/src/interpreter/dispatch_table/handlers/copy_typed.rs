@@ -1338,23 +1338,71 @@ pub(crate) fn try_runtime_clone_text(
     if state.grad_recording || state.cbgr_diagnostics.is_some() {
         return None;
     }
-    let storage = if source.is_small_string() {
-        None
-    } else {
-        if state.heap.epoch() > u64::from(u16::MAX) {
-            return None;
+    if source.is_small_string() {
+        let limits = state.config.typed_copy_limits;
+        state.call_stack.set_pc(pc);
+        if limits.max_work == 0 {
+            return Some(Err(failed(CopyFailure::WorkLimit)));
         }
-        let storage = super::text_storage::TextStorage::checked(state, source).ok()?;
-        if !storage.clone_source(state) {
-            return None;
-        }
-        Some(storage)
-    };
+        return Some(Ok((source, 0, None)));
+    }
+    if state.heap.epoch() > u64::from(u16::MAX) {
+        return None;
+    }
+    let storage = super::text_storage::TextStorage::checked(state, source).ok()?;
+    if !storage.clone_source(state) {
+        return None;
+    }
     let limits = state.config.typed_copy_limits;
     state.call_stack.set_pc(pc);
-    Some(copy_text_root(state, limits, |state, budget| match storage {
-        Some(storage) => text_storage_operation(state, storage, budget),
-        None => Ok((Operation::Identity(source), 0)),
+    // Direct inline-copy fast-path preserving exact `Budget` work/byte limits.
+    if storage.is_inline() && limits.max_work > 0 {
+        let len = match storage.readable_prefix(state) {
+            Ok(len) => len,
+            Err(err) => return Some(Err(preparation_error(err))),
+        };
+        let extent = if len == 0 {
+            0
+        } else {
+            match len.checked_add(1) {
+                Some(n) => n,
+                None => return Some(Err(invalid("Text extent overflow"))),
+            }
+        };
+        if let Some(total) = heap::TEXT_RECORD_SIZE.checked_add(extent)
+            && total <= heap::MAX_ALLOCATION_SIZE
+            && total <= limits.max_allocation_bytes
+        {
+            let slice = if len == 0 {
+                &[][..]
+            } else {
+                // SAFETY: `storage.is_inline()` and `readable_prefix` proved
+                // `storage.data[..len]` is live, readable, and unmutated.
+                unsafe { std::slice::from_raw_parts(storage.data, len) }
+            };
+            let object = match state.heap.alloc_text_copy(slice) {
+                Ok(obj) => obj,
+                Err(err) => return Some(Err(allocation_error(err))),
+            };
+            state.record_allocation();
+            let inline_slice = if len == 0 {
+                (std::ptr::null(), 0)
+            } else {
+                (
+                    // SAFETY: `alloc_text_copy` places `len` bytes at `data_ptr() + TEXT_RECORD_SIZE`.
+                    unsafe { object.data_ptr().add(heap::TEXT_RECORD_SIZE) as *const u8 },
+                    len,
+                )
+            };
+            return Some(Ok((
+                Value::from_ptr(object.as_ptr().cast::<u8>()),
+                total as u64,
+                Some(inline_slice),
+            )));
+        }
+    }
+    Some(copy_text_root(state, limits, |state, budget| {
+        text_storage_operation(state, storage, budget)
     }))
 }
 

@@ -1309,3 +1309,169 @@ fn pruning_cannot_disambiguate_a_symbolic_generic_call_by_dropping_a_candidate()
     assert_eq!(fallback, expected);
     assert!(InterpreterImage::decode_cache(&fallback).is_err());
 }
+
+#[test]
+fn prunes_dead_blanket_implementations_and_unrelated_types_while_keeping_live_ones() {
+    use verum_ast::source_implementation::AssociatedImplementationSource;
+    use verum_fast_parser::Parser;
+    use verum_vbc::types::{ImplementationApplication, ProtocolId, ProtocolImpl};
+
+    let mut module = VbcModule::new("blanket_prune_test".to_string());
+    for i in 0..10 {
+        add_fn(
+            &mut module,
+            &format!("dead_pad_{i}"),
+            1,
+            &[
+                Instruction::LoadI { dst: Reg(0), value: i },
+                Instruction::Ret { value: Reg(0) },
+            ],
+        );
+    }
+
+    // Parse a protocol declaration + two unconstrained blanket impl sources so
+    // `source_declaration_integrity` validates both blanket rows cleanly.
+    let src = r#"
+type Convert<U> is protocol {
+    fn convert(&self) -> U;
+};
+implement<T> Convert<DeadTarget> for T {
+    fn convert(&self) -> DeadTarget { panic("unused") }
+}
+implement<T> Convert<LiveTarget> for T {
+    fn convert(&self) -> LiveTarget { panic("used") }
+}
+"#;
+    let ast = Parser::new(src).parse_module().expect("parse blanket test");
+    let proto_decl = match &ast.items[0].kind {
+        verum_ast::ItemKind::Type(t) => t.clone(),
+        _ => panic!("expected type decl"),
+    };
+    let dead_impl_source = match &ast.items[1].kind {
+        verum_ast::ItemKind::Impl(i) => {
+            AssociatedImplementationSource::new("blanket_prune_test".into(), i).expect("dead impl")
+        }
+        _ => panic!("expected impl decl"),
+    };
+    let live_impl_source = match &ast.items[2].kind {
+        verum_ast::ItemKind::Impl(i) => {
+            AssociatedImplementationSource::new("blanket_prune_test".into(), i).expect("live impl")
+        }
+        _ => panic!("expected impl decl"),
+    };
+
+    let dead_target_tid = add_dummy_type(&mut module, "DeadTarget");
+    let live_target_tid = add_dummy_type(&mut module, "LiveTarget");
+    let dead_method = add_fn(
+        &mut module,
+        "Convert.dead_convert",
+        1,
+        &[
+            Instruction::LoadI { dst: Reg(0), value: 1 },
+            Instruction::Ret { value: Reg(0) },
+        ],
+    );
+    let live_method = add_fn(
+        &mut module,
+        "Convert.live_convert",
+        1,
+        &[
+            Instruction::LoadI { dst: Reg(0), value: 42 },
+            Instruction::Ret { value: Reg(0) },
+        ],
+    );
+
+    let proto_tid = TypeId(TypeId::FIRST_USER + module.types.len() as u32);
+    let mut proto_td = TypeDescriptor::default();
+    proto_td.id = proto_tid;
+    proto_td.name = module.intern_string("Convert");
+    proto_td.kind = TypeKind::Protocol;
+    proto_td.resource_discipline = proto_decl.resource_discipline();
+    proto_td.source_declaration = Some(proto_decl);
+    proto_td.type_params.push(verum_vbc::types::TypeParamDescriptor {
+        id: verum_vbc::types::TypeParamId(0),
+        name: module.intern_string("U"),
+        ..Default::default()
+    });
+    let method_var = verum_vbc::types::VariantDescriptor {
+        name: module.intern_string("convert"),
+        tag: 0,
+        kind: verum_vbc::types::VariantKind::Unit,
+        payload: Some(TypeRef::Function {
+            params: Vec::new(),
+            return_type: Box::new(TypeRef::Generic(verum_vbc::types::TypeParamId(0))),
+            contexts: Default::default(),
+            is_async: false,
+        }),
+        ..Default::default()
+    };
+    proto_td.variants.push(method_var);
+    proto_td.blanket_implementations.push(ProtocolImpl {
+        source_implementation: Some(dead_impl_source),
+        protocol: ProtocolId(proto_tid.0),
+        methods: vec![dead_method.0],
+        associated_types: Vec::new(),
+        application: Some(ImplementationApplication {
+            scope: [1u8; 32],
+            arguments: vec![TypeRef::Concrete(dead_target_tid)],
+        }),
+        protocol_args_text: Vec::new(),
+        type_param_fn_bounds: Vec::new(),
+    });
+    proto_td.blanket_implementations.push(ProtocolImpl {
+        source_implementation: Some(live_impl_source),
+        protocol: ProtocolId(proto_tid.0),
+        methods: vec![live_method.0],
+        associated_types: Vec::new(),
+        application: Some(ImplementationApplication {
+            scope: [2u8; 32],
+            arguments: vec![TypeRef::Concrete(live_target_tid)],
+        }),
+        protocol_args_text: Vec::new(),
+        type_param_fn_bounds: Vec::new(),
+    });
+    module.types.push(proto_td);
+
+    // `main` references `Convert` (keeping the protocol live) and calls ONLY
+    // `live_method` (leaving `dead_method` and `DeadTarget` unreachable).
+    add_fn(
+        &mut module,
+        "main",
+        2,
+        &[
+            Instruction::LoadT {
+                dst: Reg(1),
+                type_ref: TypeRef::Concrete(proto_tid),
+            },
+            Instruction::Call {
+                dst: Reg(0),
+                func_id: live_method.0,
+                args: RegRange::new(Reg(0), 0),
+            },
+            Instruction::Ret { value: Reg(0) },
+        ],
+    );
+
+    let full = finalize(&module);
+    let (pruned, _) = prune_for_interpreter_cache_with_stats(&full, 4)
+        .expect("module with dead blanket impl should prune cleanly");
+
+    let proto = pruned
+        .types
+        .iter()
+        .find(|t| t.id == proto_tid)
+        .expect("live protocol descriptor must survive");
+    assert_eq!(
+        proto.blanket_implementations.len(),
+        1,
+        "dead blanket implementation row must be dropped while live row survives"
+    );
+    assert!(
+        pruned.types.iter().any(|t| t.id == live_target_tid),
+        "type referenced by surviving blanket implementation must remain live"
+    );
+    assert!(
+        !pruned.types.iter().any(|t| t.id == dead_target_tid),
+        "type referenced only by dead blanket implementation must be pruned"
+    );
+}

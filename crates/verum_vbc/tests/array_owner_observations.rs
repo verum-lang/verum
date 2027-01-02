@@ -2323,9 +2323,13 @@ fn a_native_helper_loop_preserves_returned_array_retirement() {
                 ..Default::default()
             })
             .unwrap();
-        // The caller runs its prefix once. The producer runs once per
-        // pair. Each native loop executes all four Calls under one exit.
-        let (value, loops) = if producer { (77, 3) } else { (73, 1) };
+        // The caller runs its prefix once; the producer runs once per pair
+        // (3 times). With whole-function native compilation of fixed-array
+        // producers (T6998), each producer call also completes natively with
+        // returned-array handoff: `producer == false` records 1 caller OSR +
+        // 3 native producer returns = 4, while `producer == true` runs the
+        // helper loop inside each of the 3 native producer calls = 3.
+        let (value, loops) = if producer { (77, 3) } else { (73, 4) };
         let before = vm.state.heap.object_count();
         for turn in 1..=2 {
             assert_eq!(vm.execute_function(ID).unwrap().try_as_i64(), Some(value));

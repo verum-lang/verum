@@ -95,6 +95,7 @@ fn outer(m: &VbcModule) -> VerifiedScalarRegion {
             fast_entry_ptr: None,
             callee_func_id: id,
             callee_is_bridged_tagged: false,
+            callee_is_bridged_ref_owner: false,
             callee_reg_count: 3,
             callee_return_kind: ScalarSlotKind::Int,
             callee_has_backedge: true,

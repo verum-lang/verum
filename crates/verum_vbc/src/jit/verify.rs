@@ -117,6 +117,22 @@ pub struct VerifiedArrayViewParam {
     pub writable: bool,
 }
 
+/// Verified atomic non-escaping `Ref + [Mov] + Call` metadata attached to a
+/// bridged borrowed-owner native `Call` inside an OSR loop (Wave 5C-3C).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VerifiedRefCall {
+    /// Caller register owning the borrowed `LocalOwned` array or `OwnedRecord`.
+    pub owner_reg: Reg,
+    /// Caller `view_idx` when `owner_reg` is a `LocalOwned` array, or `0xFF` for `OwnedRecord`.
+    pub owner_view_idx: u8,
+    /// Caller `view_idx` receiving a returned `LocalOwned` array, or `0xFF` otherwise.
+    pub dst_view_idx: u8,
+    /// Exact VBC PC of the leading `Ref` instruction (resume point on pre-effect deopt).
+    pub resume_pc: u32,
+    /// Number of VBC instructions from `Ref` through `Call` inclusive (`2` or `3`).
+    pub step_count: u8,
+}
+
 /// Verified direct native call target resolved through [`super::JitCache`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VerifiedNativeCall {
@@ -130,6 +146,10 @@ pub struct VerifiedNativeCall {
     /// True iff this callee is a 1-arg `TaggedValue -> TaggedValue` runtime-bridged
     /// native function invoked through `jit_rt_call_native_tagged` (T6999).
     pub callee_is_bridged_tagged: bool,
+    /// True iff this callee is a 1-arg borrowed-owner native function returning
+    /// an `OwnedRecord` or `LocalOwned` array invoked through
+    /// `jit_rt_call_native_ref_owner` (Wave 5C-3C).
+    pub callee_is_bridged_ref_owner: bool,
     /// Native register window. External nominations must match the VBC frame
     /// exactly. A pinned image entry may have verified inline temporaries.
     pub callee_reg_count: u16,
@@ -281,8 +301,11 @@ pub struct VerifiedInstruction {
     /// `resume_idx` through `call_idx` inclusive (`2`, `3`, or up to `6` when fused).
     pub direct_method_steps: u8,
     /// True iff this instruction is an interior setup or trailing absorbed op
-    /// of a fused direct-method sequence and emits no machine code (T6999).
+    /// of a fused direct-method or ref-call sequence and emits no machine code.
     pub fused_method_noop: bool,
+    /// Verified atomic non-escaping `Ref + [Mov] + Call` metadata for a
+    /// bridged borrowed-owner native `Call` in OSR (Wave 5C-3C).
+    pub ref_call: Option<VerifiedRefCall>,
     /// Flow-sensitive per-register scalar slot kinds verified on entry to `pc`.
     pub in_slot_kinds: List<ScalarSlotKind>,
 }
@@ -296,6 +319,11 @@ impl VerifiedInstruction {
         }
         if !self.deopt_to_tier0 && self.direct_method_steps >= 2 {
             return Some(idx.saturating_sub(usize::from(self.direct_method_steps - 1)));
+        }
+        if !self.deopt_to_tier0
+            && let Some(rc) = self.ref_call
+        {
+            return Some(idx.saturating_sub(usize::from(rc.step_count - 1)));
         }
         if self.deopt_to_tier0
             || self.native_callee.as_deref().is_some_and(|callee| callee.fast_entry_ptr.is_none())
@@ -321,6 +349,7 @@ impl VerifiedInstruction {
                         || super::backend::runtime_list_text_drop_base(type_ref).is_some()
                         || super::backend::runtime_maybe_scalar_drop_base(type_ref).is_some()
                         || super::backend::runtime_scalar_array_type(type_ref).is_some()
+                        || super::backend::runtime_owned_record_drop_type_id(type_ref).is_some()
                 }
                 Instruction::CloneTyped { type_ref, .. } => {
                     matches!(type_ref, TypeRef::Concrete(TypeId::TEXT))
@@ -368,6 +397,16 @@ impl VerifiedInstruction {
                 on_resume(error_idx);
             } else {
                 on_resume(idx);
+            }
+        }
+        if !self.deopt_to_tier0
+            && let Some(rc) = self.ref_call
+        {
+            if rc.step_count >= 2 {
+                on_resume(idx);
+            }
+            if idx + 1 < region_len {
+                on_resume(idx + 1);
             }
         }
         if !self.deopt_to_tier0
@@ -1570,6 +1609,7 @@ pub(super) fn expand_inline_leaves(region: &mut VerifiedScalarRegion) -> bool {
                 direct_method_recv: None,
                 direct_method_steps: 0,
                 fused_method_noop: false,
+                ref_call: None,
                 in_slot_kinds: in_kinds,
             });
         }
@@ -1623,6 +1663,7 @@ pub(super) fn expand_inline_leaves(region: &mut VerifiedScalarRegion) -> bool {
                     direct_method_recv: None,
                     direct_method_steps: 0,
                     fused_method_noop: false,
+                    ref_call: None,
                     in_slot_kinds: in_kinds,
                 });
                 if k + 1 < body_n {
@@ -1645,6 +1686,7 @@ pub(super) fn expand_inline_leaves(region: &mut VerifiedScalarRegion) -> bool {
                         direct_method_recv: None,
                         direct_method_steps: 0,
                         fused_method_noop: false,
+                        ref_call: None,
                         in_slot_kinds: post_ret_kinds,
                     });
                 }
@@ -1666,6 +1708,7 @@ pub(super) fn expand_inline_leaves(region: &mut VerifiedScalarRegion) -> bool {
                     direct_method_recv: None,
                     direct_method_steps: 0,
                     fused_method_noop: false,
+                    ref_call: None,
                     in_slot_kinds: in_kinds,
                 });
             }
@@ -2654,6 +2697,7 @@ pub(super) fn verify_bound_region(
             direct_method_recv: None,
             direct_method_steps: 0,
             fused_method_noop: false,
+            ref_call: None,
             in_slot_kinds: List::new(),
         });
     }
@@ -4419,10 +4463,28 @@ impl FullIndex {
 /// so a live register is NEVER misclassified as dead. Trivial-scalar `DropTyped`
 /// only retires its slot without reading its payload; non-trivial `DropTyped`
 /// marks its source register used so owned heap slots stay live through cleanup.
+#[cfg(test)]
 fn compute_function_liveness(
     decoded: &[(u32, u32, Instruction)],
     full_targets: &[Option<FullIndex>],
     n_regs: usize,
+) -> List<RegisterSet> {
+    compute_function_liveness_with(decoded, full_targets, n_regs, false)
+}
+
+fn compute_scoped_function_liveness(
+    decoded: &[(u32, u32, Instruction)],
+    full_targets: &[Option<FullIndex>],
+    n_regs: usize,
+) -> List<RegisterSet> {
+    compute_function_liveness_with(decoded, full_targets, n_regs, true)
+}
+
+fn compute_function_liveness_with(
+    decoded: &[(u32, u32, Instruction)],
+    full_targets: &[Option<FullIndex>],
+    n_regs: usize,
+    scoped_handlers: bool,
 ) -> List<RegisterSet> {
     let total = decoded.len();
     let all = RegisterSet::all(n_regs);
@@ -4693,25 +4755,168 @@ fn compute_function_liveness(
             full_targets[i].map(FullIndex::get),
         );
     }
-    solve_live_rows(flow, &mut live);
-    // Every instruction can fail before its definition. First solve normal
-    // flow, then union the demand of all handlers into *every* row, including
-    // the handlers themselves. This is already closed: propagation of that
-    // same union through a normal edge can only remove bits. It is minimal
-    // since each handler's normal demand is required at every instruction.
+    solve_live_rows(&mut flow, &mut live);
+    // Every instruction can fail before its definition. Prefer exact
+    // structured TryBegin/TryEnd handler-stack scoping when provable by a
+    // bounded forward fixed-point; otherwise fail closed to unioning all
+    // handlers into every row.
     if !handlers.is_empty() {
         let mut exceptional = RegisterSet::default();
         for &index in &handlers {
             exceptional.merge(live[index.get()]);
         }
-        for row in &mut live {
-            row.merge(exceptional);
+        if scoped_handlers
+            && let Some(stacks) = compute_handler_stacks(decoded, full_targets)
+        {
+            for _ in 0..=(MAX_LIVENESS_HANDLER_STACK + 1) {
+                let mut changed = false;
+                for (i, st_opt) in stacks.iter().enumerate() {
+                    if let Some(st) = st_opt {
+                        for &h in st.as_slice() {
+                            let h_live = live[usize::from(h)];
+                            if live[i].merge(h_live) {
+                                flow.enqueue(i);
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                if !changed {
+                    break;
+                }
+                solve_live_rows(&mut flow, &mut live);
+            }
+            for (i, st_opt) in stacks.iter().enumerate() {
+                if st_opt.is_none() {
+                    live[i].merge(exceptional);
+                }
+            }
+        } else {
+            for row in &mut live {
+                row.merge(exceptional);
+            }
         }
     }
     live
 }
 
-fn solve_live_rows(flow: super::liveness::Flow, live: &mut [RegisterSet]) {
+const MAX_LIVENESS_HANDLER_STACK: usize = 16;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct LivenessHandlerStack {
+    len: u8,
+    items: [u16; MAX_LIVENESS_HANDLER_STACK],
+}
+
+impl LivenessHandlerStack {
+    const fn empty() -> Self {
+        Self {
+            len: 0,
+            items: [0; MAX_LIVENESS_HANDLER_STACK],
+        }
+    }
+
+    fn as_slice(&self) -> &[u16] {
+        &self.items[..usize::from(self.len)]
+    }
+
+    fn push(mut self, handler_idx: u16) -> Option<Self> {
+        let len = usize::from(self.len);
+        if len >= MAX_LIVENESS_HANDLER_STACK {
+            return None;
+        }
+        self.items[len] = handler_idx;
+        self.len += 1;
+        Some(self)
+    }
+
+    fn pop(mut self) -> Option<Self> {
+        if self.len == 0 {
+            return None;
+        }
+        self.len -= 1;
+        self.items[usize::from(self.len)] = 0;
+        Some(self)
+    }
+}
+
+/// Prove exact active `TryBegin..TryEnd` handler stacks per instruction via
+/// bounded forward propagation. Returns `None` on any unstructured join,
+/// underflow, or nesting beyond [`MAX_LIVENESS_HANDLER_STACK`], letting the
+/// caller fail closed to global handler union.
+fn compute_handler_stacks(
+    decoded: &[(u32, u32, Instruction)],
+    full_targets: &[Option<FullIndex>],
+) -> Option<List<Option<LivenessHandlerStack>>> {
+    let total = decoded.len();
+    if total == 0 || total > usize::from(u16::MAX) {
+        return None;
+    }
+    let mut stacks = List::from_elem(None, total);
+    let mut wl = List::with_capacity(total.min(64));
+    stacks[0] = Some(LivenessHandlerStack::empty());
+    wl.push(0usize);
+
+    while let Some(i) = wl.pop() {
+        let st = stacks[i]?;
+        let (_, next_pc, ref instr) = decoded[i];
+        let mut prop = |target: usize, next_st: LivenessHandlerStack| -> bool {
+            if target >= total {
+                return false;
+            }
+            match stacks[target] {
+                None => {
+                    stacks[target] = Some(next_st);
+                    wl.push(target);
+                    true
+                }
+                Some(prev) => prev == next_st,
+            }
+        };
+        match instr {
+            Instruction::TryBegin { handler_offset } => {
+                let target = i64::from(next_pc) + i64::from(*handler_offset);
+                let h_idx = FullIndex::resolve(decoded, target)?.get();
+                let h_u16 = u16::try_from(h_idx).ok()?;
+                if !prop(h_idx, st) {
+                    return None;
+                }
+                let pushed = st.push(h_u16)?;
+                if i + 1 < total && !prop(i + 1, pushed) {
+                    return None;
+                }
+            }
+            Instruction::TryEnd => {
+                let popped = st.pop()?;
+                if i + 1 < total && !prop(i + 1, popped) {
+                    return None;
+                }
+            }
+            _ => {
+                let falls_through = !matches!(
+                    instr,
+                    Instruction::Jmp { .. }
+                        | Instruction::Ret { .. }
+                        | Instruction::RetV
+                        | Instruction::TailCall { .. }
+                        | Instruction::Throw { .. }
+                        | Instruction::RethrowException
+                );
+                if falls_through && i + 1 < total && !prop(i + 1, st) {
+                    return None;
+                }
+                if let Some(t) = full_targets[i]
+                    && !prop(t.get(), st)
+                {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(stacks)
+}
+
+fn solve_live_rows(flow: &mut super::liveness::Flow, live: &mut [RegisterSet]) {
     flow.solve(|pred, at, def| {
         let mut needed = live[at];
         if let Some(reg) = def {
@@ -4847,7 +5052,7 @@ fn loop_header_liveness(
         let [fall, jump] = graph.successors(i);
         flow.set(i, def, fall.is_some(), jump);
     }
-    solve_live_rows(flow, &mut live);
+    solve_live_rows(&mut flow, &mut live);
     live[0]
 }
 
@@ -4899,7 +5104,9 @@ fn osr_assignment(instr: &Instruction) -> Option<(Reg, OsrInputs)> {
         | I::LoadK { dst, .. }
         | I::LoadTrue { dst }
         | I::LoadFalse { dst }
-        | I::LoadUnit { dst } => (*dst, Empty),
+        | I::LoadUnit { dst }
+        | I::NewList { dst, .. }
+        | I::New { dst, .. } => (*dst, Empty),
         I::Mov { dst, src }
         | I::CloneTyped { dst, src, .. }
         | I::Not { dst, src }
@@ -4931,7 +5138,9 @@ fn osr_assignment(instr: &Instruction) -> Option<(Reg, OsrInputs)> {
         }
         I::DropTyped { src, type_ref: TypeRef::Concrete(TypeId::TEXT) } => (*src, One(*src)),
         I::DropTyped { src, type_ref }
-            if super::backend::runtime_maybe_scalar_drop_base(type_ref).is_some() =>
+            if super::backend::runtime_maybe_scalar_drop_base(type_ref).is_some()
+                || super::backend::runtime_scalar_array_type(type_ref).is_some()
+                || super::backend::runtime_owned_record_drop_type_id(type_ref).is_some() =>
         {
             (*src, One(*src))
         }
@@ -4991,6 +5200,10 @@ fn osr_instr_flow(instr: &Instruction, mut read: impl FnMut(Reg)) -> Option<Reg>
             read(*arr);
             read(*idx);
             read(*value);
+        }
+        Instruction::ListPush { list, val } => {
+            read(*list);
+            read(*val);
         }
         Instruction::JmpIf { cond, .. } | Instruction::JmpNot { cond, .. } => read(*cond),
         _ => {}
@@ -5703,7 +5916,11 @@ fn verify_loop_regions(
                     || nc.callee_view_params[..usize::from(nc.callee_view_count)]
                         .iter()
                         .flatten()
-                        .any(|vp| vp.writable) =>
+                        .any(|vp| {
+                            vp.writable
+                                && (!nc.callee_is_bridged_ref_owner
+                                    || vp.param_idx != LOCAL_OWNED_VIEW_PARAM)
+                        }) =>
             {
                 CalleeResolution::Unavailable
             }
@@ -5795,7 +6012,7 @@ fn verify_loop_regions(
     let mut early_fn_live: Option<List<RegisterSet>> = None;
     let mut sites = Sites::new(total_instrs);
     if !allow_returns {
-        let live = compute_function_liveness(
+        let live = compute_scoped_function_liveness(
             &decoded,
             &full_targets,
             usize::from(desc.register_count),
@@ -5843,6 +6060,79 @@ fn verify_loop_regions(
             {
                 sites.record_method(site);
             }
+            // Non-escaping `Ref { dst: r_tmp, src: r_owner } + [Mov { dst: r_arg, src: r_tmp }] + Call { dst, func_id, args: [r_arg] }`
+            // where the callee takes 1 immutable borrowed reference (`&T`) and the
+            // temporary reference register(s) die immediately after `Call` (Wave 5C-3C).
+            if sites.at(idx) == Step::Plain
+                && let Instruction::Ref {
+                    dst: r_tmp,
+                    src: r_owner,
+                } = decoded[idx].2
+                && r_owner.0 < reg_limit
+                && r_tmp.0 < reg_limit
+                && r_tmp != r_owner
+            {
+                let candidate = if idx + 2 < total_instrs
+                    && !is_cfg_target[idx + 1]
+                    && !is_cfg_target[idx + 2]
+                    && sites.at(idx + 1) == Step::Plain
+                    && sites.at(idx + 2) == Step::Plain
+                    && let Instruction::Mov {
+                        dst: r_arg,
+                        src: mov_src,
+                    } = decoded[idx + 1].2
+                    && mov_src == r_tmp
+                    && r_arg.0 < reg_limit
+                    && r_arg != r_owner
+                    && let Instruction::Call {
+                        dst: call_dst,
+                        func_id: callee_raw,
+                        args,
+                    } = decoded[idx + 2].2
+                    && args.count == 1
+                    && args.start == r_arg
+                    && call_dst.0 < reg_limit
+                {
+                    Some((idx + 2, r_arg, call_dst, FunctionId(callee_raw)))
+                } else if idx + 1 < total_instrs
+                    && !is_cfg_target[idx + 1]
+                    && sites.at(idx + 1) == Step::Plain
+                    && let Instruction::Call {
+                        dst: call_dst,
+                        func_id: callee_raw,
+                        args,
+                    } = decoded[idx + 1].2
+                    && args.count == 1
+                    && args.start == r_tmp
+                    && call_dst.0 < reg_limit
+                {
+                    Some((idx + 1, r_tmp, call_dst, FunctionId(callee_raw)))
+                } else {
+                    None
+                };
+                if let Some((call_idx, r_arg, call_dst, callee_id)) = candidate
+                    && callee_id != func_id
+                    && let Some(callee_desc) = module.get_function(callee_id)
+                    && callee_desc.params.len() == 1
+                    && let Some(callee_fact) = facts.get(callee_id)
+                    && classify_view_param(module, callee_desc, 0, callee_fact, 0)
+                        .is_some_and(|vp| !vp.writable)
+                {
+                    let live_after = live.get(call_idx + 1);
+                    let tmp_dead = r_tmp == call_dst
+                        || live_after.is_some_and(|l| !l.contains(usize::from(r_tmp.0)));
+                    let arg_dead = r_arg == call_dst
+                        || live_after.is_some_and(|l| !l.contains(usize::from(r_arg.0)));
+                    if tmp_dead && arg_dead {
+                        sites.record_ref_call(sites::OsrRefCallSite {
+                            ref_idx: idx,
+                            call_idx,
+                            owner_reg: r_owner,
+                            ref_pc: decoded[idx].0,
+                        });
+                    }
+                }
+            }
         }
         early_fn_live = Some(live);
     }
@@ -5850,12 +6140,15 @@ fn verify_loop_regions(
     let mut address_taken = RegisterSet::default();
     for (idx, &(_, _, ref instr)) in decoded.iter().enumerate() {
         match instr {
-            Instruction::Ref { src, .. } if sites.at(idx) == Step::Borrow => {
+            Instruction::Ref { src, .. }
+                if matches!(sites.at(idx), Step::Borrow | Step::RefCallBorrow(_)) =>
+            {
                 if src.0 >= desc.register_count {
                     return results;
                 }
-                // Straight-line non-escaping `Ref -> ChkRef -> Deref` whose
-                // reference register dies immediately after `Deref`.
+                // Straight-line non-escaping `Ref -> ChkRef -> Deref` or
+                // `Ref + [Mov] + Call(&T)` whose reference register dies
+                // immediately after consumption.
             }
             Instruction::Ref { src, .. }
             | Instruction::RefMut { src, .. }
@@ -5953,14 +6246,22 @@ fn verify_loop_regions(
             }
             Instruction::DropTyped { src, type_ref } => {
                 // The native scalar drop does not revoke a CBGR slot.
-                // Native Text / Maybe<Scalar> drops delegate through `JitRuntimeBridge`.
+                // Native Text / Maybe<Scalar> / LocalOwned array / OwnedRecord
+                // drops delegate through `JitRuntimeBridge`.
                 reg_ok(*src)
                     && !address_taken.contains(usize::from(src.0))
                     && (is_trivial_scalar_type_ref(type_ref)
                         || (!allow_returns
                             && (matches!(type_ref, TypeRef::Concrete(id) if *id == TypeId::TEXT)
                                 || super::backend::is_maybe_scalar_drop_type(module, type_ref)
+                                    .is_some()
+                                || super::backend::runtime_scalar_array_type(type_ref).is_some()
+                                || super::backend::is_concrete_owned_record_type(module, type_ref)
                                     .is_some())))
+            }
+            Instruction::NewList { dst, .. } if !allow_returns => reg_ok(*dst),
+            Instruction::ListPush { list, val } if !allow_returns => {
+                reg_ok(*list) && reg_ok(*val)
             }
             Instruction::CloneTyped { dst, src, type_ref } => {
                 reg_ok(*dst)
@@ -6097,7 +6398,21 @@ fn verify_loop_regions(
                                         }))))
                                 || (!allow_returns
                                     && cf.return_rep == ValueRep::TaggedValue
-                                    && cf.param_reps.as_slice() == [ValueRep::TaggedValue]))
+                                    && cf.param_reps.as_slice() == [ValueRep::TaggedValue])
+                                || (!allow_returns
+                                    && args.count == 1
+                                    && cf.param_ownership.as_slice() == [OwnershipFact::Borrowed]
+                                    && module.get_function(callee_id).is_some_and(|cd| {
+                                        super::backend::is_concrete_owned_record_type(
+                                            module,
+                                            &cd.return_type,
+                                        )
+                                        .is_some()
+                                            || super::backend::runtime_scalar_array_type(
+                                                &cd.return_type,
+                                            )
+                                            .is_some()
+                                    })))
                     })
             }
             Instruction::Jmp { .. } => true,
@@ -6233,7 +6548,21 @@ fn verify_loop_regions(
             covered.as_mut_slice()[s..=e].fill(true);
         }
         for (s, e) in cold_deopt_backedges {
-            if covered.as_slice()[s..=e].contains(&true) {
+            // Permit a native OSR outer loop `(s, e)` that strictly encloses
+            // already-admitted inner loops (each keeps its own `entry_pc` in
+            // `OsrGroup`), while rejecting duplicates, enclosed sub-loops, and
+            // partial overlaps.
+            let conflicts = if allow_returns {
+                covered.as_slice()[s..=e].contains(&true)
+            } else {
+                intervals.iter().any(|&(is, ie)| {
+                    is == s
+                        || (is <= s && e <= ie)
+                        || (is < s && ie >= s && ie < e)
+                        || (is > s && is <= e && ie > e)
+                })
+            };
+            if conflicts {
                 continue;
             }
             let len = e - s + 1;
@@ -6344,7 +6673,7 @@ fn verify_loop_regions(
     }
 
     let fn_live = early_fn_live.unwrap_or_else(|| {
-        compute_function_liveness(
+        compute_scoped_function_liveness(
             &decoded,
             &full_targets,
             usize::from(desc.register_count),
@@ -6473,6 +6802,19 @@ fn verify_loop_regions(
                         site.resume_idx >= start_idx && site.end_idx <= end_idx
                     })
                 }
+                Instruction::Ref { .. } | Instruction::Mov { .. }
+                    if !allow_returns
+                        && !joining
+                        && !closed_concat
+                        && matches!(
+                            sites.at(full_idx),
+                            Step::RefCallBorrow(_) | Step::RefCallMov(_)
+                        ) =>
+                {
+                    sites.ref_call_site(full_idx).is_some_and(|site| {
+                        site.ref_idx >= start_idx && site.call_idx <= end_idx
+                    })
+                }
                 _ if !is_osr_op_allowed(instr) => false,
                 Instruction::LoadK { const_id, .. } => match module.constants.get(*const_id as usize) {
                     Some(Constant::Int(v)) => {
@@ -6567,13 +6909,19 @@ fn verify_loop_regions(
                         CalleeResolution::Native(nc)
                             if (nc.callee_view_count == 0
                                 && !nc.callee_is_bridged_tagged
+                                && !nc.callee_is_bridged_ref_owner
                                 && cf.pure_no_alloc)
                                 || (!allow_returns
                                     && !joining
                                     && nc.callee_is_bridged_tagged
                                     && args.count == 1)
                                 || (!allow_returns
+                                    && !joining
+                                    && nc.callee_is_bridged_ref_owner
+                                    && args.count == 1)
+                                || (!allow_returns
                                     && !nc.callee_is_bridged_tagged
+                                    && !nc.callee_is_bridged_ref_owner
                                     && nc.callee_view_count > 0
                                     && usize::from(nc.callee_view_count) <= MAX_JIT_VIEWS) =>
                         {
@@ -6615,13 +6963,20 @@ fn verify_loop_regions(
                     Instruction::DropTyped { type_ref: TypeRef::Concrete(TypeId::TEXT), .. }
                     | Instruction::CloneTyped { type_ref: TypeRef::Concrete(TypeId::TEXT), .. })
                 || matches!(instr, Instruction::DropTyped { type_ref, .. }
-                    if super::backend::is_maybe_scalar_drop_type(module, type_ref).is_some())
+                    if super::backend::is_maybe_scalar_drop_type(module, type_ref).is_some()
+                        || super::backend::runtime_scalar_array_type(type_ref).is_some()
+                        || super::backend::is_concrete_owned_record_type(module, type_ref).is_some())
+                || matches!(instr, Instruction::NewList { .. } | Instruction::ListPush { .. })
                 || sites.at(full_idx).is_method()
+                || sites.at(full_idx).is_ref_call()
                 || (matches!(instr, Instruction::Call { .. })
                     && loop_native_callees
                         .binary_search_by_key(&rel, |&(site, _)| site)
                         .ok()
-                        .is_some_and(|i| loop_native_callees[i].1.callee_is_bridged_tagged))
+                        .is_some_and(|i| {
+                            loop_native_callees[i].1.callee_is_bridged_tagged
+                                || loop_native_callees[i].1.callee_is_bridged_ref_owner
+                        }))
                 || matches!(instr, Instruction::TryBegin { .. } | Instruction::TryEnd)
         };
 
@@ -6724,7 +7079,13 @@ fn verify_loop_regions(
             let (pc, next_pc, ref instr) = decoded[full_idx];
             active_rows += 1;
             loop_has_runtime_ops |= needs_runtime(instr, rel);
-            if !matches!(sites.at(full_idx), Step::FusedSetup(_) | Step::FusedTail(_)) {
+            if !matches!(
+                sites.at(full_idx),
+                Step::FusedSetup(_)
+                    | Step::FusedTail(_)
+                    | Step::RefCallBorrow(_)
+                    | Step::RefCallMov(_)
+            ) {
                 if let Some(d) = osr_instr_def(instr) {
                     written_mask[usize::from(d.0)] = true;
                 }
@@ -6815,7 +7176,10 @@ fn verify_loop_regions(
                 let instr = &decoded[start_idx + rel].2;
                 if matches!(
                     sites.at(start_idx + rel),
-                    Step::FusedSetup(_) | Step::FusedTail(_)
+                    Step::FusedSetup(_)
+                        | Step::FusedTail(_)
+                        | Step::RefCallBorrow(_)
+                        | Step::RefCallMov(_)
                 ) {
                     uses.follow(rel, reg);
                     continue;
@@ -7944,7 +8308,10 @@ fn verify_loop_regions(
             let fused_method_noop = !is_deopt
                 && matches!(
                     sites.at(full_idx),
-                    Step::FusedSetup(_) | Step::FusedTail(_)
+                    Step::FusedSetup(_)
+                        | Step::FusedTail(_)
+                        | Step::RefCallBorrow(_)
+                        | Step::RefCallMov(_)
                 );
             region_pc_to_index.insert(pc, rel);
             region_instrs.push(VerifiedInstruction {
@@ -7963,6 +8330,7 @@ fn verify_loop_regions(
                 direct_method_recv,
                 direct_method_steps,
                 fused_method_noop,
+                ref_call: None,
                 in_slot_kinds: List::new(),
             });
         }
@@ -8001,6 +8369,7 @@ fn verify_loop_regions(
                 direct_method_recv: None,
                 direct_method_steps: 0,
                 fused_method_noop: false,
+                ref_call: None,
                 in_slot_kinds: List::new(),
             });
         }
@@ -8010,29 +8379,40 @@ fn verify_loop_regions(
 
         trace_scan!(stage("scan_dataflow", None));
         // Stage 3: strict forward flow-sensitive CFG dataflow verification
-        // over the assembled loop region + synthetic exits.
-        let mut states: Vec<List<ScalarSlotKind>> =
-            vec![List::from_elem(ScalarSlotKind::Unknown, n_regs); total_region_len];
-        let mut visited = vec![false; total_region_len];
-        let mut in_wl = vec![false; total_region_len];
-        // A register can survive from entry without being read natively.
-        // Keep that fact separate from the kind lattice, where Unknown
-        // joined with an Int backedge would otherwise silently become Int.
-        let mut inherited = List::from_elem(RegisterSet::default(), total_region_len);
-        inherited[0] = RegisterSet::all(n_regs);
-        // The transfer scratch and the preallocated input rows have the
-        // same fixed width, including when a loop revisits a successor.
-        let mut out = entry_state;
-        states[0].copy_from_slice(&out);
-        visited[0] = true;
-        in_wl[0] = true;
-        let mut wl = vec![0usize];
+        // over the assembled loop region + synthetic exits. Supports bounded
+        // `LocalOwned` element-kind inference restarts (`Float` -> `Int`).
+        let base_view_count = view_params.len();
         let pinned_views: List<u16> = view_params.iter().map(|vp| vp.param_idx).collect();
-        let mut resolved_field_kinds: Vec<Option<ScalarSlotKind>> = vec![None; total_region_len];
-        let mut call_view_maps: Vec<Option<([u8; MAX_JIT_VIEWS], u8)>> =
-            vec![None; total_region_len];
+        let mut local_elem_guesses = [ArrayElemKind::Float; MAX_JIT_VIEWS];
+        let mut local_elem_pinned = [false; MAX_JIT_VIEWS];
+        let mut states: Vec<List<ScalarSlotKind>> = Vec::new();
+        let mut visited: Vec<bool> = Vec::new();
+        let mut inherited: List<RegisterSet> = List::new();
+        let mut resolved_field_kinds: Vec<Option<ScalarSlotKind>> = Vec::new();
+        let mut call_view_maps: Vec<Option<([u8; MAX_JIT_VIEWS], u8)>> = Vec::new();
+        let mut resolved_ref_calls: Vec<Option<VerifiedRefCall>> = Vec::new();
+        let mut verify_ok = false;
 
-        let mut verify_ok = true;
+        for pass3_round in 0..=MAX_JIT_VIEWS {
+            view_params.truncate(base_view_count);
+            states = vec![List::from_elem(ScalarSlotKind::Unknown, n_regs); total_region_len];
+            visited = vec![false; total_region_len];
+            let mut in_wl = vec![false; total_region_len];
+            inherited = List::from_elem(RegisterSet::default(), total_region_len);
+            inherited[0] = RegisterSet::all(n_regs);
+            let mut out = entry_state.clone();
+            states[0].copy_from_slice(&out);
+            visited[0] = true;
+            in_wl[0] = true;
+            let mut wl = vec![0usize];
+            resolved_field_kinds = vec![None; total_region_len];
+            call_view_maps = vec![None; total_region_len];
+            resolved_ref_calls = vec![None; total_region_len];
+            let mut new_list_view_slots: Vec<Option<u8>> = vec![None; total_region_len];
+            let mut call_dst_view_slots: Vec<Option<u8>> = vec![None; total_region_len];
+            let mut restart_for_local_elem = false;
+            verify_ok = true;
+
         while let Some(idx) = wl.pop() {
             in_wl[idx] = false;
             let item = &region_instrs[idx];
@@ -8057,6 +8437,88 @@ fn verify_loop_regions(
             } else {
                 match &item.instr {
                 Instruction::Nop => true,
+                Instruction::NewList { dst, .. } => {
+                    if !not_view(*dst) {
+                        false
+                    } else {
+                        let view_idx_opt = if let Some(existing) = new_list_view_slots[idx] {
+                            Some(existing)
+                        } else if view_params.len() < MAX_JIT_VIEWS {
+                            let next_idx = view_params.len() as u8;
+                            let elem = local_elem_guesses[usize::from(next_idx)];
+                            view_params.push(VerifiedArrayViewParam {
+                                param_idx: LOCAL_OWNED_VIEW_PARAM,
+                                view_idx: next_idx,
+                                kind: ViewKind::LocalOwned { elem },
+                                writable: true,
+                            });
+                            new_list_view_slots[idx] = Some(next_idx);
+                            Some(next_idx)
+                        } else {
+                            None
+                        };
+                        if let Some(view_idx) = view_idx_opt {
+                            let elem = match view_params[usize::from(view_idx)].kind {
+                                ViewKind::LocalOwned { elem } => elem,
+                                _ => unreachable!("NewList view slot must be LocalOwned"),
+                            };
+                            for (r, sk) in out.iter_mut().enumerate() {
+                                if r != usize::from(dst.0)
+                                    && matches!(sk, ScalarSlotKind::ArrayView { view_idx: v, .. } if *v == view_idx)
+                                {
+                                    *sk = ScalarSlotKind::Dead;
+                                }
+                            }
+                            let kind = ScalarSlotKind::ArrayView {
+                                view_idx,
+                                param_idx: LOCAL_OWNED_VIEW_PARAM,
+                                source_field: None,
+                                elem,
+                                writable: true,
+                            };
+                            resolved_field_kinds[idx] = Some(kind);
+                            out[usize::from(dst.0)] = kind;
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                }
+                Instruction::ListPush { list, val } => {
+                    if let ScalarSlotKind::ArrayView {
+                        view_idx,
+                        param_idx: LOCAL_OWNED_VIEW_PARAM,
+                        elem,
+                        writable: true,
+                        ..
+                    } = out[usize::from(list.0)]
+                    {
+                        let val_elem = match out[usize::from(val.0)] {
+                            ScalarSlotKind::Float => Some(ArrayElemKind::Float),
+                            ScalarSlotKind::Int => Some(ArrayElemKind::Int),
+                            _ => None,
+                        };
+                        if let Some(ve) = val_elem {
+                            let slot = usize::from(view_idx);
+                            if ve != elem {
+                                if !local_elem_pinned[slot] && pass3_round < MAX_JIT_VIEWS {
+                                    local_elem_guesses[slot] = ve;
+                                    local_elem_pinned[slot] = true;
+                                    restart_for_local_elem = true;
+                                    break;
+                                }
+                                false
+                            } else {
+                                local_elem_pinned[slot] = true;
+                                true
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                }
                 Instruction::DropTyped { src, type_ref } => {
                     let r = usize::from(src.0);
                     if matches!(type_ref, TypeRef::Concrete(id) if *id == TypeId::TEXT)
@@ -8072,6 +8534,67 @@ fn verify_loop_regions(
                         } else {
                             false
                         }
+                    } else if let Some((expected_elem, _)) =
+                        super::backend::runtime_scalar_array_type(type_ref)
+                    {
+                        let sk = out[r];
+                        if let ScalarSlotKind::ArrayView {
+                            view_idx,
+                            param_idx: LOCAL_OWNED_VIEW_PARAM,
+                            elem,
+                            ..
+                        } = sk
+                            && elem != expected_elem
+                            && !local_elem_pinned[usize::from(view_idx)]
+                            && pass3_round < MAX_JIT_VIEWS
+                        {
+                            local_elem_guesses[usize::from(view_idx)] = expected_elem;
+                            local_elem_pinned[usize::from(view_idx)] = true;
+                            restart_for_local_elem = true;
+                            break;
+                        }
+                        if not_view(*src)
+                            && (sk == ScalarSlotKind::Unit
+                                || matches!(
+                                    sk,
+                                    ScalarSlotKind::ArrayView {
+                                        param_idx: LOCAL_OWNED_VIEW_PARAM,
+                                        elem,
+                                        ..
+                                    } if elem == expected_elem
+                                ))
+                        {
+                            if let ScalarSlotKind::ArrayView { view_idx, .. } = sk {
+                                for (ri, slot_k) in out.iter_mut().enumerate() {
+                                    if ri != r
+                                        && matches!(slot_k, ScalarSlotKind::ArrayView { view_idx: v, .. } if *v == view_idx)
+                                    {
+                                        *slot_k = ScalarSlotKind::Dead;
+                                    }
+                                }
+                            }
+                            out[r] = ScalarSlotKind::Unit;
+                            true
+                        } else {
+                            false
+                        }
+                    } else if let Some((expected_tid, _)) =
+                        super::backend::is_concrete_owned_record_type(module, type_ref)
+                    {
+                        let sk = out[r];
+                        if not_view(*src)
+                            && (sk == ScalarSlotKind::Unit
+                                || matches!(
+                                    sk,
+                                    ScalarSlotKind::OwnedRecord { type_id, .. }
+                                        if type_id == expected_tid
+                                ))
+                        {
+                            out[r] = ScalarSlotKind::Unit;
+                            true
+                        } else {
+                            false
+                        }
                     } else {
                         // Native scalar retirement emits no write. Nothing may
                         // observe the old word before a fresh definition, even
@@ -8081,6 +8604,11 @@ fn verify_loop_regions(
                         // under a scalar descriptor.
                         not_view(*src)
                             && (out[r] == ScalarSlotKind::Unknown || out[r].is_live_value())
+                            && !matches!(
+                                out[r],
+                                ScalarSlotKind::OwnedRecord { .. }
+                                    | ScalarSlotKind::ArrayView { .. }
+                            )
                             && fn_live
                                 .get(start_idx + idx + 1)
                                 .is_some_and(|live| !live.contains(r))
@@ -8740,6 +9268,143 @@ fn verify_loop_regions(
                             false
                         }
                     } else if let Some(nc) = item.native_callee.as_deref()
+                        && args.count == 1
+                        && nc.callee_view_count > 0
+                        && let Some(vp0) = nc.callee_view_params[0]
+                        && let Some((owner_reg, resume_pc, step_count)) = sites
+                            .ref_call(start_idx + idx)
+                            .map(|s| (s.owner_reg, s.ref_pc, (s.call_idx - s.ref_idx + 1) as u8))
+                            .or_else(|| {
+                                matches!(
+                                    out[usize::from(args.start.0)],
+                                    ScalarSlotKind::OwnedRecord { .. }
+                                        | ScalarSlotKind::ArrayView {
+                                            param_idx: LOCAL_OWNED_VIEW_PARAM,
+                                            ..
+                                        }
+                                )
+                                .then_some((args.start, item.pc, 1))
+                            })
+                    {
+                        let owner_kind = out[usize::from(owner_reg.0)];
+                        let owner_view_opt = match (vp0.kind, owner_kind) {
+                            (
+                                ViewKind::FixedArray { elem, .. }
+                                | ViewKind::List { elem }
+                                | ViewKind::DynamicArray { elem },
+                                ScalarSlotKind::ArrayView {
+                                    view_idx,
+                                    param_idx: LOCAL_OWNED_VIEW_PARAM,
+                                    elem: owner_elem,
+                                    ..
+                                },
+                            ) if !vp0.writable && vp0.param_idx == 0 => {
+                                if owner_elem != elem {
+                                    if !local_elem_pinned[usize::from(view_idx)]
+                                        && pass3_round < MAX_JIT_VIEWS
+                                    {
+                                        local_elem_guesses[usize::from(view_idx)] = elem;
+                                        local_elem_pinned[usize::from(view_idx)] = true;
+                                        restart_for_local_elem = true;
+                                        break;
+                                    }
+                                    None
+                                } else {
+                                    local_elem_pinned[usize::from(view_idx)] = true;
+                                    Some(view_idx)
+                                }
+                            }
+                            (
+                                ViewKind::Record {
+                                    type_id,
+                                    field_count,
+                                },
+                                ScalarSlotKind::OwnedRecord {
+                                    type_id: owner_tid,
+                                    field_count: owner_fc,
+                                },
+                            ) if !vp0.writable
+                                && vp0.param_idx == 0
+                                && owner_tid == type_id
+                                && owner_fc == field_count =>
+                            {
+                                Some(0xFF)
+                            }
+                            _ => None,
+                        };
+                        if let Some(owner_view_idx) = owner_view_opt {
+                            let (dst_view_opt, dst_kind_opt) = match nc.callee_return_kind {
+                                ScalarSlotKind::ArrayView {
+                                    param_idx: LOCAL_OWNED_VIEW_PARAM,
+                                    elem,
+                                    ..
+                                } => {
+                                    let dv_opt = if let Some(existing) = call_dst_view_slots[idx] {
+                                        Some(existing)
+                                    } else if view_params.len() < MAX_JIT_VIEWS {
+                                        let next_idx = view_params.len() as u8;
+                                        view_params.push(VerifiedArrayViewParam {
+                                            param_idx: LOCAL_OWNED_VIEW_PARAM,
+                                            view_idx: next_idx,
+                                            kind: ViewKind::LocalOwned { elem },
+                                            writable: true,
+                                        });
+                                        local_elem_guesses[usize::from(next_idx)] = elem;
+                                        local_elem_pinned[usize::from(next_idx)] = true;
+                                        call_dst_view_slots[idx] = Some(next_idx);
+                                        Some(next_idx)
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(dv) = dv_opt {
+                                        for (ri, sk) in out.iter_mut().enumerate() {
+                                            if ri != usize::from(dst.0)
+                                                && matches!(sk, ScalarSlotKind::ArrayView { view_idx: v, .. } if *v == dv)
+                                            {
+                                                *sk = ScalarSlotKind::Dead;
+                                            }
+                                        }
+                                        let kind = ScalarSlotKind::ArrayView {
+                                            view_idx: dv,
+                                            param_idx: LOCAL_OWNED_VIEW_PARAM,
+                                            source_field: None,
+                                            elem,
+                                            writable: true,
+                                        };
+                                        (Some(dv), Some(kind))
+                                    } else {
+                                        (None, None)
+                                    }
+                                }
+                                other => (Some(0xFF), Some(other)),
+                            };
+                            if let (Some(dst_view_idx), Some(dst_kind)) =
+                                (dst_view_opt, dst_kind_opt)
+                            {
+                                let rc = VerifiedRefCall {
+                                    owner_reg,
+                                    owner_view_idx,
+                                    dst_view_idx,
+                                    resume_pc,
+                                    step_count,
+                                };
+                                if resolved_ref_calls[idx].is_none_or(|prev| prev == rc) {
+                                    resolved_ref_calls[idx] = Some(rc);
+                                    if dst_view_idx != 0xFF {
+                                        resolved_field_kinds[idx] = Some(dst_kind);
+                                    }
+                                    out[usize::from(dst.0)] = dst_kind;
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    } else if let Some(nc) = item.native_callee.as_deref()
                         && let Some(cf) = facts.get(FunctionId(*callee_raw))
                         && cf.param_reps.len() == usize::from(args.count)
                     {
@@ -9015,6 +9680,10 @@ fn verify_loop_regions(
                 prop(t);
             }
         }
+        if !restart_for_local_elem {
+            break;
+        }
+        }
         // The emitter lowers the entire body in bytecode order. A skipped
         // instruction has no verified inputs, even if its operands are in
         // range. Only synthetic exits and unreachable code already
@@ -9053,12 +9722,14 @@ fn verify_loop_regions(
             seeds[usize::from(r)] = kind;
         }
         let region_total = region_instrs.len();
-        let mut resume_indices = [0usize; 2];
+        let mut resume_indices = [0usize; 3];
         for (idx, item) in region_instrs.iter_mut().enumerate() {
             // Use the same guard classification as the backend. GetF of an
             // already checked array view has no scalar unboxing guard.
             item.resolved_field_kind = resolved_field_kinds[idx];
             item.call_view_map = call_view_maps[idx];
+            item.ref_call = resolved_ref_calls[idx];
+            loop_has_runtime_ops |= resolved_ref_calls[idx].is_some();
             if !visited[idx] {
                 continue;
             }
@@ -9092,7 +9763,7 @@ fn verify_loop_regions(
                     if kind == ScalarSlotKind::Dead {
                         continue 'interval;
                     }
-                    if kind == ScalarSlotKind::Unknown || !inherited[idx].contains(r) {
+                    if kind == ScalarSlotKind::Unknown || !inherited[resume].contains(r) {
                         continue;
                     }
                     if !kind.is_live_value() || ScalarSlotKind::join(seeds[r], kind) != kind {

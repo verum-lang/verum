@@ -5,6 +5,14 @@ use super::{MAX_JIT_INSTRUCTIONS, OsrDirectMethodSite, Reg};
 use verum_common::List;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct OsrRefCallSite {
+    pub ref_idx: usize,
+    pub call_idx: usize,
+    pub owner_reg: Reg,
+    pub ref_pc: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Step {
     Plain,
     Borrow,
@@ -17,6 +25,12 @@ pub(super) enum Step {
     Call(u16),
     /// Trailing elided instruction absorbed into a fused direct-method call (emits no code).
     FusedTail(u16),
+    /// Leading non-escaping `Ref` of an atomic `Ref + [Mov] + Call` to a borrowed-owner native callee.
+    RefCallBorrow(u16),
+    /// Optional intermediate `Mov` of an atomic `Ref + Mov + Call` sequence.
+    RefCallMov(u16),
+    /// Terminal `Call` of an atomic `Ref + [Mov] + Call` sequence.
+    RefCall(u16),
 }
 
 impl Step {
@@ -30,6 +44,13 @@ impl Step {
                 | Self::FusedTail(_)
         )
     }
+
+    pub(super) fn is_ref_call(self) -> bool {
+        matches!(
+            self,
+            Self::RefCallBorrow(_) | Self::RefCallMov(_) | Self::RefCall(_)
+        )
+    }
 }
 
 // Each entry requires at least one distinct instruction in this function.
@@ -39,6 +60,7 @@ pub(super) struct Sites {
     len: usize,
     steps: List<Step>,
     methods: List<OsrDirectMethodSite>,
+    ref_calls: List<OsrRefCallSite>,
 }
 
 impl Sites {
@@ -47,6 +69,7 @@ impl Sites {
             len,
             steps: List::new(),
             methods: List::new(),
+            ref_calls: List::new(),
         }
     }
 
@@ -90,6 +113,22 @@ impl Sites {
         self.methods.push(site);
     }
 
+    pub(super) fn record_ref_call(&mut self, site: OsrRefCallSite) {
+        debug_assert!(self.ref_calls.len() < self.len && self.len <= MAX_JIT_INSTRUCTIONS);
+        debug_assert!(site.call_idx > site.ref_idx && site.call_idx - site.ref_idx <= 2);
+        let id = self.ref_calls.len() as u16;
+        let steps = &mut self.steps_mut()[site.ref_idx..=site.call_idx];
+        debug_assert!(steps.iter().all(|s| *s == Step::Plain));
+        steps[0] = Step::RefCallBorrow(id);
+        if site.call_idx - site.ref_idx == 2 {
+            steps[1] = Step::RefCallMov(id);
+            steps[2] = Step::RefCall(id);
+        } else {
+            steps[1] = Step::RefCall(id);
+        }
+        self.ref_calls.push(site);
+    }
+
     #[inline]
     pub(super) fn at(&self, index: usize) -> Step {
         self.steps.get(index).copied().unwrap_or(Step::Plain)
@@ -115,6 +154,24 @@ impl Sites {
         Some(&self.methods[usize::from(id)])
     }
 
+    /// Includes `Ref`, optional `Mov`, and `Call` members, for interval admission.
+    pub(super) fn ref_call_site(&self, index: usize) -> Option<&OsrRefCallSite> {
+        match self.at(index) {
+            Step::RefCallBorrow(id) | Step::RefCallMov(id) | Step::RefCall(id) => {
+                Some(&self.ref_calls[usize::from(id)])
+            }
+            _ => None,
+        }
+    }
+
+    /// Only the terminal `Call` instruction publishes the bridged ref-owner call.
+    pub(super) fn ref_call(&self, index: usize) -> Option<&OsrRefCallSite> {
+        let Step::RefCall(id) = self.at(index) else {
+            return None;
+        };
+        Some(&self.ref_calls[usize::from(id)])
+    }
+
     /// A cold member makes its entire operation a barrier. Membership at
     /// the edges of a truncated interval is checked during admission.
     pub(super) fn demote(&self, start: usize, cold: &mut [bool]) -> bool {
@@ -131,6 +188,16 @@ impl Sites {
                         continue;
                     };
                     let Some(end) = site.end_idx.checked_sub(start).map(|e| e + 1) else {
+                        continue;
+                    };
+                    (begin, end)
+                }
+                Step::RefCall(id) => {
+                    let site = &self.ref_calls[usize::from(id)];
+                    let Some(begin) = site.ref_idx.checked_sub(start) else {
+                        continue;
+                    };
+                    let Some(end) = site.call_idx.checked_sub(start).map(|e| e + 1) else {
                         continue;
                     };
                     (begin, end)

@@ -436,6 +436,16 @@ fn text_key_matches(
     if storage.len != query_bytes.len() {
         return Ok(false);
     }
+    if storage.is_inline() {
+        byte_span::require(storage.object.header().capabilities, Capabilities::READ)?;
+        if storage.len == 0 {
+            return Ok(true);
+        }
+        // SAFETY: `storage.is_inline()` proved `storage.data[..storage.len]` lies inside
+        // the live managed `Text` allocation and `READ` capability was verified above.
+        let slice = unsafe { std::slice::from_raw_parts(storage.data, storage.len) };
+        return Ok(slice == query_bytes);
+    }
     let key = text_storage::CheckedTextBytes::from_storage(state, storage)?;
     Ok(key.as_slice() == query_bytes)
 }
@@ -1035,6 +1045,20 @@ fn charge_transient_maybe(state: &mut InterpreterState, arity: u32) -> bool {
     }
 }
 
+/// Window-scoped last-matched slot hint for direct `Map<Text, Scalar>` calls.
+///
+/// Only accelerates `get` -> `insert` pairs on the same live map/table/slot.
+/// Every consumer re-verifies the live map header, entries backing/writability,
+/// exact non-zero hash word, and full key byte equality before trusting `slot_idx`.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct MapProbeHint {
+    pub map_bits: u64,
+    pub entries_bits: u64,
+    pub cap: usize,
+    pub slot_idx: usize,
+    pub hash_bits: u64,
+}
+
 #[inline]
 fn resolve_direct_map_text_scalar(
     state: &mut InterpreterState,
@@ -1042,6 +1066,7 @@ fn resolve_direct_map_text_scalar(
     key_val: Value,
     map_tid: TypeId,
     access: MapAccess,
+    hint: Option<&mut MapProbeHint>,
 ) -> InterpreterResult<Option<ResolvedDirectMap>> {
     if !pre_check_direct_map_state(state) {
         return Ok(None);
@@ -1071,12 +1096,55 @@ fn resolve_direct_map_text_scalar(
         };
         let (table, owner) = validate_map_entries(state, entries, size, writable, operation)?;
         let bytes = view.as_slice();
+        // Fast-check the window's last-matched slot before hashing/probing.
+        // All map header, entries extent/capability, non-zero hash word, key
+        // equality, and self-alias checks remain enforced identically.
+        if let Some(h) = hint.as_deref()
+            && h.hash_bits != 0
+            && h.map_bits == map_val.to_bits()
+            && h.entries_bits == entries.to_bits()
+            && h.cap == cap
+            && h.slot_idx < cap
+        {
+            let base = unsafe { table.add(h.slot_idx * CANONICAL_SLOT_SIZE) };
+            let slot_hash = unsafe { base.add(CANONICAL_SLOT_HASH_OFF).cast::<Value>().read() };
+            if slot_hash.to_bits() == h.hash_bits {
+                let stored = unsafe { base.add(CANONICAL_SLOT_KEY_OFF).cast::<Value>().read() };
+                if text_key_matches(state, stored, key_val, bytes)? {
+                    if key_owned.is_some() && stored.to_bits() == key_val.to_bits() {
+                        return Ok(None);
+                    }
+                    let slot = unsafe { base.add(CANONICAL_SLOT_VALUE_OFF).cast::<Value>() };
+                    return Ok(Some(ResolvedDirectMap {
+                        hit: Some((slot, owner)),
+                        key_owned,
+                    }));
+                }
+            }
+        }
         let hash = (super::method_dispatch::fxhash_bytes(0, bytes) & i64::MAX).max(1);
         match probe_canonical_text_slot(state, table, cap, hash, key_val, bytes, operation)? {
             Some((_, stored)) if key_owned.is_some() && stored.to_bits() == key_val.to_bits() => {
                 return Ok(None);
             }
             Some((idx, _)) => {
+                if let Some(h) = hint {
+                    // SAFETY: `idx < cap` and `table` covers `cap * CANONICAL_SLOT_SIZE`.
+                    let hash_bits = unsafe {
+                        table
+                            .add(idx * CANONICAL_SLOT_SIZE + CANONICAL_SLOT_HASH_OFF)
+                            .cast::<Value>()
+                            .read()
+                            .to_bits()
+                    };
+                    *h = MapProbeHint {
+                        map_bits: map_val.to_bits(),
+                        entries_bits: entries.to_bits(),
+                        cap,
+                        slot_idx: idx,
+                        hash_bits,
+                    };
+                }
                 // SAFETY: the full aligned table is live and idx is below cap.
                 let slot = unsafe {
                     table
@@ -1104,7 +1172,7 @@ pub(crate) fn try_direct_map_text_scalar(
 ) -> InterpreterResult<Option<MapOutcome>> {
     let writable = matches!(access, MapAccess::Replace(_));
     let Some(ResolvedDirectMap { hit, key_owned }) =
-        resolve_direct_map_text_scalar(state, map_val, key_val, map_tid, access)?
+        resolve_direct_map_text_scalar(state, map_val, key_val, map_tid, access, None)?
     else {
         return Ok(None);
     };
@@ -1155,6 +1223,7 @@ pub(crate) fn try_direct_map_text_scalar_insert_discard(
     key_val: Value,
     new_val: Value,
     map_tid: TypeId,
+    hint: Option<&mut MapProbeHint>,
 ) -> InterpreterResult<Option<bool>> {
     if state.config.typed_copy_limits.max_work < crate::drop_plan::DropPlan::flat_owner_work(1) {
         return Ok(None);
@@ -1162,7 +1231,14 @@ pub(crate) fn try_direct_map_text_scalar_insert_discard(
     let Some(ResolvedDirectMap {
         hit: Some((slot, owner)),
         key_owned,
-    }) = resolve_direct_map_text_scalar(state, map_val, key_val, map_tid, MapAccess::Replace(new_val))?
+    }) = resolve_direct_map_text_scalar(
+        state,
+        map_val,
+        key_val,
+        map_tid,
+        MapAccess::Replace(new_val),
+        hint,
+    )?
     else {
         return Ok(None);
     };
@@ -1198,10 +1274,11 @@ pub(crate) fn try_direct_map_text_scalar_get_unwrap_or<T>(
     key_val: Value,
     default_val: T,
     map_tid: TypeId,
+    hint: Option<&mut MapProbeHint>,
     project: impl FnOnce(Value) -> Option<T>,
 ) -> InterpreterResult<Option<(T, bool)>> {
     let Some(ResolvedDirectMap { hit, key_owned }) =
-        resolve_direct_map_text_scalar(state, map_val, key_val, map_tid, MapAccess::Get)?
+        resolve_direct_map_text_scalar(state, map_val, key_val, map_tid, MapAccess::Get, hint)?
     else {
         return Ok(None);
     };

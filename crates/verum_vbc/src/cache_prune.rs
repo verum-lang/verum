@@ -260,6 +260,41 @@ fn project(
         return None;
     }
 
+    // Close types referenced by live `blanket_implementations` rows (those
+    // carrying at least one reachable/external method) before lifecycle hook
+    // expansion. Dead blanket rows are excluded during `drain_types` so
+    // unrelated stdlib types are not dragged into the cache image.
+    loop {
+        let before_types = walk.keep_types.len();
+        let before_funcs = walk.reachable_ids.len();
+        let mut blanket_types: Set<TypeId> = Set::new();
+        for td in &module.types {
+            if !walk.keep_types.contains(&td.id) {
+                continue;
+            }
+            for row in &td.blanket_implementations {
+                if blanket_row_is_live(row, &walk.reachable_ids) {
+                    collect_protocol_impl_type_ids(row, &mut blanket_types);
+                }
+            }
+        }
+        for tid in blanket_types {
+            walk.mark_type_live(tid);
+        }
+        if walk.keep_types.len() == before_types {
+            break;
+        }
+        if !walk.drain_queue() {
+            if trace {
+                eprintln!("[cache_prune] bail: dynamic reflection or eval reachable via live blanket impl");
+            }
+            return None;
+        }
+        if walk.keep_types.len() == before_types && walk.reachable_ids.len() == before_funcs {
+            break;
+        }
+    }
+
     // Expand lifecycle roots once. The final type pass below requires every
     // retained hook to have been covered by this execution graph.
     let mut hook_roots: Vec<u32> = Vec::new();
@@ -336,8 +371,8 @@ fn project(
     // Retain types named in kept `source_signature`s via `NominalPureOutputs`
     // (pure alias/sum storage lookup during `callable_identity::validate_module`).
     collect_pure_signature_types(module, &keep_funcs, &mut keep_types);
-    if keep_types.len() != closed_type_count {
-        close_type_descriptors(module, &mut keep_types);
+    if keep_types.len() != closed_type_count || keep_funcs.len() != reachable_ids.len() {
+        close_type_descriptors(module, &mut keep_types, &keep_funcs);
     }
     // Only count the reflection/type scan, excluding reachability, relocation
     // and validation of the new image.
@@ -681,11 +716,7 @@ fn project(
             }
             *slot = Some(remap_slot_opt(id)?);
         }
-        for row in cloned
-            .protocols
-            .iter_mut()
-            .chain(&mut cloned.blanket_implementations)
-        {
+        for row in &mut cloned.protocols {
             row.remap_strings(|sid| str_compactor.map_strict(sid).ok_or(()))
                 .ok()?;
             for slot in &mut row.methods {
@@ -695,6 +726,22 @@ fn project(
                 *slot = remap_slot_opt(*slot).unwrap_or(u32::MAX);
             }
         }
+        let mut kept_blankets: List<crate::types::ProtocolImpl> = List::new();
+        for mut row in std::mem::take(&mut cloned.blanket_implementations) {
+            if !blanket_row_is_live(&row, &keep_funcs) {
+                continue;
+            }
+            row.remap_strings(|sid| str_compactor.map_strict(sid).ok_or(()))
+                .ok()?;
+            for slot in &mut row.methods {
+                if *slot == u32::MAX {
+                    continue;
+                }
+                *slot = remap_slot_opt(*slot).unwrap_or(u32::MAX);
+            }
+            kept_blankets.push(row);
+        }
+        cloned.blanket_implementations = kept_blankets;
         new_types.push(cloned);
     }
 
@@ -1437,7 +1484,7 @@ impl<'a> ClosedWorldWalk<'a> {
             if let Some(&pos) = self.type_by_id.get(&tid) {
                 let td = &self.module.types[pos];
                 let mut discovered: Set<TypeId> = Set::new();
-                collect_type_desc_type_ids(td, &mut discovered);
+                collect_type_desc_type_ids(td, &mut discovered, |row| row.methods.is_empty());
                 for next in discovered {
                     self.mark_type_live(next);
                 }
@@ -2152,7 +2199,11 @@ fn collect_pure_signature_types(
     }
 }
 
-fn close_type_descriptors(module: &VbcModule, keep_types: &mut Set<TypeId>) {
+fn close_type_descriptors(
+    module: &VbcModule,
+    keep_types: &mut Set<TypeId>,
+    keep_funcs: &Set<u32>,
+) {
     let mut by_id: Map<TypeId, usize> = Map::with_capacity(module.types.len());
     for (idx, td) in module.types.iter().enumerate() {
         by_id.entry(td.id).or_insert(idx);
@@ -2164,11 +2215,35 @@ fn close_type_descriptors(module: &VbcModule, keep_types: &mut Set<TypeId>) {
         };
         let td = &module.types[pos];
         let mut discovered: Set<TypeId> = Set::new();
-        collect_type_desc_type_ids(td, &mut discovered);
+        collect_type_desc_type_ids(td, &mut discovered, |row| {
+            blanket_row_is_live(row, keep_funcs)
+        });
         for next in discovered {
             if keep_types.insert(next) {
                 work.push(next);
             }
+        }
+    }
+}
+
+fn blanket_row_is_live(row: &crate::types::ProtocolImpl, live_funcs: &Set<u32>) -> bool {
+    row.methods.is_empty()
+        || row.methods.iter().any(|&slot| {
+            slot != u32::MAX
+                && (live_funcs.contains(&slot)
+                    || crate::stub_ranges::is_stub_id(slot)
+                    || crate::stub_ranges::is_xmod_name_reference(slot))
+        })
+}
+
+fn collect_protocol_impl_type_ids(row: &crate::types::ProtocolImpl, out: &mut Set<TypeId>) {
+    out.insert(TypeId(row.protocol.0));
+    for (_, assoc) in &row.associated_types {
+        collect_type_ref_ids(assoc, out);
+    }
+    if let Some(app) = &row.application {
+        for arg in &app.arguments {
+            collect_type_ref_ids(arg, out);
         }
     }
 }
@@ -2238,7 +2313,11 @@ fn collect_func_desc_type_ids(
     }
 }
 
-fn collect_type_desc_type_ids(td: &TypeDescriptor, out: &mut Set<TypeId>) {
+fn collect_type_desc_type_ids(
+    td: &TypeDescriptor,
+    out: &mut Set<TypeId>,
+    include_blanket: impl Fn(&crate::types::ProtocolImpl) -> bool,
+) {
     for tp in &td.type_params {
         for b in &tp.bounds {
             out.insert(TypeId(b.0));
@@ -2267,15 +2346,12 @@ fn collect_type_desc_type_ids(td: &TypeDescriptor, out: &mut Set<TypeId>) {
     if let Some(alias) = &td.alias_target {
         collect_type_ref_ids(alias, out);
     }
-    for row in td.protocols.iter().chain(&td.blanket_implementations) {
-        out.insert(TypeId(row.protocol.0));
-        for (_, assoc) in &row.associated_types {
-            collect_type_ref_ids(assoc, out);
-        }
-        if let Some(app) = &row.application {
-            for arg in &app.arguments {
-                collect_type_ref_ids(arg, out);
-            }
+    for row in &td.protocols {
+        collect_protocol_impl_type_ids(row, out);
+    }
+    for row in &td.blanket_implementations {
+        if include_blanket(row) {
+            collect_protocol_impl_type_ids(row, out);
         }
     }
 }

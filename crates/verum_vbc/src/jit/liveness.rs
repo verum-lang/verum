@@ -64,12 +64,20 @@ impl Flow {
         }
     }
 
+    /// Schedule `idx` for re-propagation after externally growing `live[idx]`.
+    pub(super) fn enqueue(&mut self, idx: usize) {
+        if self.rows[idx].pending == IDLE {
+            self.rows[idx].pending = self.pending;
+            self.pending = idx as u16;
+        }
+    }
+
     /// Seed live-in with local reads before solving. For p -> i, merge
     /// live[i] minus the successful definition of p into live[p]. A read of
     /// the destination by p itself is never killed. Self edges cannot add
     /// demand. At most one pending copy of any row can exist, and a revisit
     /// requires a new bit, so there are at most rows * registers revisits.
-    pub(super) fn solve(mut self, mut merge: impl FnMut(usize, usize, Option<u16>) -> bool) {
+    pub(super) fn solve(&mut self, mut merge: impl FnMut(usize, usize, Option<u16>) -> bool) {
         while self.pending != END {
             let i = usize::from(self.pending);
             let row = self.rows[i];

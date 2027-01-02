@@ -162,6 +162,7 @@ fn uhm_sigma_and_from_cholesky_verify_emit_cross_arch_and_run_natively_with_zero
                 fast_entry_ptr: None,
                 callee_func_id: cid,
                 callee_is_bridged_tagged: false,
+                callee_is_bridged_ref_owner: false,
                 callee_reg_count: desc.register_count,
                 callee_return_kind: verum_vbc::jit::verify::ScalarSlotKind::Float,
                 callee_has_backedge: false,
@@ -276,9 +277,10 @@ fn uhm_sigma_and_from_cholesky_verify_emit_cross_arch_and_run_natively_with_zero
         "expected both Density7.from_cholesky and Density7.sigma to execute natively every iteration, got {:?}",
         cache.live_frame_exits()
     );
-    assert!(
-        cache.runtime_bridge_stats().relocations >= (n_small as u64) * 8,
-        "expected 2 slab grows per 49-element LocalOwned array (8/iter), got {:?}",
+    assert_eq!(
+        cache.runtime_bridge_stats().relocations,
+        0,
+        "statically sized [0.0; 49] arrays must pre-allocate capacity_hint=49 with zero slab grows, got {:?}",
         cache.runtime_bridge_stats()
     );
     assert_eq!(cache.runtime_bridge_stats().errors, 0);
@@ -454,6 +456,149 @@ public fn exercise_nan(x: Float) -> Float {
         .as_f64();
     assert_eq!(n_jit.to_bits(), n_t0.to_bits(), "NaN push slow-path must match Tier-0");
 
+    // 2b. Unhinted (`capacity_hint = 0`) LocalOwned array exercises `jit_rt_list_push_grow`
+    //     + pinned-view reload (`16 -> 32 -> 64`, 2 slab relocations) with zero leaks.
+    {
+        use verum_vbc::bytecode::encode_instructions_with_fixup;
+        use verum_vbc::instruction::{BinaryIntOp, CompareOp, Instruction as I, Reg, UnaryIntOp};
+        use verum_vbc::module::{FunctionDescriptor, FunctionId, ParamDescriptor, VbcModule};
+        use verum_vbc::types::{TypeId, TypeRef};
+
+        let mut grow_mod = VbcModule::new("unhinted_grow".into());
+        let mut f = FunctionDescriptor::new(grow_mod.intern_string("grow_sum"));
+        f.id = FunctionId(0);
+        f.register_count = 8;
+        f.return_type = TypeRef::Array {
+            element: Box::new(TypeRef::Concrete(TypeId::INT)),
+            length: 1,
+        };
+        f.params.push(ParamDescriptor {
+            name: grow_mod.intern_string("n"),
+            type_ref: TypeRef::Concrete(TypeId::INT),
+            ..Default::default()
+        });
+        // r0 = n, r1 = temp list (capacity_hint=0 -> grows 16->32->64), r2 = i,
+        // r3 = cond, r4 = val, r5 = sum, r6 = elem, r7 = returned [Int; 1]
+        let instrs = [
+            I::NewList { dst: Reg(1), capacity_hint: 0 },
+            I::LoadI { dst: Reg(2), value: 0 },
+            I::CmpI { op: CompareOp::Lt, dst: Reg(3), a: Reg(2), b: Reg(0) },
+            I::JmpNot { cond: Reg(3), offset: 6 },
+            I::LoadI { dst: Reg(4), value: 3 },
+            I::BinaryI { op: BinaryIntOp::Mul, dst: Reg(4), a: Reg(2), b: Reg(4) },
+            I::ListPush { list: Reg(1), val: Reg(4) },
+            I::UnaryI { op: UnaryIntOp::Inc, dst: Reg(2), src: Reg(2) },
+            I::Jmp { offset: -6 },
+            I::LoadI { dst: Reg(5), value: 0 },
+            I::LoadI { dst: Reg(2), value: 0 },
+            I::CmpI { op: CompareOp::Lt, dst: Reg(3), a: Reg(2), b: Reg(0) },
+            I::JmpNot { cond: Reg(3), offset: 5 },
+            I::GetE { dst: Reg(6), arr: Reg(1), idx: Reg(2) },
+            I::BinaryI { op: BinaryIntOp::Add, dst: Reg(5), a: Reg(5), b: Reg(6) },
+            I::UnaryI { op: UnaryIntOp::Inc, dst: Reg(2), src: Reg(2) },
+            I::Jmp { offset: -5 },
+            I::DropTyped {
+                src: Reg(1),
+                type_ref: TypeRef::Array {
+                    element: Box::new(TypeRef::Concrete(TypeId::INT)),
+                    length: 49,
+                },
+            },
+            I::NewList { dst: Reg(7), capacity_hint: 1 },
+            I::ListPush { list: Reg(7), val: Reg(5) },
+            I::Ret { value: Reg(7) },
+        ];
+        f.bytecode_offset = 0;
+        f.bytecode_length = encode_instructions_with_fixup(&instrs, &mut grow_mod.bytecode) as u32;
+        grow_mod.add_function(f);
+
+        // FunctionId(1): caller `driver(n) -> Int` calling `grow_sum(n)` and reading slot 0.
+        let mut drv = FunctionDescriptor::new(grow_mod.intern_string("driver"));
+        drv.id = FunctionId(1);
+        drv.register_count = 4;
+        drv.return_type = TypeRef::Concrete(TypeId::INT);
+        drv.params.push(ParamDescriptor {
+            name: grow_mod.intern_string("n"),
+            type_ref: TypeRef::Concrete(TypeId::INT),
+            ..Default::default()
+        });
+        let drv_instrs = [
+            I::Call {
+                dst: Reg(1),
+                func_id: 0,
+                args: verum_vbc::instruction::RegRange::new(Reg(0), 1),
+            },
+            I::LoadI { dst: Reg(2), value: 0 },
+            I::GetE { dst: Reg(3), arr: Reg(1), idx: Reg(2) },
+            I::DropTyped {
+                src: Reg(1),
+                type_ref: TypeRef::Array {
+                    element: Box::new(TypeRef::Concrete(TypeId::INT)),
+                    length: 1,
+                },
+            },
+            I::Ret { value: Reg(3) },
+        ];
+        drv.bytecode_offset = grow_mod.bytecode.len() as u32;
+        drv.bytecode_length =
+            encode_instructions_with_fixup(&drv_instrs, &mut grow_mod.bytecode) as u32;
+        grow_mod.add_function(drv);
+        grow_mod.header.function_table_count = 2;
+        grow_mod.typed_facts = TypedExecutionFacts::derive_for_module(&grow_mod);
+
+        let grow_region = verify_scalar_region_with_callees(
+            &grow_mod,
+            FunctionId(0),
+            &grow_mod.typed_facts,
+            false,
+            &mut |_| CalleeResolution::Unavailable,
+        )
+        .expect("grow_sum must verify");
+        assert!(!emit_aarch64(&grow_region).unwrap().code.is_empty());
+        assert!(!emit_region_for_abi(&grow_region, false, X86CallingConv::SysV).code.is_empty());
+        assert!(!emit_region_for_abi(&grow_region, false, X86CallingConv::Win64).code.is_empty());
+
+        let grow_bytes = serialize_interpreter_cache(&mut grow_mod).expect("serialize grow_sum");
+        let make_grow_vm = |policy: JitPolicy| {
+            let mut img = InterpreterImage::decode_cache(&grow_bytes).expect("decode grow_sum");
+            img.prepare_dispatch();
+            let mut cfg = InterpreterConfig::default();
+            cfg.jit_policy = policy;
+            cfg.max_instructions = 0;
+            cfg.timeout_ms = 0;
+            img.instantiate(cfg).expect("instantiate grow VM")
+        };
+        let mut g_t0 = make_grow_vm(JitPolicy::Disabled);
+        let mut g_jit = make_grow_vm(JitPolicy::AllowNative);
+        let expected = g_t0
+            .execute_function_with_args(FunctionId(1), &[Value::from_i64(49)])
+            .expect("t0 grow_sum")
+            .try_as_i64()
+            .unwrap();
+        let actual = g_jit
+            .execute_function_with_args(FunctionId(1), &[Value::from_i64(49)])
+            .expect("jit grow_sum")
+            .try_as_i64()
+            .unwrap();
+        assert_eq!(actual, expected, "unhinted ListPush grow + pinned-view reload parity");
+        assert_eq!(
+            g_jit.state.baseline_jit().unwrap().runtime_bridge_stats().relocations,
+            2,
+            "49 pushes from capacity_hint=0 (16->32->64) must exercise 2 slab relocations"
+        );
+        assert_eq!(
+            g_jit.state.heap.object_count(),
+            2,
+            "temporary 49-element LocalOwned array must free cleanly on DropTyped (leaving only returned [Int; 1])"
+        );
+        assert!(
+            g_jit.state.heap.object_count() <= g_t0.state.heap.object_count(),
+            "native grow_sum must not leak beyond Tier-0: jit={} t0={}",
+            g_jit.state.heap.object_count(),
+            g_t0.state.heap.object_count()
+        );
+    }
+
     // 3. Negative control: tight `max_allocation_bytes` rejects `CloneTyped([Int; 24])`
     //    via Tier-0 fallback with identical error message.
     let run_copy_limit = |policy: JitPolicy| {
@@ -508,4 +653,404 @@ public fn exercise_nan(x: Float) -> Float {
     let m_jit = run_budget_stop(JitPolicy::AllowNative);
     assert!(matches!(m_t0, InterpreterError::InstructionLimitExceeded { .. }));
     assert!(matches!(m_jit, InterpreterError::InstructionLimitExceeded { .. }));
+}
+
+#[test]
+fn uhm_outer_loop_osr_runs_natively_with_cold_branch_zero_leaks_and_negative_controls() {
+    let source = r#"
+module uhm_outer_osr;
+
+type Density7 is {
+    re: [Float; 49],
+    im: [Float; 49],
+};
+
+fn clampf(x: Float, lo: Float, hi: Float) -> Float {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+fn softplus_approx(x: Float) -> Float {
+    let y = 1.0 + x * 0.25;
+    if y < 0.05 { 0.05 } else { y * y }
+}
+
+implement Density7 {
+    fn from_cholesky(params: &[Float; 49]) -> Density7 {
+        let mut l_re = [0.0; 49];
+        let mut l_im = [0.0; 49];
+        for i in 0..7 {
+            l_re[i * 7 + i] = softplus_approx(params[i]);
+        }
+        let mut idx = 7;
+        for i in 1..7 {
+            for j in 0..i {
+                l_re[i * 7 + j] = params[idx];
+                l_im[i * 7 + j] = params[idx + 21];
+                idx = idx + 1;
+            }
+        }
+        let mut g_re = [0.0; 49];
+        let mut g_im = [0.0; 49];
+        for i in 0..7 {
+            for j in 0..7 {
+                let mut sr = 0.0;
+                let mut si = 0.0;
+                for k in 0..7 {
+                    let ar = l_re[i * 7 + k];
+                    let ai = l_im[i * 7 + k];
+                    let br = l_re[j * 7 + k];
+                    let bi = l_im[j * 7 + k];
+                    sr = sr + ar * br + ai * bi;
+                    si = si + ai * br - ar * bi;
+                }
+                g_re[i * 7 + j] = sr;
+                g_im[i * 7 + j] = si;
+            }
+        }
+        let mut tr = 0.0;
+        for i in 0..7 {
+            tr = tr + g_re[i * 7 + i];
+        }
+        let inv = 1.0 / tr;
+        for x in 0..49 {
+            g_re[x] = g_re[x] * inv;
+            g_im[x] = g_im[x] * inv;
+        }
+        Density7 { re: g_re, im: g_im }
+    }
+
+    fn purity(&self) -> Float {
+        let mut p = 0.0;
+        for x in 0..49 {
+            p = p + self.re[x] * self.re[x] + self.im[x] * self.im[x];
+        }
+        p
+    }
+
+    fn trace(&self) -> Float {
+        let mut t = 0.0;
+        for i in 0..7 {
+            t = t + self.re[i * 7 + i];
+        }
+        t
+    }
+
+    fn is_hermitian(&self) -> Bool {
+        for i in 0..7 {
+            for j in 0..7 {
+                if (self.re[i * 7 + j] - self.re[j * 7 + i]).abs() > 1e-9 {
+                    return false;
+                }
+                if (self.im[i * 7 + j] + self.im[j * 7 + i]).abs() > 1e-9 {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn sigma(&self) -> [Float; 7] {
+        let mut s = [0.0; 7];
+        for k in 0..7 {
+            s[k] = clampf(1.0 - 7.0 * self.re[k * 7 + k], 0.0, 1.0);
+        }
+        s
+    }
+
+    fn copy(&self) -> Density7 {
+        let mut re = [0.0; 49];
+        let mut im = [0.0; 49];
+        for x in 0..49 {
+            re[x] = self.re[x];
+            im[x] = self.im[x];
+        }
+        Density7 { re: re, im: im }
+    }
+}
+
+public fn run_uhm_outer(n_states: Int, cold_cutoff: Int) -> Float {
+    let mut rng_state = 20260710;
+    let mut sum_p = 0.0;
+    let mut sum_sig = 0.0;
+    let mut fails = 0;
+
+    for t in 0..n_states {
+        let mut params = [0.0; 49];
+        for x in 0..49 {
+            rng_state = (1103515245 * rng_state + 12345) % 2147483648;
+            params[x] = (rng_state as Float) / 2147483648.0 * 2.0 - 1.0;
+        }
+        let rho = Density7.from_cholesky(&params);
+        let p = rho.purity();
+        let s = rho.sigma();
+
+        if (rho.trace() - 1.0).abs() > 1e-9 {
+            fails = fails + 1;
+        }
+        if !rho.is_hermitian() {
+            fails = fails + 1;
+        }
+        for k in 0..7 {
+            if s[k] < -1e-12 || s[k] > 1.0 + 1e-12 {
+                fails = fails + 1;
+            }
+        }
+
+        if t < cold_cutoff {
+            let cyc = rho.copy();
+            sum_p = sum_p + cyc.purity() * 0.001;
+        }
+
+        sum_p = sum_p + p;
+        for k in 0..7 {
+            sum_sig = sum_sig + s[k];
+        }
+    }
+    if fails != 0 {
+        -1.0
+    } else {
+        sum_p + sum_sig
+    }
+}
+"#;
+
+    let mut module = compile("uhm_outer_osr", source).expect("compile uhm_outer_osr");
+    module.typed_facts = TypedExecutionFacts::derive_for_module(&module);
+    let driver_id = find_fn(&module, "run_uhm_outer");
+
+    // Cross-architecture verification: verify the outer OSR loop region and ensure
+    // AArch64, x86-64 SysV, and x86-64 Win64 backends all emit machine code cleanly.
+    {
+        let clamp_id = find_fn(&module, "clampf");
+        let soft_id = find_fn(&module, "softplus_approx");
+        let resolve_clamp = |cid: FunctionId| {
+            if cid == clamp_id || cid == soft_id {
+                let desc = module.get_function(cid).unwrap();
+                CalleeResolution::Native(verum_vbc::jit::verify::VerifiedNativeCall {
+                    entry_ptr: 0x1000,
+                    fast_entry_ptr: None,
+                    callee_func_id: cid,
+                    callee_is_bridged_tagged: false,
+                    callee_is_bridged_ref_owner: false,
+                    callee_reg_count: desc.register_count,
+                    callee_return_kind: verum_vbc::jit::verify::ScalarSlotKind::Float,
+                    callee_has_backedge: false,
+                    callee_max_segment_steps: 16,
+                    callee_view_params: [None; verum_vbc::jit::verify::MAX_JIT_VIEWS],
+                    callee_view_count: 0,
+                })
+            } else {
+                CalleeResolution::Unavailable
+            }
+        };
+        let mut callee_regions = verum_common::Map::new();
+        for name in ["from_cholesky", "purity", "trace", "is_hermitian", "sigma"] {
+            let cid = find_fn(&module, name);
+            let reg = verify_scalar_region_with_callees(
+                &module,
+                cid,
+                &module.typed_facts,
+                false,
+                &mut |sub| resolve_clamp(sub),
+            )
+            .unwrap_or_else(|e| panic!("expected callee {name} to verify natively: {e:?}"));
+            callee_regions.insert(cid, reg);
+        }
+        let regions = verum_vbc::jit::verify::verify_osr_loop_regions_with_callees(
+            &module,
+            driver_id,
+            &module.typed_facts,
+            &mut |cid| {
+                if let Some(reg) = callee_regions.get(&cid) {
+                    let mut view_arr = [None; verum_vbc::jit::verify::MAX_JIT_VIEWS];
+                    for (i, vp) in reg.view_params.iter().enumerate() {
+                        if i < view_arr.len() {
+                            view_arr[i] = Some(*vp);
+                        }
+                    }
+                    let ret_kind = if reg.returns_tagged_value {
+                        match module.functions[cid.0 as usize].return_type {
+                            verum_vbc::types::TypeRef::Concrete(tid)
+                                if tid.0 >= verum_vbc::types::TypeId::FIRST_USER =>
+                            {
+                                let fc = module
+                                    .get_type(tid)
+                                    .map(|td| td.fields.len() as u16)
+                                    .unwrap_or(0);
+                                verum_vbc::jit::verify::ScalarSlotKind::OwnedRecord {
+                                    type_id: tid,
+                                    field_count: fc,
+                                }
+                            }
+                            _ => verum_vbc::jit::verify::ScalarSlotKind::ArrayView {
+                                view_idx: 0,
+                                param_idx: verum_vbc::jit::verify::LOCAL_OWNED_VIEW_PARAM,
+                                source_field: None,
+                                elem: verum_vbc::jit::verify::ArrayElemKind::Float,
+                                writable: true,
+                            },
+                        }
+                    } else {
+                        match reg.return_rep {
+                            verum_vbc::typed_facts::ValueRep::UnboxedF64 => {
+                                verum_vbc::jit::verify::ScalarSlotKind::Float
+                            }
+                            verum_vbc::typed_facts::ValueRep::UnboxedBool => {
+                                verum_vbc::jit::verify::ScalarSlotKind::Bool
+                            }
+                            _ => verum_vbc::jit::verify::ScalarSlotKind::Int,
+                        }
+                    };
+                    return CalleeResolution::Native(verum_vbc::jit::verify::VerifiedNativeCall {
+                        entry_ptr: 0x2000,
+                        fast_entry_ptr: None,
+                        callee_func_id: cid,
+                        callee_is_bridged_tagged: false,
+                        callee_is_bridged_ref_owner: true,
+                        callee_reg_count: reg.frame_reg_count,
+                        callee_return_kind: ret_kind,
+                        callee_has_backedge: reg.has_backedge,
+                        callee_max_segment_steps: 64,
+                        callee_view_params: view_arr,
+                        callee_view_count: reg.view_params.len() as u8,
+                    });
+                }
+                CalleeResolution::Unavailable
+            },
+        );
+        let outer = regions
+            .iter()
+            .find(|r| r.region.instructions.iter().any(|it| it.ref_call.is_some()))
+            .expect("expected outer OSR loop with VerifiedRefCall sites");
+        let a64 = emit_aarch64(&outer.region).expect("aarch64 emit for outer OSR loop");
+        let sysv = emit_region_for_abi(&outer.region, false, X86CallingConv::SysV);
+        let win64 = emit_region_for_abi(&outer.region, false, X86CallingConv::Win64);
+        assert!(!a64.code.is_empty());
+        assert!(!sysv.code.is_empty());
+        assert!(!win64.code.is_empty());
+    }
+
+    if !host_supports_native_jit() {
+        return;
+    }
+
+    let bytes = serialize_interpreter_cache(&mut module).expect("serialize VEX1");
+    let make_vm = |policy: JitPolicy, max_insns: u64| {
+        let mut img = InterpreterImage::decode_cache(&bytes).expect("decode VEX1");
+        img.prepare_dispatch();
+        let mut cfg = InterpreterConfig::default();
+        cfg.jit_policy = policy;
+        cfg.max_instructions = max_insns;
+        cfg.timeout_ms = 0;
+        img.instantiate(cfg).expect("instantiate VM")
+    };
+
+    // 1. Hot-only run (cold_cutoff = 0): outer loop executes 100% natively in OSR
+    //    with zero deopts, bit-for-bit parity, and flat bounded heap across 32 vs 256 states.
+    let mut t0_small = make_vm(JitPolicy::Disabled, 0);
+    let mut jit_small = make_vm(JitPolicy::AllowNative, 0);
+    let v_t0 = t0_small
+        .execute_function_with_args(driver_id, &[Value::from_i64(32), Value::from_i64(0)])
+        .expect("t0 hot 32")
+        .as_f64();
+    let v_jit = jit_small
+        .execute_function_with_args(driver_id, &[Value::from_i64(32), Value::from_i64(0)])
+        .expect("jit hot 32")
+        .as_f64();
+    assert_eq!(v_jit.to_bits(), v_t0.to_bits(), "outer OSR hot parity");
+    let cache = jit_small.state.baseline_jit().expect("jit cache");
+    assert_eq!(
+        cache.live_frame_exits().deoptimized,
+        0,
+        "expected 0 deopts on hot-only outer OSR loop, got {:?}",
+        cache.live_frame_exits()
+    );
+    assert_eq!(
+        cache.live_frame_exits().returned,
+        1,
+        "expected outer loop OSR to execute all 32 states in ONE native exit, got {:?}",
+        cache.live_frame_exits()
+    );
+    assert!(
+        cache.runtime_bridge_stats().native_continuations >= 32 * 5,
+        "expected native bridged ref-owner calls inside outer OSR, got {:?}",
+        cache.runtime_bridge_stats()
+    );
+    assert_eq!(cache.runtime_bridge_stats().errors, 0);
+
+    // Bounded heap: 32 vs 256 iterations stay flat (zero per-iteration leak!).
+    let mut jit_big = make_vm(JitPolicy::AllowNative, 0);
+    let v_big = jit_big
+        .execute_function_with_args(driver_id, &[Value::from_i64(256), Value::from_i64(0)])
+        .expect("jit hot 256")
+        .as_f64();
+    let mut t0_big = make_vm(JitPolicy::Disabled, 0);
+    let v_big_t0 = t0_big
+        .execute_function_with_args(driver_id, &[Value::from_i64(256), Value::from_i64(0)])
+        .expect("t0 hot 256")
+        .as_f64();
+    assert_eq!(v_big.to_bits(), v_big_t0.to_bits());
+    assert_eq!(
+        jit_big.state.heap.object_count(),
+        jit_small.state.heap.object_count(),
+        "outer OSR loop must reclaim params/rho/sigma deterministically every iteration (32={}, 256={})",
+        jit_small.state.heap.object_count(),
+        jit_big.state.heap.object_count()
+    );
+
+    // Repeated calls without VM reset must not grow heap or CBGR tables.
+    let base_objs = jit_small.state.heap.object_count();
+    let base_bytes = jit_small.state.heap.allocated();
+    for iter in 0..4 {
+        let out = jit_small
+            .execute_function_with_args(driver_id, &[Value::from_i64(32), Value::from_i64(0)])
+            .expect("repeat hot outer OSR")
+            .as_f64();
+        assert_eq!(out.to_bits(), v_t0.to_bits());
+        assert_eq!(
+            (jit_small.state.heap.object_count(), jit_small.state.heap.allocated()),
+            (base_objs, base_bytes),
+            "iter={iter}: repeated outer OSR leaked heap storage"
+        );
+        assert_eq!(jit_small.state.cbgr_allocations.len(), 0);
+    }
+
+    // 2. Cold branch deopt (`cold_cutoff = 5` out of 40): first 5 iterations deopt
+    //    cleanly into Tier-0 for `rho.copy()`, remaining 35 stay 100% native!
+    let mut t0_cold = make_vm(JitPolicy::Disabled, 0);
+    let mut jit_cold = make_vm(JitPolicy::AllowNative, 0);
+    let c_t0 = t0_cold
+        .execute_function_with_args(driver_id, &[Value::from_i64(40), Value::from_i64(5)])
+        .expect("t0 cold 40")
+        .as_f64();
+    let c_jit = jit_cold
+        .execute_function_with_args(driver_id, &[Value::from_i64(40), Value::from_i64(5)])
+        .expect("jit cold 40")
+        .as_f64();
+    assert_eq!(c_jit.to_bits(), c_t0.to_bits(), "outer OSR with cold deopt parity");
+
+    // 3. Negative controls: cancel_flag, max_work = 0, and tight max_instructions.
+    let mut vm_cancel = make_vm(JitPolicy::AllowNative, 0);
+    vm_cancel.state.config.cancel_flag = Some(Arc::new(AtomicBool::new(true)));
+    assert!(matches!(
+        vm_cancel.execute_function_with_args(driver_id, &[Value::from_i64(10), Value::from_i64(0)]),
+        Err(InterpreterError::InstructionLimitExceeded { .. })
+    ));
+
+    let run_zero_work = |policy: JitPolicy| {
+        let mut vm = make_vm(policy, 0);
+        vm.state.config.typed_copy_limits.max_work = 0;
+        vm.execute_function_with_args(driver_id, &[Value::from_i64(10), Value::from_i64(0)])
+            .expect_err("expected zero-work error")
+    };
+    assert_eq!(
+        format!("{}", run_zero_work(JitPolicy::AllowNative)),
+        format!("{}", run_zero_work(JitPolicy::Disabled))
+    );
+
+    let mut vm_metered = make_vm(JitPolicy::AllowNative, 500);
+    assert!(matches!(
+        vm_metered.execute_function_with_args(driver_id, &[Value::from_i64(10), Value::from_i64(0)]),
+        Err(InterpreterError::InstructionLimitExceeded { .. })
+    ));
 }

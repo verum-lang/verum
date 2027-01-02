@@ -86,10 +86,16 @@ impl Default for LocalListProvenance {
 /// (matches `transient::MAX_RECORD_FIELDS`).
 const MAX_LOCAL_RECORD_FIELDS: usize = 8;
 
-/// Provenance of a locally constructed concrete record created by `jit_rt_new_record`
-/// inside a whole-function native JIT window (for `Locals::transferred` handoff).
+/// Maximum simultaneously live locally owned records tracked inside one
+/// native window (for `jit_rt_call_native_ref_owner` and `jit_rt_drop_owned_record`).
+const MAX_LOCAL_RECORDS: usize = 4;
+
+/// Provenance of a locally constructed or returned concrete record tracked
+/// inside a native JIT window (for `Locals::transferred` handoff, O(1)
+/// borrowed-record view construction, and deterministic `DropTyped` reclamation).
 #[derive(Clone, Copy)]
 pub(crate) struct LocalRecordProvenance {
+    pub type_id: TypeId,
     pub record_ptr: *mut u8,
     pub field_count: usize,
     pub fields: [Option<(*mut u8, *mut u8, usize)>; MAX_LOCAL_RECORD_FIELDS],
@@ -97,8 +103,9 @@ pub(crate) struct LocalRecordProvenance {
 
 impl LocalRecordProvenance {
     #[inline]
-    fn new(record_ptr: *mut u8, field_count: usize) -> Self {
+    fn new(type_id: TypeId, record_ptr: *mut u8, field_count: usize) -> Self {
         Self {
+            type_id,
             record_ptr,
             field_count,
             fields: [None; MAX_LOCAL_RECORD_FIELDS],
@@ -297,8 +304,9 @@ pub(crate) struct JitRuntimeContext {
     pub pending_error_opcode: u8,
     pub stats: RuntimeBridgeStats,
     pub local_list_meta: [LocalListProvenance; super::verify::MAX_JIT_VIEWS],
-    pub local_record_meta: Option<LocalRecordProvenance>,
+    pub local_records: [Option<LocalRecordProvenance>; MAX_LOCAL_RECORDS],
     pub last_cloned_array: Option<(*mut u8, *mut u8, usize)>,
+    pub map_probe_hint: map_probe::MapProbeHint,
 }
 
 pub(crate) const CTX_OFF_SLOT0_BITS: usize = std::mem::offset_of!(JitRuntimeContext, text_cache);
@@ -405,9 +413,56 @@ impl JitRuntimeContext {
             pending_error_opcode: 0,
             stats: RuntimeBridgeStats::default(),
             local_list_meta: [LocalListProvenance::default(); super::verify::MAX_JIT_VIEWS],
-            local_record_meta: None,
+            local_records: [None; MAX_LOCAL_RECORDS],
             last_cloned_array: None,
+            map_probe_hint: map_probe::MapProbeHint::default(),
         }
+    }
+
+    #[inline]
+    pub(crate) fn push_local_record(&mut self, rec: LocalRecordProvenance) {
+        for slot in &mut self.local_records {
+            if slot.is_none() {
+                *slot = Some(rec);
+                return;
+            }
+        }
+        // Bounded FIFO rotation if all 4 slots are occupied.
+        self.local_records.rotate_left(1);
+        self.local_records[MAX_LOCAL_RECORDS - 1] = Some(rec);
+    }
+
+    #[inline]
+    pub(crate) fn find_local_record(&self, addr: usize) -> Option<&LocalRecordProvenance> {
+        self.local_records
+            .iter()
+            .flatten()
+            .find(|r| !r.record_ptr.is_null() && r.record_ptr.addr() == addr)
+    }
+
+    #[inline]
+    pub(crate) fn find_local_record_mut(
+        &mut self,
+        addr: usize,
+    ) -> Option<&mut LocalRecordProvenance> {
+        self.local_records
+            .iter_mut()
+            .flatten()
+            .find(|r| !r.record_ptr.is_null() && r.record_ptr.addr() == addr)
+    }
+
+    #[inline]
+    pub(crate) fn take_local_record(&mut self, addr: usize) -> Option<LocalRecordProvenance> {
+        for slot in &mut self.local_records {
+            if let Some(rec) = *slot
+                && !rec.record_ptr.is_null()
+                && rec.record_ptr.addr() == addr
+            {
+                *slot = None;
+                return Some(rec);
+            }
+        }
+        None
     }
 
     /// Hand off a freshly constructed local record or local fixed scalar array
@@ -422,10 +477,7 @@ impl JitRuntimeContext {
             return;
         }
         let result_addr = result.as_ptr::<u8>().addr();
-        if let Some(rec) = self.local_record_meta
-            && !rec.record_ptr.is_null()
-            && rec.record_ptr.addr() == result_addr
-        {
+        if let Some(&rec) = self.find_local_record(result_addr) {
             if let Some(record_obj) = state
                 .heap
                 .get_object(rec.record_ptr.wrapping_add(OBJECT_HEADER_SIZE))
@@ -1426,6 +1478,7 @@ pub(crate) unsafe extern "C" fn jit_rt_direct_method(
                         Value::from_bits(arg0_raw as u64),
                         value,
                         map_tid,
+                        Some(&mut ctx.map_probe_hint),
                     ) {
                         Ok(Some(freed)) => freed,
                         Ok(None) => {
@@ -1467,6 +1520,7 @@ pub(crate) unsafe extern "C" fn jit_rt_direct_method(
                         Value::from_bits(arg1_raw as u64),
                         default_raw,
                         map_tid,
+                        Some(&mut ctx.map_probe_hint),
                         |payload| super::unbox_slot_kind(payload, spec.val_kind),
                     ) {
                         Ok(Some(res)) => res,
@@ -2163,7 +2217,7 @@ pub(crate) unsafe extern "C" fn jit_rt_new_record(
     };
     state.record_allocation();
     let ptr = obj.as_ptr() as *mut u8;
-    ctx.local_record_meta = Some(LocalRecordProvenance::new(ptr, field_count));
+    ctx.push_local_record(LocalRecordProvenance::new(type_id, ptr, field_count));
     ctx.out_value = Value::from_ptr(ptr).to_bits() as i64;
     ctx.stats.runtime_calls = ctx.stats.runtime_calls.saturating_add(1);
     ctx.stats.native_continuations = ctx.stats.native_continuations.saturating_add(1);
@@ -2231,11 +2285,10 @@ pub(crate) unsafe extern "C" fn jit_rt_set_record_field(
     }
     if kind_tag == ELEM_KIND_TAGGED
         && value.is_regular_ptr()
-        && let Some(rec) = ctx.local_record_meta.as_mut()
-        && rec.record_ptr.addr() == obj_ptr.addr()
-        && field_idx < rec.fields.len()
         && let Some((owner_ptr, backing_ptr, len)) = ctx.last_cloned_array
         && owner_ptr.addr() == value.as_ptr::<u8>().addr()
+        && let Some(rec) = ctx.find_local_record_mut(obj_ptr.addr())
+        && field_idx < rec.fields.len()
     {
         rec.fields[field_idx] = Some((owner_ptr, backing_ptr, len));
         ctx.last_cloned_array = None;
@@ -2426,6 +2479,562 @@ pub(crate) unsafe extern "C" fn jit_rt_drop_scalar_list(
     ctx.stats.runtime_calls = ctx.stats.runtime_calls.saturating_add(1);
     ctx.stats.native_continuations = ctx.stats.native_continuations.saturating_add(1);
     BRIDGE_OK
+}
+
+/// Packs `(dst_reg, owner_view_idx, dst_view_idx, call_pc)` into one 64-bit
+/// register argument for `jit_rt_call_native_ref_owner` (Wave 5C-3C).
+#[inline]
+pub(crate) const fn pack_ref_call_meta(
+    dst_reg: u16,
+    owner_view_idx: u8,
+    dst_view_idx: u8,
+    call_pc: u32,
+) -> u64 {
+    (dst_reg as u64)
+        | ((owner_view_idx as u64) << 16)
+        | ((dst_view_idx as u64) << 24)
+        | ((call_pc as u64) << 32)
+}
+
+/// Pure-Rust runtime bridge trampoline for `DropTyped(ConcreteRecord)` on a
+/// frame-local `OwnedRecord` tracked in `ctx.local_records` (Wave 5C-3C).
+///
+/// Deterministically frees the owned record and any privately owned scalar
+/// array fields once all ownership, refcount, and projection guards pass, and
+/// retires `src_reg` to `Unit`. Any zero-budget refusal falls back to Tier-0.
+pub(crate) unsafe extern "C" fn jit_rt_drop_owned_record(
+    ctx_ptr: *mut JitRuntimeContext,
+    packed_meta: u64,
+    obj_raw: i64,
+    expected_type_id_raw: i64,
+) -> u32 {
+    use crate::interpreter::heap::OBJECT_HEADER_SIZE;
+
+    if ctx_ptr.is_null() {
+        return BRIDGE_DEOPT_AT_PC;
+    }
+    // SAFETY: `ctx_ptr` points to the live stack-allocated `JitRuntimeContext`.
+    let ctx = unsafe { &mut *ctx_ptr };
+    if ctx.state.is_null() {
+        ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+        return BRIDGE_DEOPT_AT_PC;
+    }
+    // SAFETY: `ctx.state` is exclusively borrowed for this native window.
+    let state = unsafe { &mut *ctx.state };
+    if !pre_effect_guard(ctx, state) || state.config.typed_copy_limits.max_work == 0 {
+        ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+        return BRIDGE_DEOPT_AT_PC;
+    }
+    let src_reg = ((packed_meta >> 8) & 0xFFFF) as u16;
+    let expected_type_id = TypeId(expected_type_id_raw as u32);
+    let val = Value::from_bits(obj_raw as u64);
+    if !val.is_unit()
+        && val.is_regular_ptr()
+        && let Some(rec) = ctx.take_local_record(val.as_ptr::<u8>().addr())
+        && rec.type_id == expected_type_id
+        && !state.heap.has_projections(rec.record_ptr.addr())
+        && let Some(record_obj) = state
+            .heap
+            .get_object(rec.record_ptr.wrapping_add(OBJECT_HEADER_SIZE))
+        && record_obj.type_id() == expected_type_id
+        && record_obj.header().refcount == 1
+    {
+        let mut field_objs: [Option<(crate::interpreter::heap::Object, crate::interpreter::heap::Object)>;
+            MAX_LOCAL_RECORD_FIELDS] = [const { None }; MAX_LOCAL_RECORD_FIELDS];
+        let mut all_fields_safe = true;
+        for (dst, entry) in field_objs
+            .iter_mut()
+            .zip(rec.fields.iter().take(rec.field_count))
+        {
+            if let Some((owner_ptr, backing_ptr, _)) = *entry {
+                if !state.heap.has_projections(owner_ptr.addr())
+                    && !state.heap.has_projections(backing_ptr.addr())
+                    && let Some(owner_obj) = state
+                        .heap
+                        .get_object(owner_ptr.wrapping_add(OBJECT_HEADER_SIZE))
+                    && let Some(backing_obj) = state
+                        .heap
+                        .get_object(backing_ptr.wrapping_add(OBJECT_HEADER_SIZE))
+                    && owner_obj.header().refcount == 1
+                    && backing_obj.issued_to_list(owner_obj.header(), &state.heap)
+                {
+                    *dst = Some((owner_obj, backing_obj));
+                } else {
+                    all_fields_safe = false;
+                    break;
+                }
+            }
+        }
+        if all_fields_safe {
+            for (owner_obj, backing_obj) in field_objs.into_iter().flatten() {
+                // SAFETY: each field `(owner_obj, backing_obj)` was constructed
+                // privately for `record_obj`, carries refcount 1 and zero
+                // projections, and `record_obj` itself is retired immediately below.
+                let _ = unsafe { state.heap.free(backing_obj) };
+                let _ = unsafe { state.heap.free(owner_obj) };
+            }
+            // SAFETY: `record_obj` belongs exclusively to this local owner with
+            // zero projections and `src_reg` is retired immediately below.
+            let _ = unsafe { state.heap.free(record_obj) };
+        }
+    }
+    cbgr::retire_register(&mut state.registers, ctx.reg_base, Reg(src_reg));
+    if !ctx.regs_ptr.is_null() && usize::from(src_reg) < ctx.regs_len {
+        // SAFETY: `src_reg < ctx.regs_len` inside the live native register window.
+        unsafe {
+            *ctx.regs_ptr.add(usize::from(src_reg)) = Value::unit().to_bits() as i64;
+        }
+    }
+    ctx.out_value = Value::unit().to_bits() as i64;
+    ctx.stats.runtime_calls = ctx.stats.runtime_calls.saturating_add(1);
+    ctx.stats.native_continuations = ctx.stats.native_continuations.saturating_add(1);
+    BRIDGE_OK
+}
+
+/// Pure-Rust runtime bridge trampoline for an atomic non-escaping
+/// `Ref + [Mov] + Call` from a native OSR loop to a compiled whole-function
+/// native callee borrowing a frame-local `LocalOwned` array or `OwnedRecord`
+/// and returning a scalar, `OwnedRecord`, or `LocalOwned` array (Wave 5C-3C).
+///
+/// For pure read-only callees (`entry.can_link_read_only()`), builds the
+/// callee's view table in O(1) directly from the caller's validated owner and
+/// invokes `entry_ptr` with zero heap lookups and zero guest frame push.
+/// For allocating callees returning an `OwnedRecord` or fixed scalar array,
+/// transfers the child's `LocalRecordProvenance` / `LocalListProvenance`
+/// directly into the caller's `JitRuntimeContext`.
+pub(crate) unsafe extern "C" fn jit_rt_call_native_ref_owner(
+    ctx_ptr: *mut JitRuntimeContext,
+    packed_meta: u64,
+    owner_raw: i64,
+    callee_id_raw: i64,
+) -> u32 {
+    use super::verify::{MAX_JIT_VIEWS, ViewKind};
+    use crate::interpreter::heap::OBJECT_HEADER_SIZE;
+
+    if ctx_ptr.is_null() {
+        return BRIDGE_DEOPT_AT_PC;
+    }
+    // SAFETY: `ctx_ptr` points to the live stack-allocated `JitRuntimeContext`.
+    let ctx = unsafe { &mut *ctx_ptr };
+    if ctx.state.is_null() || ctx.jit_slots.is_null() || ctx.metered {
+        ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+        return BRIDGE_DEOPT_AT_PC;
+    }
+    let callee_idx = callee_id_raw as usize;
+    if callee_idx >= ctx.jit_slots_len {
+        ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+        return BRIDGE_DEOPT_AT_PC;
+    }
+    // SAFETY: `ctx.state` is exclusively borrowed and `ctx.jit_slots` points to
+    // the immutable `JitCache::slots` slice alive for the enclosing window.
+    let state = unsafe { &mut *ctx.state };
+    if !pre_effect_guard(ctx, state)
+        || state.config.count_instructions
+        || state.config.trace_enabled
+        || state.config.typed_copy_limits.max_work == 0
+        || state.current_exception.is_some()
+        || state.has_active_local_borrows()
+        || state.cbgr_deref_source.is_some()
+    {
+        ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+        return BRIDGE_DEOPT_AT_PC;
+    }
+    // SAFETY: `callee_idx < ctx.jit_slots_len`.
+    let jit_slots = unsafe { std::slice::from_raw_parts(ctx.jit_slots, ctx.jit_slots_len) };
+    let super::JitSlot::Compiled(entry) = &jit_slots[callee_idx] else {
+        ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+        return BRIDGE_DEOPT_AT_PC;
+    };
+    let callee_vps = entry.view_params();
+    if callee_vps.is_empty()
+        || callee_vps.len() > MAX_JIT_VIEWS
+        || !super::fits_unmetered(
+            state.global_instruction_count,
+            entry.max_segment_steps(),
+            entry.has_backedge(),
+        )
+        || !state
+            .call_stack
+            .can_push_frames(1 + usize::from(entry.nested_frames()))
+        || usize::from(entry.frame_reg_count()) + entry.nested_registers() as usize
+            > state.registers.frame_room()
+    {
+        ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+        return BRIDGE_DEOPT_AT_PC;
+    }
+
+    let dst_reg = Reg((packed_meta & 0xFFFF) as u16);
+    let owner_view_idx = ((packed_meta >> 16) & 0xFF) as usize;
+    let dst_view_idx = ((packed_meta >> 24) & 0xFF) as usize;
+    let call_pc = (packed_meta >> 32) as u32;
+
+    // Assemble the callee's validated view table in O(1) directly from the
+    // caller's owned `LocalOwned` array or `LocalRecordProvenance`.
+    let mut child_views = [JitArrayView::default(); MAX_JIT_VIEWS];
+    if owner_view_idx != 0xFF {
+        if ctx.views.is_null() || owner_view_idx >= ctx.view_count {
+            ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+            return BRIDGE_DEOPT_AT_PC;
+        }
+        // SAFETY: `owner_view_idx < ctx.view_count`.
+        let caller_v = unsafe { *ctx.views.add(owner_view_idx) };
+        if caller_v.data.is_null() {
+            ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+            return BRIDGE_DEOPT_AT_PC;
+        }
+        match callee_vps[0].kind {
+            ViewKind::FixedArray { length, .. } if caller_v.len == length => {}
+            ViewKind::List { .. } | ViewKind::DynamicArray { .. } => {}
+            _ => {
+                ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+                return BRIDGE_DEOPT_AT_PC;
+            }
+        }
+        if callee_vps[0].writable || callee_vps[0].param_idx != 0 {
+            ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+            return BRIDGE_DEOPT_AT_PC;
+        }
+        child_views[0] = caller_v;
+        for vp in &callee_vps[1..] {
+            if !matches!(vp.kind, ViewKind::LocalOwned { .. }) {
+                ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+                return BRIDGE_DEOPT_AT_PC;
+            }
+        }
+    } else {
+        let owner_val = Value::from_bits(owner_raw as u64);
+        if !owner_val.is_regular_ptr() {
+            ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+            return BRIDGE_DEOPT_AT_PC;
+        }
+        let Some(&rec) = ctx.find_local_record(owner_val.as_ptr::<u8>().addr()) else {
+            ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+            return BRIDGE_DEOPT_AT_PC;
+        };
+        let ViewKind::Record {
+            type_id,
+            field_count,
+        } = callee_vps[0].kind
+        else {
+            ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+            return BRIDGE_DEOPT_AT_PC;
+        };
+        if callee_vps[0].writable
+            || callee_vps[0].param_idx != 0
+            || rec.type_id != type_id
+            || rec.field_count != usize::from(field_count)
+        {
+            ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+            return BRIDGE_DEOPT_AT_PC;
+        }
+        child_views[0] = JitArrayView {
+            data: rec.record_ptr.wrapping_add(OBJECT_HEADER_SIZE).cast::<u64>(),
+            len: u64::from(field_count),
+        };
+        for (i, vp) in callee_vps.iter().enumerate().skip(1) {
+            match vp.kind {
+                ViewKind::RecordFieldArray {
+                    owner_view_idx: 0,
+                    field_idx,
+                    fixed_len,
+                    ..
+                } if !vp.writable => {
+                    let Some((_, backing_ptr, len)) =
+                        rec.fields.get(usize::from(field_idx)).copied().flatten()
+                    else {
+                        ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+                        return BRIDGE_DEOPT_AT_PC;
+                    };
+                    if fixed_len.is_some_and(|fl| len as u64 != fl) {
+                        ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+                        return BRIDGE_DEOPT_AT_PC;
+                    }
+                    child_views[i] = JitArrayView {
+                        data: backing_ptr.wrapping_add(OBJECT_HEADER_SIZE).cast::<u64>(),
+                        len: len as u64,
+                    };
+                }
+                ViewKind::LocalOwned { .. } => {}
+                _ => {
+                    ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+                    return BRIDGE_DEOPT_AT_PC;
+                }
+            }
+        }
+    }
+
+    let reg_count = usize::from(entry.register_count());
+    let mut storage =
+        [std::mem::MaybeUninit::<i64>::uninit(); super::verify::MAX_JIT_REGISTERS as usize];
+    for slot in &mut storage[..reg_count] {
+        slot.write(0);
+    }
+    // SAFETY: `0..reg_count` were initialized immediately above and
+    // `reg_count <= MAX_JIT_REGISTERS` is enforced at verification time.
+    let child_regs = unsafe {
+        std::slice::from_raw_parts_mut(storage.as_mut_ptr().cast::<i64>(), reg_count)
+    };
+    child_regs[0] = owner_raw;
+    let fuel: u64 = if state.config.cancel_flag.is_some() || ctx.timeout_deadline.is_some() {
+        65_536
+    } else {
+        super::NATIVE_FUEL
+    };
+
+    // Fast path 1: pure read-only callee (`purity`, `integration`, `coh_e`,
+    // `trace`, `is_hermitian`, ...) — zero guest frame push, zero bridge ctx.
+    if entry.can_link_read_only() && dst_view_idx == 0xFF {
+        let mut retired = 0u64;
+        let exit = match super::run_counted_window(
+            entry.entry_ptr(),
+            child_regs,
+            super::NativeViews::Fixed(&mut child_views[..callee_vps.len()]),
+            fuel,
+            &mut retired,
+            #[cfg(feature = "dispatch_samples")]
+            &mut 0,
+        ) {
+            Ok(exit) => exit,
+            Err(err) => return bridge_err(ctx, call_pc, Opcode::Call, err),
+        };
+        if exit.status == super::backend::STATUS_NORMAL_RETURN {
+            state.global_instruction_count = state
+                .global_instruction_count
+                .saturating_add(exit.consumed(fuel));
+            ctx.out_value = exit.value;
+            ctx.stats.runtime_calls = ctx.stats.runtime_calls.saturating_add(1);
+            ctx.stats.native_continuations = ctx.stats.native_continuations.saturating_add(1);
+            return BRIDGE_OK;
+        }
+        // Pure read-only callee committed zero mutations: cleanly deopt caller to `ref_pc`.
+        ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+        return BRIDGE_DEOPT_AT_PC;
+    }
+
+    // Fast path 2: allocating callee returning `OwnedRecord` or `LocalOwned`
+    // array (`from_cholesky`, `sigma`, ...). Push a lightweight guest frame so
+    // callee `cbgr::retire_register` calls stay isolated in `child_base`.
+    let callee_id = FunctionId(callee_id_raw as u32);
+    let parent_depth = state.call_stack.depth();
+    let saved_handlers_len = state.exception_handlers.len();
+    let guest_width = entry.frame_reg_count();
+    let Ok(child_base) = state
+        .call_stack
+        .push_frame(callee_id, guest_width, call_pc, dst_reg)
+    else {
+        ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+        return BRIDGE_DEOPT_AT_PC;
+    };
+    if state.registers.try_push_frame(guest_width).is_err() {
+        let _ = state.call_stack.pop_frame();
+        ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+        return BRIDGE_DEOPT_AT_PC;
+    }
+    state
+        .registers
+        .set(child_base, Reg(0), Value::from_bits(owner_raw as u64));
+    if let Some(frame) = state.call_stack.current_mut() {
+        frame.parameter_convention_checked = true;
+    }
+
+    let mut child_ctx = JitRuntimeContext::new(
+        state,
+        child_base,
+        jit_slots,
+        &[],
+        &mut child_views[..callee_vps.len()],
+        callee_vps,
+        ctx.max_instructions,
+        state.global_instruction_count,
+        false,
+        ctx.timeout_deadline,
+    );
+    child_ctx.regs_ptr = child_regs.as_mut_ptr();
+    child_ctx.regs_len = reg_count;
+
+    let mut retired = 0u64;
+    let exit = match super::run_counted_window(
+        entry.entry_ptr(),
+        child_regs,
+        super::NativeViews::Refreshable(&mut child_ctx),
+        fuel,
+        &mut retired,
+        #[cfg(feature = "dispatch_samples")]
+        &mut 0,
+    ) {
+        Ok(exit) => exit,
+        Err(err) => {
+            state.exception_handlers.truncate(saved_handlers_len);
+            let _ = state.call_stack.pop_frame();
+            state.registers.pop_frame(child_base);
+            ctx.stats.merge(child_ctx.stats);
+            return bridge_err(ctx, call_pc, Opcode::Call, err);
+        }
+    };
+    ctx.stats.merge(child_ctx.stats);
+
+    if exit.status == super::backend::STATUS_NORMAL_RETURN {
+        state.global_instruction_count = state
+            .global_instruction_count
+            .saturating_add(exit.consumed(fuel));
+        let _ = state.call_stack.pop_frame();
+        state.registers.pop_frame(child_base);
+        let ret_val = Value::from_bits(exit.value as u64);
+        if dst_view_idx != 0xFF {
+            if ctx.views.is_null()
+                || dst_view_idx >= ctx.view_count
+                || !ret_val.is_regular_ptr()
+            {
+                if !ctx.regs_ptr.is_null() && usize::from(dst_reg.0) < ctx.regs_len {
+                    // SAFETY: `dst_reg.0 < ctx.regs_len`.
+                    unsafe { *ctx.regs_ptr.add(usize::from(dst_reg.0)) = exit.value };
+                }
+                ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+                return BRIDGE_DEOPT_NEXT_PC;
+            }
+            let ret_addr = ret_val.as_ptr::<u8>().addr();
+            let mut transferred = false;
+            for j in 0..callee_vps.len() {
+                let meta = child_ctx.local_list_meta[j];
+                if !meta.owner_ptr.is_null()
+                    && !meta.backing_ptr.is_null()
+                    && meta.owner_ptr.addr() == ret_addr
+                {
+                    // SAFETY: `dst_view_idx < ctx.view_count`.
+                    unsafe {
+                        *ctx.views.add(dst_view_idx) = child_views[j];
+                    }
+                    ctx.local_list_caps[dst_view_idx] = child_ctx.local_list_caps[j];
+                    ctx.local_list_hdrs[dst_view_idx] = child_ctx.local_list_hdrs[j];
+                    ctx.local_list_meta[dst_view_idx] = LocalListProvenance {
+                        after_new_pc: call_pc,
+                        root_reg: dst_reg,
+                        owner_ptr: meta.owner_ptr,
+                        backing_ptr: meta.backing_ptr,
+                        cap: meta.cap,
+                    };
+                    transferred = true;
+                    break;
+                }
+            }
+            if !transferred {
+                if !ctx.regs_ptr.is_null() && usize::from(dst_reg.0) < ctx.regs_len {
+                    // SAFETY: `dst_reg.0 < ctx.regs_len`.
+                    unsafe { *ctx.regs_ptr.add(usize::from(dst_reg.0)) = exit.value };
+                }
+                ctx.out_value = exit.value;
+                ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+                return BRIDGE_DEOPT_NEXT_PC;
+            }
+        } else if ret_val.is_regular_ptr()
+            && let Some(rec) = child_ctx.take_local_record(ret_val.as_ptr::<u8>().addr())
+        {
+            ctx.push_local_record(rec);
+        }
+        ctx.out_value = exit.value;
+        ctx.stats.runtime_calls = ctx.stats.runtime_calls.saturating_add(1);
+        ctx.stats.native_continuations = ctx.stats.native_continuations.saturating_add(1);
+        return BRIDGE_OK;
+    }
+
+    // Cold path: pre-effect deopt at callee PC 0 (zero effects committed).
+    if exit.status == super::backend::STATUS_DEOPT_TO_TIER0
+        && exit.vbc_pc == 0
+        && child_ctx.stats.allocated_bytes == 0
+    {
+        state.exception_handlers.truncate(saved_handlers_len);
+        let _ = state.call_stack.pop_frame();
+        state.registers.pop_frame(child_base);
+        ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+        return BRIDGE_DEOPT_AT_PC;
+    }
+
+    // Cold path: child deopted or raised a runtime error after partial work.
+    state.global_instruction_count = state
+        .global_instruction_count
+        .saturating_add(exit.consumed(fuel));
+    if let Err(err) = super::materialize_live_regs(
+        state,
+        child_base,
+        guest_width,
+        child_regs,
+        entry.slot_kinds_at_pc(exit.vbc_pc),
+        &child_views[..callee_vps.len()],
+    ) {
+        state.exception_handlers.truncate(saved_handlers_len);
+        let _ = state.call_stack.pop_frame();
+        state.registers.pop_frame(child_base);
+        return bridge_err(ctx, call_pc, Opcode::Call, err);
+    }
+
+    let child_handlers = state.exception_handlers.split_off(saved_handlers_len);
+    let parent_handlers = std::mem::replace(&mut state.exception_handlers, child_handlers);
+
+    let outcome = if exit.status == super::backend::STATUS_RUNTIME_ERROR {
+        let err = child_ctx.pending_error.take().unwrap_or_else(|| {
+            InterpreterError::InvalidBytecode {
+                pc: exit.vbc_pc as usize,
+                message: "missing child runtime bridge error".into(),
+            }
+        });
+        let err_pc = child_ctx.pending_error_pc as usize;
+        let err_op = child_ctx.pending_error_opcode;
+        state.call_stack.set_pc(exit.vbc_pc.saturating_add(1));
+        match crate::interpreter::dispatch_table::handle_runtime_bridge_error(
+            state,
+            parent_depth,
+            err_pc,
+            err_op,
+            err,
+        ) {
+            Ok(true) => {
+                crate::interpreter::dispatch_table::dispatch_loop_table_with_entry_depth(
+                    state,
+                    parent_depth,
+                )
+            }
+            Ok(false) => Err(InterpreterError::InvalidBytecode {
+                pc: err_pc,
+                message: "unhandled child runtime bridge error".into(),
+            }),
+            Err(unhandled) => Err(unhandled),
+        }
+    } else {
+        state.call_stack.set_pc(exit.vbc_pc);
+        crate::interpreter::dispatch_table::dispatch_loop_table_with_entry_depth(
+            state,
+            parent_depth,
+        )
+    };
+
+    while state.call_stack.depth() > parent_depth {
+        if let Ok(frame) = state.call_stack.pop_frame() {
+            state.registers.pop_frame(frame.reg_base);
+        } else {
+            break;
+        }
+    }
+    state.exception_handlers = parent_handlers;
+
+    match outcome {
+        Ok(val) => {
+            let raw = if entry.returns_tagged_value {
+                val.to_bits() as i64
+            } else {
+                super::unbox_slot_kind(val, entry.return_slot_kind())
+                    .unwrap_or(val.to_bits() as i64)
+            };
+            if !ctx.regs_ptr.is_null() && usize::from(dst_reg.0) < ctx.regs_len {
+                // SAFETY: `dst_reg.0 < ctx.regs_len`.
+                unsafe { *ctx.regs_ptr.add(usize::from(dst_reg.0)) = raw };
+            }
+            ctx.out_value = raw;
+            ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+            // Deopt cleanly to next_pc so caller resumes with Tier-0-owned result.
+            BRIDGE_DEOPT_NEXT_PC
+        }
+        Err(err) => bridge_err(ctx, call_pc, Opcode::Call, err),
+    }
 }
 
 #[cfg(test)]

@@ -72,7 +72,7 @@ fn only_reachable_jumps_can_name_a_new_external_exit() {
 
     // An unsupported operation can still hand off to Tier 0. Its
     // unreachable successor must not acquire a synthetic native exit.
-    let cold = check(branch(), I::NewList { dst: Reg(2), capacity_hint: 0 });
+    let cold = check(branch(), I::NewMap { dst: Reg(2), capacity_hint: 0 });
     assert_eq!(cold.len(), 1);
     assert_eq!(cold[0].exit_pcs.len(), 1);
     for op in &cold[0].region.instructions.as_slice()[2..=3] {

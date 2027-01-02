@@ -125,6 +125,7 @@ fn nomination() -> VerifiedNativeCall {
         fast_entry_ptr: None,
         callee_func_id: CHILD,
         callee_is_bridged_tagged: false,
+        callee_is_bridged_ref_owner: false,
         callee_reg_count: u16::from(ARITY),
         callee_return_kind: ScalarSlotKind::Int,
         callee_has_backedge: false,

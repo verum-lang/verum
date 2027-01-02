@@ -959,9 +959,11 @@ pub(super) fn try_fast_drop_canonical_list_root(
                     // runs with zero mutations committed here.
                     return Ok(None);
                 }
-                staged.try_reserve(1).map_err(|_| InterpreterError::InvalidOperand {
-                    message: "cannot allocate typed destruction workspace".into(),
-                })?;
+                if staged.len() == staged.capacity() {
+                    staged.try_reserve(1).map_err(|_| InterpreterError::InvalidOperand {
+                        message: "cannot allocate typed destruction workspace".into(),
+                    })?;
+                }
                 staged.push(ts);
             }
         }

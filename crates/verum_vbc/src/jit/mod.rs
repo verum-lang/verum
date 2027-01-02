@@ -467,12 +467,17 @@ fn segment_bounds(
             let JitSlot::Compiled(child) = slots.get(func_id as usize)? else {
                 return None;
             };
+            let expected_ret_kind = if link.callee_is_bridged_ref_owner {
+                child.can_link_bridged_ref_owner(module, FunctionId(func_id))?
+            } else {
+                child.return_slot_kind()
+            };
             // The descriptor drives code emission, while the pinned entry
             // owns the transitive bounds. Their duplicated fields must agree.
             if child.entry_ptr != link.entry_ptr
                 || child.fast_entry_ptr() != link.fast_entry_ptr
                 || child.register_count != link.callee_reg_count
-                || child.return_slot_kind() != link.callee_return_kind
+                || expected_ret_kind != link.callee_return_kind
                 || child.has_backedge != link.callee_has_backedge
                 || child.max_segment_steps != link.callee_max_segment_steps
                 || child.view_params.len() != usize::from(link.callee_view_count)
@@ -576,7 +581,7 @@ pub struct CompiledEntry {
 impl CompiledEntry {
     // A child restarted at its caller's Call must not have committed
     // writes or a runtime operation before the native side exit.
-    fn can_link_read_only(&self) -> bool {
+    pub(super) fn can_link_read_only(&self) -> bool {
         !self.has_deopt_ops
             && !self.has_runtime_ops
             && !self.returns_unit
@@ -595,6 +600,73 @@ impl CompiledEntry {
             && self.view_params.is_empty()
             && self.param_reps.as_slice() == [ValueRep::TaggedValue]
             && self.frame_reg_count <= verify::MAX_JIT_REGISTERS
+    }
+
+    /// Returns `Some(return_slot_kind)` when this compiled entry is a 1-arg
+    /// borrowed-owner (`&[Scalar; N]` / `&List` / `&Record`) native function
+    /// eligible for invocation through `jit_rt_call_native_ref_owner` from a
+    /// native OSR loop (returning a scalar, concrete `OwnedRecord`, or
+    /// fixed scalar `LocalOwned` array) (Wave 5C-3C).
+    pub(super) fn can_link_bridged_ref_owner(
+        &self,
+        module: &VbcModule,
+        func_id: FunctionId,
+    ) -> Option<ScalarSlotKind> {
+        if self.returns_unit
+            || self.param_reps.len() != 1
+            || self.frame_reg_count > verify::MAX_JIT_REGISTERS
+            || self.view_params.is_empty()
+            || self.view_params.len() > MAX_JIT_VIEWS
+        {
+            return None;
+        }
+        let first = self.view_params[0];
+        if first.param_idx != 0
+            || first.writable
+            || !matches!(
+                first.kind,
+                verify::ViewKind::FixedArray { .. }
+                    | verify::ViewKind::List { .. }
+                    | verify::ViewKind::DynamicArray { .. }
+                    | verify::ViewKind::Record { .. }
+            )
+        {
+            return None;
+        }
+        for vp in &self.view_params.as_slice()[1..] {
+            let ok = match vp.kind {
+                verify::ViewKind::RecordFieldArray {
+                    owner_view_idx: 0, ..
+                } => !vp.writable,
+                verify::ViewKind::LocalOwned { .. } => true,
+                _ => false,
+            };
+            if !ok {
+                return None;
+            }
+        }
+        let desc = module.get_function(func_id)?;
+        if !self.returns_tagged_value {
+            return Some(self.return_slot_kind());
+        }
+        if let Some((type_id, field_count)) =
+            backend::is_concrete_owned_record_type(module, &desc.return_type)
+        {
+            return Some(ScalarSlotKind::OwnedRecord {
+                type_id,
+                field_count,
+            });
+        }
+        if let Some((elem, _)) = backend::runtime_scalar_array_type(&desc.return_type) {
+            return Some(ScalarSlotKind::ArrayView {
+                view_idx: 0,
+                param_idx: verify::LOCAL_OWNED_VIEW_PARAM,
+                source_field: None,
+                elem,
+                writable: true,
+            });
+        }
+        None
     }
 
     #[inline]
@@ -1005,7 +1077,9 @@ fn osr_window_words(osr: &VerifiedOsrLoop) -> Option<u16> {
         reads = reads.max(end(r));
     }
     for view in &region.view_params {
-        reads = reads.max(end(view.param_idx));
+        if view.param_idx != verify::LOCAL_OWNED_VIEW_PARAM {
+            reads = reads.max(end(view.param_idx));
+        }
     }
     let mut writes = osr.written_regs.iter().copied().map(end).max().unwrap_or(0);
     // Cross-check the prefix against the backends' own operands, including
@@ -1059,6 +1133,7 @@ pub struct CompiledOsrLoop {
     joined_exits: u16,
     has_runtime_ops: bool,
     has_inline_ref_deref: bool,
+    has_ref_calls: bool,
     direct_methods: List<runtime_bridge::DirectMethodEntry>,
 }
 
@@ -1615,7 +1690,13 @@ impl JitCache {
         slots: &[JitSlot],
     ) -> Option<PreparedOsrLoop> {
         if metered
-            && (osr.region.has_inline_ref_deref || !osr.region.direct_methods.is_empty())
+            && (osr.region.has_inline_ref_deref
+                || osr
+                    .region
+                    .instructions
+                    .iter()
+                    .any(|it| !it.deopt_to_tier0 && it.ref_call.is_some())
+                || !osr.region.direct_methods.is_empty())
         {
             return None;
         }
@@ -1659,6 +1740,11 @@ impl JitCache {
             joined_exits: 0,
             has_runtime_ops: osr.region.has_runtime_ops,
             has_inline_ref_deref: osr.region.has_inline_ref_deref,
+            has_ref_calls: osr
+                .region
+                .instructions
+                .iter()
+                .any(|it| !it.deopt_to_tier0 && it.ref_call.is_some()),
             direct_methods: osr.region.direct_methods,
         }
     }
@@ -1867,6 +1953,7 @@ impl JitCache {
                     fast_entry_ptr: entry.fast_entry_ptr(),
                     callee_func_id: callee_id,
                     callee_is_bridged_tagged: false,
+                    callee_is_bridged_ref_owner: false,
                     callee_reg_count: entry.register_count(),
                     callee_return_kind: entry.return_slot_kind(),
                     callee_has_backedge: entry.has_backedge(),
@@ -1914,6 +2001,7 @@ impl JitCache {
                         fast_entry_ptr: entry.fast_entry_ptr(),
                         callee_func_id: callee_id,
                         callee_is_bridged_tagged: false,
+                        callee_is_bridged_ref_owner: false,
                         callee_reg_count: entry.register_count(),
                         callee_return_kind: entry.return_slot_kind(),
                         callee_has_backedge: entry.has_backedge(),
@@ -1927,12 +2015,31 @@ impl JitCache {
                         fast_entry_ptr: None,
                         callee_func_id: callee_id,
                         callee_is_bridged_tagged: true,
+                        callee_is_bridged_ref_owner: false,
                         callee_reg_count: entry.register_count(),
                         callee_return_kind: ScalarSlotKind::TaggedValue,
                         callee_has_backedge: entry.has_backedge(),
                         callee_max_segment_steps: entry.max_segment_steps,
                         callee_view_params: [None; MAX_JIT_VIEWS],
                         callee_view_count: 0,
+                    })
+                } else if let Some(ret_kind) = entry.can_link_bridged_ref_owner(module, callee_id) {
+                    let mut callee_view_params = [None; MAX_JIT_VIEWS];
+                    for (i, &vp) in entry.view_params.iter().enumerate() {
+                        callee_view_params[i] = Some(vp);
+                    }
+                    CalleeResolution::Native(VerifiedNativeCall {
+                        entry_ptr: entry.entry_ptr(),
+                        fast_entry_ptr: None,
+                        callee_func_id: callee_id,
+                        callee_is_bridged_tagged: false,
+                        callee_is_bridged_ref_owner: true,
+                        callee_reg_count: entry.register_count(),
+                        callee_return_kind: ret_kind,
+                        callee_has_backedge: entry.has_backedge(),
+                        callee_max_segment_steps: entry.max_segment_steps,
+                        callee_view_params,
+                        callee_view_count: entry.view_params.len() as u8,
                     })
                 } else {
                     CalleeResolution::Unavailable
@@ -2972,7 +3079,9 @@ fn execute_osr_site(
         {
             return Ok(LiveJitStep::Skipped);
         }
-        if (loop_entry.has_inline_ref_deref || !loop_entry.direct_methods.is_empty())
+        if (loop_entry.has_inline_ref_deref
+            || loop_entry.has_ref_calls
+            || !loop_entry.direct_methods.is_empty())
             && (state.cbgr_deref_source.is_some()
                 || metered
                 || state.config.count_instructions)
@@ -3248,6 +3357,18 @@ fn materialize_live_regs(
                 let orig = state.registers.get(reg_base, Reg(param_idx));
                 state.registers.set(reg_base, Reg(i as u16), orig);
             }
+            continue;
+        }
+        if matches!(
+            kind,
+            ScalarSlotKind::ArrayView {
+                param_idx: verify::LOCAL_OWNED_VIEW_PARAM,
+                ..
+            }
+        ) {
+            state
+                .registers
+                .set(reg_base, Reg(i as u16), Value::from_bits(raw as u64));
             continue;
         }
         if !kind.is_live_value() {

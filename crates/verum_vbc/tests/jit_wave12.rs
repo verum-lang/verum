@@ -283,6 +283,7 @@ fn density7_osr_admits_all_five_from_cholesky_loops_sigma_copy_multiply_and_zero
                 fast_entry_ptr: None,
                 callee_func_id: cid,
                 callee_is_bridged_tagged: false,
+                callee_is_bridged_ref_owner: false,
                 callee_reg_count: desc.register_count,
                 callee_return_kind: verum_vbc::jit::verify::ScalarSlotKind::Float,
                 callee_has_backedge: false,
@@ -407,14 +408,17 @@ fn density7_osr_admits_all_five_from_cholesky_loops_sigma_copy_multiply_and_zero
         );
     }
 
-    // Repeated calls without resetting VM must match Tier-0 heap object count
-    // identically (zero extra retention or leaks introduced by native OSR).
+    // Repeated calls without resetting VM must never retain more heap storage
+    // than Tier-0 (native whole-function `from_cholesky`/`sigma` deterministically
+    // reclaims private `[Float; 49]` temporaries via `jit_rt_drop_scalar_list`,
+    // so JIT object count is strictly <= Tier-0) and must leave zero CBGR leaks.
     let t0_live_25 = vm_t0.state.heap.object_count();
     let jit_live_25 = vm_jit.state.heap.object_count();
-    assert_eq!(
-        jit_live_25, t0_live_25,
-        "JIT heap object count must match Tier-0 exactly after 25 iters: jit={jit_live_25} t0={t0_live_25}"
+    assert!(
+        jit_live_25 <= t0_live_25,
+        "JIT heap object count must not exceed Tier-0 after 25 iters: jit={jit_live_25} t0={t0_live_25}"
     );
+    assert_eq!(vm_jit.state.cbgr_allocations.len(), 0);
     let res_t0_2 = vm_t0
         .execute_function_with_args(driver_id, &[Value::from_i64(25)])
         .expect("tier0 driver repeat");
@@ -422,11 +426,13 @@ fn density7_osr_admits_all_five_from_cholesky_loops_sigma_copy_multiply_and_zero
         .execute_function_with_args(driver_id, &[Value::from_i64(25)])
         .expect("jit driver repeat");
     assert_eq!(res_jit_2.as_f64().to_bits(), res_t0_2.as_f64().to_bits());
-    assert_eq!(
+    assert!(
+        vm_jit.state.heap.object_count() <= vm_t0.state.heap.object_count(),
+        "repeated OSR executions must not retain more heap objects than Tier-0: jit={} t0={}",
         vm_jit.state.heap.object_count(),
         vm_t0.state.heap.object_count(),
-        "repeated OSR executions with native callees & RecordView GetF must match Tier-0 heap census"
     );
+    assert_eq!(vm_jit.state.cbgr_allocations.len(), 0);
 }
 
 #[test]

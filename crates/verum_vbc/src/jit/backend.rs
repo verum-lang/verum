@@ -222,6 +222,36 @@ pub(crate) fn runtime_scalar_array_type(ty: &TypeRef) -> Option<(ArrayElemKind, 
     }
 }
 
+/// Structural check on a verified `DropTyped` concrete non-Text user-defined
+/// record operand admitted by `jit_rt_drop_owned_record` (Wave 5C-3C).
+#[inline]
+pub(crate) fn runtime_owned_record_drop_type_id(ty: &TypeRef) -> Option<TypeId> {
+    let TypeRef::Concrete(tid) = ty else {
+        return None;
+    };
+    (tid.0 >= TypeId::FIRST_USER && *tid != TypeId::TEXT).then_some(*tid)
+}
+
+/// Module-validated check for a concrete non-Text record with `1..=8` fields,
+/// zero type params, and no custom `drop_fn`.
+#[inline]
+pub(crate) fn is_concrete_owned_record_type(
+    module: &crate::module::VbcModule,
+    ty: &TypeRef,
+) -> Option<(TypeId, u16)> {
+    let tid = runtime_owned_record_drop_type_id(ty)?;
+    let td = module.get_type(tid)?;
+    if td.kind == crate::types::TypeKind::Record
+        && td.type_params.is_empty()
+        && td.drop_fn.is_none()
+        && (1..=8).contains(&td.fields.len())
+    {
+        Some((tid, td.fields.len() as u16))
+    } else {
+        None
+    }
+}
+
 /// True iff `item` lowers via a `JitRuntimeBridge` callout (flushing dirty
 /// cached registers before the op and retiring metered steps inline).
 #[inline]
@@ -261,6 +291,11 @@ pub(crate) fn is_runtime_bridge_item(item: &VerifiedInstruction) -> bool {
                         kind,
                         Some(&ScalarSlotKind::ArrayView { .. } | &ScalarSlotKind::Unit)
                     ))
+                || (runtime_owned_record_drop_type_id(type_ref).is_some()
+                    && matches!(
+                        kind,
+                        Some(&ScalarSlotKind::OwnedRecord { .. } | &ScalarSlotKind::Unit)
+                    ))
         }
         Instruction::SetF { obj, .. } => matches!(
             item.in_slot_kinds.get(usize::from(obj.0)),
@@ -269,10 +304,13 @@ pub(crate) fn is_runtime_bridge_item(item: &VerifiedInstruction) -> bool {
         Instruction::Len { arr, .. } | Instruction::GetE { arr, .. } => {
             item.in_slot_kinds.get(usize::from(arr.0)) == Some(&ScalarSlotKind::TextList)
         }
-        Instruction::Call { .. } => item
-            .native_callee
-            .as_deref()
-            .is_some_and(|nc| nc.callee_is_bridged_tagged),
+        Instruction::Call { .. } => {
+            item.ref_call.is_some()
+                || item
+                    .native_callee
+                    .as_deref()
+                    .is_some_and(|nc| nc.callee_is_bridged_tagged)
+        }
         Instruction::RefLocal { .. }
         | Instruction::SetCallWitness { .. }
         | Instruction::CallM { .. } => true,
@@ -764,6 +802,7 @@ pub(crate) fn instr_uses_defs(
                 || runtime_list_text_drop_base(type_ref).is_some()
                 || runtime_maybe_scalar_drop_base(type_ref).is_some()
                 || runtime_scalar_array_type(type_ref).is_some()
+                || runtime_owned_record_drop_type_id(type_ref).is_some()
             {
                 on_use(src.0);
                 on_def(src.0);
@@ -908,8 +947,12 @@ pub(crate) fn instr_uses_defs(
             on_use(b.0);
         }
         Instruction::Call { dst, args, .. } => {
-            for k in 0..u16::from(args.count) {
-                on_use(args.start.0 + k);
+            if let Some(rc) = item.ref_call {
+                on_use(rc.owner_reg.0);
+            } else {
+                for k in 0..u16::from(args.count) {
+                    on_use(args.start.0 + k);
+                }
             }
             on_def(dst.0);
         }
@@ -1395,8 +1438,21 @@ fn compute_loop_reg_plan(
                 if matches!(type_ref, TypeRef::Concrete(id) if *id == TypeId::TEXT)
                     || runtime_list_text_drop_base(type_ref).is_some()
                     || runtime_maybe_scalar_drop_base(type_ref).is_some()
+                    || runtime_scalar_array_type(type_ref).is_some()
+                    || runtime_owned_record_drop_type_id(type_ref).is_some()
                 {
                     disq!(src.0);
+                }
+            }
+            Instruction::NewList { dst, .. } | Instruction::New { dst, .. } => {
+                disq!(dst.0);
+            }
+            Instruction::ListPush { list, val } => {
+                disq!(list.0);
+                match kind_of(val.0) {
+                    ScalarSlotKind::Int | ScalarSlotKind::Bool => use_int!(val.0),
+                    ScalarSlotKind::Float => use_float!(val.0),
+                    _ => disq!(val.0),
                 }
             }
             Instruction::Concat { dst, a, b } => {
@@ -1646,6 +1702,12 @@ fn compute_loop_reg_plan(
                         Some(ScalarSlotKind::Int | ScalarSlotKind::Bool) => use_int!(value.0),
                         _ => disq!(value.0),
                     }
+                } else if matches!(kind_of(obj.0), ScalarSlotKind::OwnedRecord { .. }) {
+                    match item.resolved_field_kind {
+                        Some(ScalarSlotKind::Float) => use_float!(value.0),
+                        Some(ScalarSlotKind::Int | ScalarSlotKind::Bool) => use_int!(value.0),
+                        _ => disq!(value.0),
+                    }
                 } else {
                     disq!(value.0);
                 }
@@ -1662,6 +1724,15 @@ fn compute_loop_reg_plan(
                     match next_kind_of(dst.0) {
                         ScalarSlotKind::Float => def_float!(dst.0),
                         ScalarSlotKind::Int | ScalarSlotKind::Bool => def_int!(dst.0, true),
+                        _ => disq!(dst.0),
+                    }
+                } else if let Some(rc) = item.ref_call
+                    && let Some(nc) = item.native_callee.as_deref()
+                {
+                    disq!(rc.owner_reg.0);
+                    match nc.callee_return_kind {
+                        ScalarSlotKind::Int | ScalarSlotKind::Bool => def_int!(dst.0, true),
+                        ScalarSlotKind::Float => def_float!(dst.0),
                         _ => disq!(dst.0),
                     }
                 } else if let Some(nc) = item.native_callee.as_deref() {
@@ -1738,13 +1809,14 @@ fn compute_loop_reg_plan(
                     region.view_params[v].kind,
                     ViewKind::List { .. }
                         | ViewKind::DynamicArray { .. }
-                        | ViewKind::LocalOwned { .. }
                         | ViewKind::RecordFieldArray { fixed_len: None, .. }
                 )
             {
-                // Resizable views can be reallocated or resized in place by a
-                // runtime bridge op (e.g. `MemExtended::ListFill`), so never
-                // hoist their data/len fields into loop-invariant GPRs.
+                // Resizable non-LocalOwned views can be reallocated or resized in
+                // place by a runtime bridge op (e.g. `MemExtended::ListFill`), so
+                // never hoist their data/len fields into loop-invariant GPRs.
+                // `LocalOwned` views are explicitly reloaded by both emitters at
+                // every `NewList` / `ListPush` / `DropTyped([Scalar; N])` site.
                 continue;
             }
             if views[v].data >= 8 {
@@ -1874,7 +1946,8 @@ pub(crate) fn instr_unconditional_def(item: &VerifiedInstruction) -> Option<u16>
             if matches!(type_ref, TypeRef::Concrete(id) if *id == TypeId::TEXT)
                 || runtime_list_text_drop_base(type_ref).is_some()
                 || runtime_maybe_scalar_drop_base(type_ref).is_some()
-                || runtime_scalar_array_type(type_ref).is_some() =>
+                || runtime_scalar_array_type(type_ref).is_some()
+                || runtime_owned_record_drop_type_id(type_ref).is_some() =>
         {
             Some(src.0)
         }

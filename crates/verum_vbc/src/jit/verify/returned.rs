@@ -43,6 +43,9 @@ fn specialize_with(
             return;
         }
         for view in &body.view_params {
+            if view.param_idx == super::LOCAL_OWNED_VIEW_PARAM {
+                continue;
+            }
             let r = usize::from(view.param_idx);
             if r >= usize::from(MAX_JIT_REGISTERS) {
                 return;
@@ -131,6 +134,9 @@ fn specialize_with(
     // assume a fixed extent behind a dynamic prefix check.
     for osr in singles.iter_mut().chain(chains.iter_mut()) {
         for view in &mut osr.region.view_params {
+            if view.param_idx == super::LOCAL_OWNED_VIEW_PARAM {
+                continue;
+            }
             let slot = slots[usize::from(view.param_idx)];
             if slot != u8::MAX
                 && let Some((elem, length)) = extents[usize::from(slot)]

@@ -1119,16 +1119,91 @@ impl TextStorage {
         Self::from_record(record)
     }
 
+    #[inline]
     fn from_record(record: RecordAllocation<'_>) -> InterpreterResult<Self> {
         let RecordAllocation { state, object, payload_size } = record;
         let pointer = object.as_ptr();
         let header = object.header();
-        if !header.is_valid() || header.type_id != TypeId::TEXT
+        if !header.is_valid()
+            || header.type_id != TypeId::TEXT
             || (header.size as usize) < heap::TEXT_RECORD_SIZE
             || payload_size != header.size as usize
         {
             return Err(invalid("Text requires its complete declared record"));
         }
+        // Fast path for producer-stamped `TEXT_INLINE` records: validate all
+        // three fields and inline byte bounds without out-of-line checks.
+        if header.flags.contains(heap::ObjectFlags::TEXT_INLINE) {
+            // SAFETY: `header.size >= TEXT_RECORD_SIZE == 24` and `payload_size == header.size`.
+            let fields = unsafe {
+                pointer.cast::<u8>().add(heap::OBJECT_HEADER_SIZE).cast::<Value>()
+            };
+            let (f0, f1, f2) = unsafe {
+                (
+                    fields.read_unaligned(),
+                    fields.add(1).read_unaligned(),
+                    fields.add(2).read_unaligned(),
+                )
+            };
+            if f1.is_inline_int() && f2.is_inline_int() {
+                let l = super::arith_helpers::inline_int_i64(f1);
+                let c = super::arith_helpers::inline_int_i64(f2);
+                if l >= 0 && c >= 0 {
+                    let len = l as usize;
+                    let capacity = c as usize;
+                    if capacity == 0 || len <= capacity {
+                        let readable = if capacity == 0 {
+                            len
+                        } else {
+                            capacity.saturating_add(1)
+                        };
+                        let inline_start =
+                            pointer as usize + heap::OBJECT_HEADER_SIZE + heap::TEXT_RECORD_SIZE;
+                        let inline_end =
+                            pointer as usize + heap::OBJECT_HEADER_SIZE + payload_size;
+                        if readable == 0 && f0.is_regular_ptr() {
+                            let data = f0.as_ptr::<u8>() as *const u8;
+                            let address = data as usize;
+                            let inline = address >= inline_start && address <= inline_end;
+                            return Ok(Self {
+                                object,
+                                data,
+                                len,
+                                capacity,
+                                inline,
+                            });
+                        }
+                        if f0.is_regular_ptr() {
+                            let data = f0.as_ptr::<u8>() as *const u8;
+                            let address = data as usize;
+                            if address >= inline_start
+                                && address.checked_add(readable).is_some_and(|end| end <= inline_end)
+                            {
+                                return Ok(Self {
+                                    object,
+                                    data,
+                                    len,
+                                    capacity,
+                                    inline: true,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Self::from_record_slow(state, object, payload_size)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn from_record_slow(
+        state: &InterpreterState,
+        object: heap::Object,
+        _payload_size: usize,
+    ) -> InterpreterResult<Self> {
+        let pointer = object.as_ptr();
+        let header = object.header();
         // SAFETY: the entire three-slot record is in the live allocation.
         let (data, len, capacity) = unsafe {
             let fields = pointer.cast::<u8>().add(heap::OBJECT_HEADER_SIZE).cast::<Value>();
@@ -1245,8 +1320,13 @@ impl TextStorage {
                 .is_some_and(|(generation, issued)| {
                     generation != verum_common::cbgr::GEN_UNALLOCATED && issued == epoch
                 })
+        } else if self.inline {
+            // An inline byte region lies strictly inside a live managed Heap
+            // allocation, which is disjoint from raw OS `cbgr_user_allocate`
+            // bridge extents.
+            true
         } else {
-            (self.inline || self.len == 0)
+            self.len == 0
                 && (state.cbgr_bridge_extents.is_empty()
                     || super::cbgr::bridge_extent_room(state, self.data.addr()).is_none())
         };
@@ -1415,15 +1495,26 @@ impl TextStorage {
         Ok(())
     }
 
+    /// Fast read-only slice projection for a verified inline `TextStorage`
+    /// without re-running out-of-line validation.
+    #[inline]
+    pub(crate) fn is_inline(&self) -> bool {
+        self.inline
+    }
+
     /// Release a Text whose `validate_release` check just succeeded with no
     /// intervening guest code. Preserves `MODULE_LITERAL` immutability and
     /// owned CBGR buffer deallocation.
+    #[inline]
     pub fn destroy_validated(self, state: &mut InterpreterState) {
         let flags = self.object.header().flags;
         if flags.contains(heap::ObjectFlags::MODULE_LITERAL) {
             return;
         }
-        if flags.contains(heap::ObjectFlags::TEXT_OWNED_BUFFER) && !self.data.is_null() {
+        if !self.inline
+            && flags.contains(heap::ObjectFlags::TEXT_OWNED_BUFFER)
+            && !self.data.is_null()
+        {
             super::ffi_extended::cbgr_user_deallocate(state, self.data as i64);
         }
         // SAFETY: `validate_release` retained the exact owned record and retired

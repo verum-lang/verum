@@ -27,7 +27,8 @@ use super::backend::{
     has_x86_cvt_fi_calls, is_float_fast_leaf_eligible, is_fused_cmp_dst_dead,
     is_runtime_bridge_item, jit_f64_to_i64_ceil, jit_f64_to_i64_floor, jit_f64_to_i64_round,
     jit_f64_to_i64_trunc, jit_math_exp_f64, jit_math_ln_f64, runtime_list_text_drop_base,
-    runtime_maybe_scalar_drop_base, runtime_scalar_array_type, signed_div_magic, try_match_diamond,
+    runtime_maybe_scalar_drop_base, runtime_owned_record_drop_type_id, runtime_scalar_array_type,
+    signed_div_magic, try_match_diamond,
     view_fixed_len, ArmFloatBinOp, ArmFloatDepth1, ArmFloatExpr, ArmFloatLeaf, ArmFloatUnOp,
     ArmIntBinOp, ArmIntDepth1, ArmIntExpr, ArmIntLeaf, ArmIntUnOp, DiamondCmp, DiamondValue,
     EmittedCode, LoopGprAlloc, PcMapEntry, RegionLiveness, X86CallingConv,
@@ -35,12 +36,14 @@ use super::backend::{
     STATUS_RUNTIME_ERROR,
 };
 use super::runtime_bridge::{
-    jit_rt_call_native_tagged, jit_rt_clone_scalar_list, jit_rt_direct_method,
-    jit_rt_drop_scalar_list, jit_rt_drop_typed_list_text, jit_rt_drop_typed_maybe_scalar,
-    jit_rt_drop_typed_text, jit_rt_list_fill, jit_rt_list_op, jit_rt_list_push_grow,
-    jit_rt_load_const, jit_rt_new_list, jit_rt_new_record, jit_rt_set_record_field, jit_rt_text_op,
-    jit_rt_try_begin, jit_rt_try_end, pack_list_fill_meta, pack_local_view_meta, pack_pc_meta,
-    pack_record_field_meta, record_field_kind_tag, BRIDGE_DEOPT_AT_PC, BRIDGE_ERROR,
+    jit_rt_call_native_ref_owner, jit_rt_call_native_tagged, jit_rt_clone_scalar_list,
+    jit_rt_direct_method, jit_rt_drop_owned_record, jit_rt_drop_scalar_list,
+    jit_rt_drop_typed_list_text, jit_rt_drop_typed_maybe_scalar, jit_rt_drop_typed_text,
+    jit_rt_list_fill, jit_rt_list_op, jit_rt_list_push_grow, jit_rt_load_const, jit_rt_new_list,
+    jit_rt_new_record, jit_rt_set_record_field, jit_rt_text_op, jit_rt_try_begin, jit_rt_try_end,
+    pack_list_fill_meta, pack_local_view_meta, pack_pc_meta, pack_record_field_meta,
+    pack_ref_call_meta, record_field_kind_tag, BRIDGE_DEOPT_AT_PC, BRIDGE_DEOPT_NEXT_PC,
+    BRIDGE_ERROR,
     CTX_OFF_HAS_SLOW_GUARDS, CTX_OFF_LIST_BITS, CTX_OFF_LIST_DATA, CTX_OFF_LIST_LEN,
     CTX_OFF_LOCAL_LIST_CAPS, CTX_OFF_LOCAL_LIST_HDRS, CTX_OFF_SLOT0_BITS, CTX_OFF_SLOT0_DATA,
     CTX_OFF_SLOT0_LEN, CTX_OFF_SLOT1_BITS, CTX_OFF_SLOT1_CONST_ID, CTX_OFF_SLOT1_DATA,
@@ -780,6 +783,16 @@ impl X86PinnedViews {
         }
         asm.emit_load_i64(scratch, R12, i32::from(view_idx) * 16 + 8);
         scratch
+    }
+
+    #[inline]
+    fn reload_view(&self, asm: &mut X86Assembler, view_idx: u8) {
+        if let Some(hw) = self.view_data_reg(view_idx) {
+            asm.emit_load_i64(hw, R12, i32::from(view_idx) * 16);
+        }
+        if let Some(hw) = self.view_len_reg(view_idx) {
+            asm.emit_load_i64(hw, R12, i32::from(view_idx) * 16 + 8);
+        }
     }
 }
 
@@ -4309,6 +4322,73 @@ pub fn emit_region_for_abi(
                     });
                     let ok_pos = asm.pos();
                     asm.patch_rel32(ok_patch, ok_pos);
+                    if view_idx != 0xFF {
+                        pinned.reload_view(&mut asm, view_idx);
+                    }
+                    asm.emit_mov_i64(RAX, NAN_UNIT_HEADER as i64);
+                    asm.emit_store_i64(RBX, i32::from(src.0) * 8, RAX);
+                    if metered {
+                        retire(&mut asm, 1);
+                    }
+                } else if let Some(expected_tid) = runtime_owned_record_drop_type_id(type_ref)
+                    && matches!(
+                        src_kind,
+                        Some(ScalarSlotKind::OwnedRecord { .. } | ScalarSlotKind::Unit)
+                    )
+                {
+                    debug_assert!(cache.snapshot_dirty_for_deopt(&liveness, idx).is_empty());
+                    let rv = cache.read_int(&mut asm, RBX, src.0, R10);
+                    if rv != R10 {
+                        asm.emit_mov_rr(R10, rv);
+                    }
+                    if metered {
+                        asm.emit_load_i64(RAX, RBP, retired_slot);
+                        asm.emit_store_i64(RAX, 0, R14);
+                    }
+                    let meta = pack_local_view_meta(0xFF, src.0, item.pc);
+                    let ctx_disp = match abi {
+                        X86CallingConv::SysV => 16,
+                        X86CallingConv::Win64 => 64,
+                    };
+                    match abi {
+                        X86CallingConv::SysV => {
+                            asm.emit_load_i64(RDI, RBP, ctx_disp);
+                            asm.emit_mov_i64(RSI, meta as i64);
+                            asm.emit_mov_rr(RDX, R10);
+                            asm.emit_mov_i64(RCX, i64::from(expected_tid.0));
+                        }
+                        X86CallingConv::Win64 => {
+                            asm.emit_load_i64(RCX, RBP, ctx_disp);
+                            asm.emit_mov_i64(RDX, meta as i64);
+                            asm.emit_mov_rr(R8, R10);
+                            asm.emit_mov_i64(R9, i64::from(expected_tid.0));
+                        }
+                    }
+                    emit_helper_call(
+                        &mut asm,
+                        abi,
+                        jit_rt_drop_owned_record as *const () as usize,
+                    );
+                    cache.clear();
+                    asm.emit_test_rr(RAX, RAX);
+                    let ok_patch = asm.emit_jcc_rel32_placeholder(CC_E);
+                    asm.emit_cmp_imm(RAX, BRIDGE_ERROR as i32);
+                    let err_patch = asm.emit_jcc_rel32_placeholder(CC_E);
+                    deopt_stubs.push(DeoptStub {
+                        patch_off: err_patch,
+                        status: STATUS_RUNTIME_ERROR,
+                        vbc_pc: item.pc,
+                        flush: X86DeoptFlushState::default(),
+                    });
+                    let deopt_patch = asm.emit_jmp_rel32_placeholder();
+                    deopt_stubs.push(DeoptStub {
+                        patch_off: deopt_patch,
+                        status: STATUS_DEOPT_TO_TIER0,
+                        vbc_pc: item.pc,
+                        flush: X86DeoptFlushState::default(),
+                    });
+                    let ok_pos = asm.pos();
+                    asm.patch_rel32(ok_patch, ok_pos);
                     asm.emit_mov_i64(RAX, NAN_UNIT_HEADER as i64);
                     asm.emit_store_i64(RBX, i32::from(src.0) * 8, RAX);
                     if metered {
@@ -4366,6 +4446,7 @@ pub fn emit_region_for_abi(
                 });
                 let ok_pos = asm.pos();
                 asm.patch_rel32(ok_patch, ok_pos);
+                pinned.reload_view(&mut asm, view_idx);
                 asm.emit_load_i64(R11, RBP, ctx_disp);
                 asm.emit_load_i64(R10, R11, 0);
                 asm.emit_store_i64(RBX, i32::from(dst.0) * 8, R10);
@@ -4424,11 +4505,14 @@ pub fn emit_region_for_abi(
                         asm.emit_or_rr(RAX, RDX);
                         br
                     };
-                    asm.emit_load_i64(RDX, R12, v_i32 * 16); // data
-                    asm.emit_store_sib8(RDX, R11, RAX);
+                    let data_hw = pinned.load_view_data(&mut asm, view_idx, RDX);
+                    asm.emit_store_sib8(data_hw, R11, RAX);
                     asm.emit_mov_rr(R8, R11);
                     asm.emit_add_imm(R8, 1);
                     asm.emit_store_i64(R12, v_i32 * 16 + 8, R8);
+                    if let Some(len_hw) = pinned.view_len_reg(view_idx) {
+                        asm.emit_mov_rr(len_hw, R8);
+                    }
                     asm.emit_mov_i64(RDX, 0x7FF9_0000_0000_0000u64 as i64);
                     asm.emit_or_rr(R8, RDX);
                     asm.emit_load_i64(RAX, RCX, CTX_OFF_LOCAL_LIST_HDRS as i32 + v_i32 * 8);
@@ -4477,11 +4561,13 @@ pub fn emit_region_for_abi(
                     vbc_pc: item.pc,
                     flush: X86DeoptFlushState::default(),
                 });
+                let slow_ok_pos = asm.pos();
+                asm.patch_rel32(ok_patch, slow_ok_pos);
+                pinned.reload_view(&mut asm, view_idx);
                 let done_pos = asm.pos();
                 if let Some(p) = fast_done_patch {
                     asm.patch_rel32(p, done_pos);
                 }
-                asm.patch_rel32(ok_patch, done_pos);
                 cache.clear();
                 if metered {
                     retire(&mut asm, 1);
@@ -6937,7 +7023,108 @@ pub fn emit_region_for_abi(
                 }
                 debug_assert!(cache.snapshot_dirty_for_deopt(&liveness, idx).is_empty());
                 let nc = item.native_callee.as_deref().expect("verified native callee");
-                if nc.callee_is_bridged_tagged {
+                if let Some(rc) = item.ref_call {
+                    let ro = cache.read_int(&mut asm, RBX, rc.owner_reg.0, R10);
+                    if ro != R10 {
+                        asm.emit_mov_rr(R10, ro);
+                    }
+                    if metered {
+                        asm.emit_load_i64(RAX, RBP, retired_slot);
+                        asm.emit_store_i64(RAX, 0, R14);
+                    }
+                    let meta = pack_ref_call_meta(
+                        dst.0,
+                        rc.owner_view_idx,
+                        rc.dst_view_idx,
+                        item.pc,
+                    );
+                    let ctx_disp = match abi {
+                        X86CallingConv::SysV => 16,
+                        X86CallingConv::Win64 => 64,
+                    };
+                    match abi {
+                        X86CallingConv::SysV => {
+                            asm.emit_load_i64(RDI, RBP, ctx_disp);
+                            asm.emit_mov_i64(RSI, meta as i64);
+                            asm.emit_mov_rr(RDX, R10);
+                            asm.emit_mov_i64(RCX, i64::from(nc.callee_func_id.0));
+                        }
+                        X86CallingConv::Win64 => {
+                            asm.emit_load_i64(RCX, RBP, ctx_disp);
+                            asm.emit_mov_i64(RDX, meta as i64);
+                            asm.emit_mov_rr(R8, R10);
+                            asm.emit_mov_i64(R9, i64::from(nc.callee_func_id.0));
+                        }
+                    }
+                    emit_helper_call(
+                        &mut asm,
+                        abi,
+                        jit_rt_call_native_ref_owner as *const () as usize,
+                    );
+                    cache.clear();
+                    asm.emit_test_rr(RAX, RAX);
+                    let ok_patch = asm.emit_jcc_rel32_placeholder(CC_E);
+                    asm.emit_cmp_imm(RAX, BRIDGE_DEOPT_NEXT_PC as i32);
+                    let next_patch = asm.emit_jcc_rel32_placeholder(CC_E);
+                    asm.emit_cmp_imm(RAX, BRIDGE_ERROR as i32);
+                    let err_patch = asm.emit_jcc_rel32_placeholder(CC_E);
+                    deopt_stubs.push(DeoptStub {
+                        patch_off: err_patch,
+                        status: STATUS_RUNTIME_ERROR,
+                        vbc_pc: item.pc,
+                        flush: X86DeoptFlushState::default(),
+                    });
+                    let deopt_patch = asm.emit_jmp_rel32_placeholder();
+                    deopt_stubs.push(DeoptStub {
+                        patch_off: deopt_patch,
+                        status: STATUS_DEOPT_TO_TIER0,
+                        vbc_pc: rc.resume_pc,
+                        flush: X86DeoptFlushState::default(),
+                    });
+                    let next_pos = asm.pos();
+                    asm.patch_rel32(next_patch, next_pos);
+                    asm.emit_load_i64(R11, RBP, ctx_disp);
+                    asm.emit_load_i64(R10, R11, 0);
+                    asm.emit_store_i64(RBX, i32::from(dst.0) * 8, R10);
+                    let next_deopt_patch = asm.emit_jmp_rel32_placeholder();
+                    deopt_stubs.push(DeoptStub {
+                        patch_off: next_deopt_patch,
+                        status: STATUS_DEOPT_TO_TIER0,
+                        vbc_pc: item.next_pc,
+                        flush: X86DeoptFlushState::default(),
+                    });
+                    let ok_pos = asm.pos();
+                    asm.patch_rel32(ok_patch, ok_pos);
+                    if rc.dst_view_idx != 0xFF {
+                        pinned.reload_view(&mut asm, rc.dst_view_idx);
+                    }
+                    asm.emit_load_i64(R11, RBP, ctx_disp);
+                    if nc.callee_return_kind == ScalarSlotKind::Float {
+                        asm.emit_movsd_load(XMM0, R11, 0);
+                        if let Some(pfp) = cache.find_promoted_fp(dst.0) {
+                            asm.emit_movapd_rr(pfp, XMM0);
+                        } else {
+                            let xd = cache.alloc_fp_dst(
+                                &mut asm,
+                                RBX,
+                                &liveness,
+                                idx,
+                                dst.0,
+                                255,
+                                255,
+                            );
+                            asm.emit_movapd_rr(xd, XMM0);
+                            cache.finish_float_xmm_store(&mut asm, RBX, dst.0, XMM0, need_mem);
+                        }
+                    } else {
+                        asm.emit_load_i64(R10, R11, 0);
+                        let rd = cache.alloc_gpr_dst(&mut asm, RBX, &liveness, idx, dst.0, 255, 255);
+                        if rd != R10 {
+                            asm.emit_mov_rr(rd, R10);
+                        }
+                        cache.finish_int_store(&mut asm, RBX, dst.0, rd, need_mem);
+                    }
+                } else if nc.callee_is_bridged_tagged {
                     let arg0_reg = args.start.0;
                     let ra = cache.read_int(&mut asm, RBX, arg0_reg, R10);
                     if ra != R10 {

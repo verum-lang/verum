@@ -27,7 +27,7 @@ const SMALL_MAX: usize = 8 * MIN_ALIGNMENT;
 const MEDIUM_CLASSES: usize = 12;
 // A single live object can pin its whole page. Bound ordinary medium pages per
 // class; overflow allocations use standalone storage until a slot frees up.
-const MEDIUM_PAGE_LIMIT: u8 = 3;
+const MEDIUM_PAGE_LIMIT: u8 = 16;
 const PAGED_MAX: usize = 512;
 const SMALL_CLASSES: usize = SMALL_MAX / MIN_ALIGNMENT + 1;
 const CLASSES: usize = SMALL_CLASSES + MEDIUM_CLASSES;

@@ -25925,7 +25925,10 @@ impl VbcCodegen {
         &mut self, value: &Expr, size_reg: Reg, known_count: Option<usize>,
         list_element: Option<&crate::types::TypeRef>, expected: Option<&crate::types::TypeRef>,
     ) -> CodegenResult<Reg> {
-        let result = self.emit_empty_list(list_element, Some(size_reg), 0);
+        let cap_hint = known_count
+            .and_then(|n| u16::try_from(n).ok())
+            .unwrap_or(0);
+        let result = self.emit_empty_list(list_element, Some(size_reg), cap_hint);
 
         let (initializer, declaration) = self.compile_array_operand(value, expected)?;
         let element = declaration.ok_or_else(|| CodegenError::with_span(
