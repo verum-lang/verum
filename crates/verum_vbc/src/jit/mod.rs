@@ -1426,6 +1426,7 @@ impl JitCache {
         let mut chains = List::new();
         #[cfg(feature = "dispatch_samples")]
         let mut scan = osr_samples::LoopScan::default();
+        let mut scalars = verify::ScalarCalls::new(module, metered);
         let verified_loops = candidate.verify_scanned(
             module,
             &mut chains,
@@ -1435,18 +1436,8 @@ impl JitCache {
                 if callee_id.0 as usize >= self.verified_functions {
                     return CalleeResolution::Unavailable;
                 }
-                if let Some((kind, bits)) =
-                    verify::classify_const_getter(module, callee_id, &module.typed_facts)
-                {
-                    return CalleeResolution::ConstGetter { bits, kind };
-                }
-                if metered {
-                    return CalleeResolution::Unavailable;
-                }
-                if let Some(leaf) =
-                    verify::classify_inline_leaf(module, callee_id, &module.typed_facts)
-                {
-                    return CalleeResolution::InlineLeaf(leaf);
+                if let Some(lowering) = scalars.resolve(callee_id) {
+                    return lowering;
                 }
                 match self.compile_callee_for_osr(module, callee_id, 1) {
                     CalleeResolution::Native(nc) => CalleeResolution::Native(nc),
@@ -1836,6 +1827,7 @@ impl JitCache {
         self.slots[idx] = JitSlot::Compiling;
         let metered = *self.metered.get_or_insert(false);
         let mut pending = None;
+        let mut scalars = verify::ScalarCalls::new(module, metered);
         let verified = verify::verify_resolved_region(
             module,
             func_id,
@@ -1849,22 +1841,10 @@ impl JitCache {
                 if callee_id.0 as usize >= self.verified_functions {
                     return CalleeResolution::Unavailable;
                 }
-                if let Some((kind, bits)) =
-                    verify::classify_const_getter(module, callee_id, &module.typed_facts)
-                {
-                    return CalleeResolution::ConstGetter { bits, kind };
+                if let Some(lowering) = scalars.resolve(callee_id) {
+                    return lowering;
                 }
-                if metered {
-                    // A failing native call would resume at the caller's Call
-                    // and replay the child's steps. Keep separate VM frames.
-                    CalleeResolution::Unavailable
-                } else if let Some(leaf) =
-                    verify::classify_inline_leaf(module, callee_id, &module.typed_facts)
-                {
-                    CalleeResolution::InlineLeaf(leaf)
-                } else {
-                    self.compile_callee(module, callee_id, depth + 1)
-                }
+                self.compile_callee(module, callee_id, depth + 1)
             },
         );
         #[cfg(feature = "dispatch_samples")]

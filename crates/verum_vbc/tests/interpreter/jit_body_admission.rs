@@ -1055,3 +1055,76 @@ fn live_osr_loop_survives_a_later_publication_failure() {
     assert_eq!(cache.arena_code_bytes(), bytes);
     assert_eq!(cache.live_frame_exits().returned, returned + 1);
 }
+
+#[test]
+fn shared_lowering_is_image_local_and_only_literals_cross_metering() {
+    let mut m = VbcModule::new("scalar_site_plan".into());
+    let mut add = |name: &str, ops: &[I]| {
+        let mut f = FunctionDescriptor::new(m.intern_string(name));
+        f.id = FunctionId(m.functions.len() as u32);
+        f.register_count = 1;
+        f.return_type = TypeRef::Concrete(TypeId::INT);
+        f.bytecode_offset = m.bytecode.len() as u32;
+        f.bytecode_length = encode_instructions_with_fixup(ops, &mut m.bytecode) as u32;
+        m.add_function(f)
+    };
+    let ops = [
+        I::Nop,
+        I::LoadI {
+            dst: Reg(0),
+            value: 42,
+        },
+        I::Ret { value: Reg(0) },
+    ];
+    let literal = add("literal", &ops[1..]);
+    let leaf = add("leaf", &ops);
+    m.header.function_table_count = 2;
+    m.typed_facts = TypedExecutionFacts::derive_for_module(&m);
+    let mut normal = verify::ScalarCalls::new(&m, false);
+    let mut limited = verify::ScalarCalls::new(&m, true);
+    for cursor in [&mut normal, &mut limited] {
+        for _ in 0..2 {
+            assert!(matches!(
+                cursor.resolve(literal),
+                Some(CalleeResolution::ConstGetter {
+                    kind: ScalarSlotKind::Int,
+                    bits: 42
+                })
+            ));
+        }
+    }
+    let get_leaf = |calls: &mut verify::ScalarCalls<'_>| match calls.resolve(leaf) {
+        Some(CalleeResolution::InlineLeaf(body)) => body,
+        other => panic!("unexpected leaf resolution {other:?}"),
+    };
+    let a = get_leaf(&mut normal);
+    let b = get_leaf(&mut normal);
+    assert!(std::ptr::eq(&*a, &*b));
+    assert_eq!(limited.resolve(leaf), Some(CalleeResolution::Unavailable));
+    assert_eq!(normal.resolve(FunctionId(2)), None);
+    // Change the same physical declaration with facts from the old body.
+    // The next admission must reject even a perfectly valid literal.
+    let at = m.functions[literal.0 as usize].bytecode_offset as usize;
+    let mut replacement = Default::default();
+    encode_instructions_with_fixup(
+        &[
+            I::LoadI {
+                dst: Reg(0),
+                value: 43,
+            },
+            I::Ret { value: Reg(0) },
+        ],
+        &mut replacement,
+    );
+    assert_eq!(
+        replacement.len(),
+        m.functions[literal.0 as usize].bytecode_length as usize
+    );
+    m.bytecode[at..at + replacement.len()].copy_from_slice(&replacement);
+    assert_eq!(verify::ScalarCalls::new(&m, false).resolve(literal), None);
+    m.typed_facts = TypedExecutionFacts::derive_for_module(&m);
+    assert!(matches!(
+        verify::ScalarCalls::new(&m, true).resolve(literal),
+        Some(CalleeResolution::ConstGetter { bits: 43, .. })
+    ));
+}

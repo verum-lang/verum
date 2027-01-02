@@ -708,6 +708,138 @@ fn exact_float_literal(value: f64) -> bool {
     crate::value::Value::try_from_f64_bits(value.to_bits()).is_some()
 }
 
+/// A single body borrowed from the exact image being checked. Both lowering
+/// choices use this proof; it cannot outlive the module or its typed facts.
+struct ScalarBody<'a> {
+    module: &'a VbcModule,
+    id: FunctionId,
+    fact: &'a crate::typed_facts::FunctionExecutionFact,
+    registers: u16,
+    bytes: &'a [u8],
+}
+
+impl<'a> ScalarBody<'a> {
+    fn check(
+        module: &'a VbcModule,
+        id: FunctionId,
+        facts: &'a TypedExecutionFacts,
+    ) -> Option<Self> {
+        let fact = facts.get(id)?;
+        if !fact.pure_no_alloc
+            || !is_scalar_rep(fact.return_rep)
+            || !fact.param_reps.iter().all(|&r| is_scalar_rep(r))
+        {
+            return None;
+        }
+        let desc = module.get_function(id)?;
+        if desc.id != id
+            || desc.params.len() != fact.param_reps.len()
+            || fact.param_reps.len() != fact.param_ownership.len()
+            || desc.register_count == 0
+            || desc.requires_intrinsic_implementation()
+            || !permits_native_body(module, desc)
+        {
+            return None;
+        }
+        let start = desc.bytecode_offset as usize;
+        let end = start.checked_add(desc.bytecode_length as usize)?;
+        let bytes = module.bytecode.get(start..end)?;
+        if bytes.is_empty()
+            || TypedExecutionFacts::function_bytecode_digest(module, id).ok()?
+                != fact.bytecode_digest
+        {
+            return None;
+        }
+        Some(Self {
+            module,
+            id,
+            fact,
+            registers: desc.register_count,
+            bytes,
+        })
+    }
+
+    fn getter(&self) -> Option<(ScalarSlotKind, i64)> {
+        if !self.fact.param_reps.is_empty() {
+            return None;
+        }
+        let mut off = 0;
+        let first = decode_instruction(self.bytes, &mut off).ok()?;
+        let (dst, kind, bits) = scalar_literal(self.module, &first)?;
+        let Instruction::Ret { value } = decode_instruction(self.bytes, &mut off).ok()? else {
+            return None;
+        };
+        if off != self.bytes.len()
+            || dst != value
+            || dst.0 >= self.registers
+            || rep_to_slot_kind(self.fact.return_rep) != kind
+        {
+            return None;
+        }
+        Some((kind, bits))
+    }
+}
+
+/// Only immutable facts of a callee belong here. Dynamic links, depth
+/// limits and unavailable native entries are re-evaluated at every call.
+#[derive(Clone)]
+enum Lowering {
+    Literal(ScalarSlotKind, i64),
+    Inline(Shared<InlineLeafBody>),
+}
+
+pub(super) struct ScalarCalls<'m> {
+    module: &'m VbcModule,
+    metered: bool,
+    last: Option<(FunctionId, Option<Lowering>)>,
+}
+
+impl<'m> ScalarCalls<'m> {
+    pub(super) fn new(module: &'m VbcModule, metered: bool) -> Self {
+        Self {
+            module,
+            metered,
+            last: None,
+        }
+    }
+
+    fn lower(&self, id: FunctionId) -> Option<Lowering> {
+        let facts = &self.module.typed_facts;
+        if self.metered && !facts.get(id)?.param_reps.is_empty() {
+            return None;
+        }
+        let body = ScalarBody::check(self.module, id, facts)?;
+        if let Some((kind, bits)) = body.getter() {
+            return Some(Lowering::Literal(kind, bits));
+        }
+        if self.metered {
+            return None;
+        }
+        inline_body(&body).map(Lowering::Inline)
+    }
+
+    /// None asks the caller to attempt its own live link. Under a budget
+    /// only a two-instruction constant can avoid a separate child frame.
+    pub(super) fn resolve(&mut self, id: FunctionId) -> Option<CalleeResolution> {
+        let result = match &self.last {
+            Some((previous, lowering)) if *previous == id => lowering.clone(),
+            _ => {
+                let choice = self.lower(id);
+                self.last = Some((id, choice.clone()));
+                choice
+            }
+        };
+        match result {
+            Some(Lowering::Literal(kind, bits)) => {
+                Some(CalleeResolution::ConstGetter { kind, bits })
+            }
+            Some(Lowering::Inline(body)) => Some(CalleeResolution::InlineLeaf(body)),
+            None if self.metered => Some(CalleeResolution::Unavailable),
+            None => None,
+        }
+    }
+}
+
 /// Recognize a verified, pure, zero-argument 2-instruction constant getter
 /// (`Load{K,I,SmallI,F,True,False} r; Ret r`) in the same module. Because it
 /// performs zero branches, zero allocations, zero faults, and retires exactly
@@ -718,42 +850,10 @@ pub(crate) fn classify_const_getter(
     callee_id: FunctionId,
     facts: &TypedExecutionFacts,
 ) -> Option<(ScalarSlotKind, i64)> {
-    let fact = facts.get(callee_id)?;
-    if !fact.pure_no_alloc || !fact.param_reps.is_empty() || !is_scalar_rep(fact.return_rep) {
+    if !facts.get(callee_id)?.param_reps.is_empty() {
         return None;
     }
-    let desc = module.get_function(callee_id)?;
-    if desc.id != callee_id
-        || !desc.params.is_empty()
-        || !fact.param_ownership.is_empty()
-        || desc.register_count == 0
-        || !permits_native_body(module, desc)
-        || desc.requires_intrinsic_implementation()
-    {
-        return None;
-    }
-    if TypedExecutionFacts::function_bytecode_digest(module, callee_id).ok()?
-        != fact.bytecode_digest
-    {
-        return None;
-    }
-    let start = desc.bytecode_offset as usize;
-    let end = start.checked_add(desc.bytecode_length as usize)?;
-    let body = module.bytecode.get(start..end)?;
-    let mut off = 0usize;
-    let first = decode_instruction(body, &mut off).ok()?;
-    let second = decode_instruction(body, &mut off).ok()?;
-    if off != body.len() {
-        return None;
-    }
-    let Instruction::Ret { value: ret_reg } = second else {
-        return None;
-    };
-    let (dst, kind, bits) = scalar_literal(module, &first)?;
-    if dst != ret_reg || dst.0 >= desc.register_count || rep_to_slot_kind(fact.return_rep) != kind {
-        return None;
-    }
-    Some((kind, bits))
+    ScalarBody::check(module, callee_id, facts)?.getter()
 }
 
 fn scalar_literal(module: &VbcModule, op: &Instruction) -> Option<(Reg, ScalarSlotKind, i64)> {
@@ -785,37 +885,18 @@ pub(crate) fn classify_inline_leaf(
     callee_id: FunctionId,
     facts: &TypedExecutionFacts,
 ) -> Option<Shared<InlineLeafBody>> {
-    let fact = facts.get(callee_id)?;
-    if !fact.pure_no_alloc
-        || !is_scalar_rep(fact.return_rep)
-        || !fact.param_reps.iter().all(|&r| is_scalar_rep(r))
-    {
-        return None;
-    }
-    let desc = module.get_function(callee_id)?;
-    if desc.id != callee_id
-        || desc.params.len() != fact.param_reps.len()
-        || fact.param_reps.len() != fact.param_ownership.len()
-        || desc.register_count == 0
-        || desc.register_count > MAX_INLINE_LEAF_REGS
-        || !permits_native_body(module, desc)
-        || desc.requires_intrinsic_implementation()
-    {
-        return None;
-    }
-    if TypedExecutionFacts::function_bytecode_digest(module, callee_id).ok()?
-        != fact.bytecode_digest
-    {
-        return None;
-    }
-    let start = desc.bytecode_offset as usize;
-    let end = start.checked_add(desc.bytecode_length as usize)?;
-    let body = module.bytecode.get(start..end)?;
-    if body.is_empty() {
-        return None;
-    }
+    inline_body(&ScalarBody::check(module, callee_id, facts)?)
+}
 
-    let reg_limit = desc.register_count;
+fn inline_body(candidate: &ScalarBody<'_>) -> Option<Shared<InlineLeafBody>> {
+    let module = candidate.module;
+    let body = candidate.bytes;
+    let fact = candidate.fact;
+    let callee_id = candidate.id;
+    let reg_limit = candidate.registers;
+    if reg_limit > MAX_INLINE_LEAF_REGS {
+        return None;
+    }
     let reg_ok = |r: Reg| r.0 < reg_limit;
 
     let mut raw: Vec<(u32, u32, Instruction, Option<i64>)> = Vec::new();
