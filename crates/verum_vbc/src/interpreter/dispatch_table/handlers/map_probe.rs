@@ -24,6 +24,8 @@ use crate::types::{TypeId, TypeRef};
 use crate::value::{Capabilities, Value};
 use std::mem::align_of;
 
+mod projection;
+
 fn invalid(message: impl Into<verum_common::Text>) -> InterpreterError {
     InterpreterError::InvalidOperand {
         message: message.into().into_string(),
@@ -790,6 +792,7 @@ pub(crate) fn classify_direct_method(
             if let Some(maybe_tid) = f
                 .parent_type
                 .filter(|id| is_canonical_maybe_sum(module, *id))
+                .filter(|id| projection::proves_projection(module, f, *id, true))
             {
                 DirectMethodKind::MaybeUnwrapOr { maybe_tid }
             } else {
@@ -800,6 +803,7 @@ pub(crate) fn classify_direct_method(
             if let Some(maybe_tid) = f
                 .parent_type
                 .filter(|id| is_canonical_maybe_sum(module, *id))
+                .filter(|id| projection::proves_projection(module, f, *id, false))
             {
                 DirectMethodKind::MaybeUnwrap { maybe_tid }
             } else {

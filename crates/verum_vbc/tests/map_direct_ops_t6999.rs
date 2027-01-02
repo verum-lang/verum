@@ -717,3 +717,104 @@ public fn exercise_maybe_unwrap_none_panics() -> Int {
         "expected Maybe unwrap None panic, got: {err_m}"
     );
 }
+
+// T7027: the method, nominal receiver and witnesses have the same spelling
+// as in core. Each VM must still observe the selected source definition.
+fn check_selected_maybe_body(
+    method: &str,
+    variant: &str,
+    call: &str,
+    expected: Result<i64, &str>,
+) {
+    use verum_vbc::interpreter::InterpreterError;
+
+    let src = format!(
+        r#"
+module core.base.maybe;
+
+public type Maybe<T> is None | Some(T);
+implement<T> Maybe<T> {{
+    {method}
+}}
+public fn select() -> Int {{
+    let a: Maybe<Int> = Maybe.{variant};
+    a.{call}
+}}
+"#
+    );
+    let module = Arc::new(compile("core.base.maybe", &src).unwrap());
+    let f = find_fn(&module, "select");
+    for limit in [200_000, 0] {
+        let mut vm = Interpreter::try_new_validated(module.clone()).unwrap();
+        vm.state.config.max_instructions = limit;
+        let actual = match vm.execute_function(f) {
+            Ok(v) => Ok(v.try_as_i64().expect("select returns Int")),
+            Err(
+                InterpreterError::Panic { message }
+                | InterpreterError::LocatedPanic { message, .. },
+            ) => Err(message),
+            Err(err) => panic!("unexpected error at limit {limit} for {call}: {err}"),
+        };
+        assert_eq!(
+            actual.as_ref().copied().map_err(|message| message.as_str()),
+            expected,
+            "limit {limit}, Maybe.{variant}.{call} with {method}"
+        );
+    }
+}
+
+#[test]
+fn selected_maybe_body_is_observable() {
+    let standard = r#"
+    public fn unwrap_or(self, default: T) -> T {
+        match self {
+            Maybe.Some(v) => v,
+            Maybe.None => default,
+        }
+    }"#;
+    let alternate = standard.replace("Maybe.Some(v) => v", "Maybe.Some(v) => default");
+    check_selected_maybe_body(standard, "Some(7)", "unwrap_or(91)", Ok(7));
+    check_selected_maybe_body(&alternate, "Some(7)", "unwrap_or(91)", Ok(91));
+}
+
+#[test]
+fn selected_maybe_unwrap_can_return_a_different_integer() {
+    check_selected_maybe_body(
+        r#"public fn unwrap(self) -> Int {
+            match self {
+                Maybe.Some(v) => 43,
+                Maybe.None => panic("missing"),
+            }
+        }"#,
+        "Some(7)",
+        "unwrap()",
+        Ok(43),
+    );
+}
+
+#[test]
+fn selected_maybe_reordered_arms_preserve_the_none_action() {
+    let reordered = r#"public fn unwrap_or(self, default: T) -> T {
+        match self {
+            Maybe.None => panic("selected None"),
+            Maybe.Some(v) => v,
+        }
+    }"#;
+    check_selected_maybe_body(reordered, "Some(7)", "unwrap_or(91)", Ok(7));
+    check_selected_maybe_body(reordered, "None", "unwrap_or(91)", Err("selected None"));
+}
+
+#[test]
+fn selected_maybe_unwrap_preserves_action_before_payload_return() {
+    check_selected_maybe_body(
+        r#"public fn unwrap(self) -> T {
+            match self {
+                Maybe.Some(v) => { panic("before payload"); v },
+                Maybe.None => panic("missing"),
+            }
+        }"#,
+        "Some(7)",
+        "unwrap()",
+        Err("before payload"),
+    );
+}
