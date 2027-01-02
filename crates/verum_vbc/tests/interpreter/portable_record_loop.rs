@@ -1196,6 +1196,30 @@ fn return_gaps_require_explicit_control_and_reachable_exits() {
 }
 
 #[test]
+fn portable_return_gap_checks_dead_edges_before_renumbering_live_ones() {
+    let mut code = side_loop(CompareOp::Gt);
+    let (module, loops) = side_graph(&code);
+    assert_eq!(loops.len(), 1);
+    let mut cursor = 0;
+    let pcs = code.each_ref().map(|_| {
+        let pc = cursor as u32;
+        crate::bytecode::decode_instruction(&module.bytecode, &mut cursor).unwrap();
+        pc
+    });
+    // The Ret at 11 drops slots 12 and 13. Both the branch across
+    // this gap and the backedge after it keep their original wire PCs.
+    let ops = &loops[0].region.instructions;
+    assert_eq!(ops[6].branch_target, Some((9, pcs[14], false)));
+    assert_eq!(ops[11].branch_target, Some((0, pcs[3], true)));
+    assert_eq!(ops[0].branch_target, Some((12, pcs[17], false)));
+
+    // The end sentinel is a relocation boundary but has no instruction.
+    // Even a discarded jump must be checked before trimming the graph.
+    code[13] = I::Jmp { offset: 6 };
+    assert!(side_graph(&code).1.is_empty());
+}
+
+#[test]
 fn exits_cannot_smuggle_other_operations_or_inconsistent_metadata() {
     let (m, regions) = side_graph(&side_loop(CompareOp::Gt));
     let region = &regions[0];

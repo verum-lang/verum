@@ -4545,6 +4545,9 @@ fn slot_kind_to_osr_entry_kind(kind: ScalarSlotKind) -> Option<OsrEntryKind> {
     }
 }
 
+mod sites;
+use sites::{Sites, Step};
+
 #[derive(Clone, Copy)]
 struct OsrDirectMethodSite {
     resume_idx: usize,
@@ -4823,11 +4826,19 @@ fn verify_loop_regions(
     // the wire relocation inventory in place without cloning case lists.
     let mut is_cfg_target = vec![false; total_instrs];
     let mut complete_targets = true;
-    for (_, next_pc, instr) in decoded.iter_mut() {
+    // Normal flow has one optional branch per instruction. Switch arms,
+    // handlers and recovery offsets forbid interior entry as well, but
+    // must not become extra normal successors in the liveness solver.
+    let mut full_targets = List::from_elem(None, total_instrs);
+    for (source, (_, next_pc, instr)) in decoded.iter_mut().enumerate() {
+        let ordinary = branch_target(instr, *next_pc).is_some();
         crate::bytecode::map_control_offsets(instr, |offset| {
             let target = i64::from(*next_pc) + i64::from(offset);
             if let Some(&idx) = u32::try_from(target).ok().and_then(|pc| pc_to_full_idx.get(&pc)) {
                 is_cfg_target[idx] = true;
+                if ordinary {
+                    full_targets[source] = Some(idx);
+                }
             } else {
                 complete_targets = false;
             }
@@ -4843,26 +4854,12 @@ fn verify_loop_regions(
     // prove non-escaping `Ref -> ChkRef -> Deref` triples and `MapInsert`
     // `RefLocal` temporaries dead before building `address_taken`.
     let mut early_fn_live: Option<List<RegisterSet>> = None;
-    // 0 = none, 1 = Ref, 2 = ChkRef, 3 = Deref
-    let mut inline_ref_deref_role: Vec<u8> = vec![0; total_instrs];
-    let mut inline_ref_deref_src: Vec<Option<Reg>> = vec![None; total_instrs];
-    // 0 = none, 1 = RefLocal, 2 = SetCallWitness, 3 = CallM
-    let mut direct_method_role: Vec<u8> = vec![0; total_instrs];
-    let mut direct_method_site: Vec<Option<OsrDirectMethodSite>> = vec![None; total_instrs];
+    let mut sites = Sites::new(total_instrs);
     if !allow_returns {
-        let mut early_targets: Vec<Option<usize>> = vec![None; total_instrs];
-        for (idx, &(_, next_pc, ref instr)) in decoded.iter().enumerate() {
-            if let Some(target) = branch_target(instr, next_pc)
-                && let Some(&target_idx) =
-                    u32::try_from(target).ok().and_then(|pc| pc_to_full_idx.get(&pc))
-            {
-                early_targets[idx] = Some(target_idx);
-            }
-        }
         let live = compute_function_liveness(
             &decoded,
             &pc_to_full_idx,
-            &early_targets,
+            &full_targets,
             usize::from(desc.register_count),
         );
         for idx in 0..total_instrs {
@@ -4894,11 +4891,7 @@ fn verify_loop_regions(
                     .get(idx + 4)
                     .is_some_and(|l| l.contains(usize::from(r_out.0)))
             {
-                inline_ref_deref_role[idx] = 1;
-                inline_ref_deref_role[idx + 1] = 2;
-                inline_ref_deref_role[idx + 2] = 3;
-                inline_ref_deref_src[idx] = Some(r_val);
-                inline_ref_deref_src[idx + 2] = Some(r_val);
+                sites.record_borrow(idx, r_val);
             }
             if let Some(site) = classify_osr_direct_method(
                 module,
@@ -4908,17 +4901,7 @@ fn verify_loop_regions(
                 reg_limit,
                 idx,
             ) {
-                if site.entry.step_count == 3 {
-                    direct_method_role[site.resume_idx] = 1;
-                    direct_method_site[site.resume_idx] = Some(site);
-                    direct_method_role[site.resume_idx + 1] = 2;
-                    direct_method_site[site.resume_idx + 1] = Some(site);
-                } else {
-                    direct_method_role[site.resume_idx] = 2;
-                    direct_method_site[site.resume_idx] = Some(site);
-                }
-                direct_method_role[idx] = 3;
-                direct_method_site[idx] = Some(site);
+                sites.record_method(site);
             }
         }
         early_fn_live = Some(live);
@@ -4927,7 +4910,7 @@ fn verify_loop_regions(
     let mut address_taken = RegisterSet::default();
     for (idx, &(_, _, ref instr)) in decoded.iter().enumerate() {
         match instr {
-            Instruction::Ref { src, .. } if inline_ref_deref_role[idx] == 1 => {
+            Instruction::Ref { src, .. } if sites.at(idx) == Step::Borrow => {
                 if src.0 >= desc.register_count {
                     return results;
                 }
@@ -4957,15 +4940,10 @@ fn verify_loop_regions(
                 if src.0 >= desc.register_count {
                     return results;
                 }
-                let by_value_direct = direct_method_role[idx] == 3
-                    && matches!(
-                        direct_method_site[idx],
-                        Some(s) if matches!(
-                            s.entry.kind,
-                            crate::interpreter::dispatch_table::handlers::map_probe::DirectMethodKind::MaybeUnwrapOr { .. }
-                                | crate::interpreter::dispatch_table::handlers::map_probe::DirectMethodKind::MaybeUnwrap { .. }
-                        )
-                    );
+                let by_value_direct = sites.call(idx).is_some_and(|s| {
+                    use crate::interpreter::dispatch_table::handlers::map_probe::DirectMethodKind;
+                    matches!(s.entry.kind, DirectMethodKind::MaybeUnwrapOr { .. } | DirectMethodKind::MaybeUnwrap { .. })
+                });
                 if by_value_direct {
                     continue;
                 }
@@ -5199,58 +5177,53 @@ fn verify_loop_regions(
             scalar_return(op) || (!matches!(op, Instruction::Call { .. }) && is_osr_op_allowed(op))
         });
     if returns {
-        let mut targeted = List::from_elem(false, total_instrs);
-        for (_, next, op) in &decoded {
-            if let Some(target) = branch_target(op, *next) {
-                let Some(&index) = u32::try_from(target)
-                    .ok()
-                    .and_then(|pc| pc_to_full_idx.get(&pc))
-                else {
-                    return results;
-                };
-                targeted[index] = true;
-            }
+        if !complete_targets {
+            return results;
         }
         let mut gap = false;
         let mut index = 0;
         decoded.retain(|(_, _, op)| {
-            let keep = !gap || targeted[index];
+            let keep = !gap || is_cfg_target[index];
             index += 1;
             if keep {
                 gap = scalar_return(op);
             }
             keep
         });
-        pc_to_full_idx.clear();
-        for (i, (pc, _, _)) in decoded.iter().enumerate() {
-            pc_to_full_idx.insert(*pc, i);
+        // Only a trimmed portable body has new instruction indices.
+        if decoded.len() != total_instrs {
+            pc_to_full_idx.clear();
+            for (i, (pc, _, _)) in decoded.iter().enumerate() {
+                pc_to_full_idx.insert(*pc, i);
+            }
+            full_targets.clear();
+            for (_, next, op) in &decoded {
+                let edge = if let Some(target) = branch_target(op, *next) {
+                    let Some(&to) = u32::try_from(target).ok().and_then(|pc| pc_to_full_idx.get(&pc)) else {
+                        return results;
+                    };
+                    Some(to)
+                } else {
+                    None
+                };
+                full_targets.push(edge);
+            }
         }
     }
     let total_instrs = decoded.len();
-    let mut full_targets: Vec<Option<usize>> = vec![None; total_instrs];
     let mut backedges: Vec<(usize, usize)> = Vec::new();
     let mut cold_deopt_backedges: Vec<(usize, usize)> = Vec::new();
     #[cfg(feature = "dispatch_samples")]
     let mut first_back_target = None;
-    let is_osr_idx_allowed = |k: usize| -> bool {
-        is_osr_op_allowed(&decoded[k].2)
-            || (!allow_returns
-                && (inline_ref_deref_role.get(k).copied().unwrap_or(0) != 0
-                    || direct_method_role.get(k).copied().unwrap_or(0) != 0))
+    let is_osr_idx_allowed = |k: usize| {
+        is_osr_op_allowed(&decoded[k].2) || sites.at(k) != Step::Plain
     };
     let mut span_allowed = osr_span_filter(|k| {
         let op = &decoded[k].2;
         is_osr_idx_allowed(k) || (returns && scalar_return(op))
     });
     for (idx, &(_, next_pc, ref instr)) in decoded.iter().enumerate() {
-        if let Some(target) = branch_target(instr, next_pc) {
-            let Some(&target_idx) = u32::try_from(target).ok().and_then(|pc| pc_to_full_idx.get(&pc)) else {
-                // Invalid transfers cannot certify a new single-entry graph.
-                trace_scan!(note(None, "scan_invalid_target", Some(decoded[idx].0)));
-                chains = None;
-                continue;
-            };
-            full_targets[idx] = Some(target_idx);
+        if let Some(target_idx) = full_targets[idx] {
             #[cfg(feature = "dispatch_samples")]
             if target_idx <= idx {
                 first_back_target.get_or_insert(decoded[target_idx].0);
@@ -5267,6 +5240,9 @@ fn verify_loop_regions(
                     cold_deopt_backedges.push((target_idx, idx));
                 }
             }
+        } else if !complete_targets && branch_target(instr, next_pc).is_some() {
+            trace_scan!(note(None, "scan_invalid_target", Some(decoded[idx].0)));
+            chains = None;
         }
     }
 
@@ -5533,16 +5509,16 @@ fn verify_loop_regions(
             let valid = match instr {
                 Instruction::Ret { .. } => returns && scalar_return(instr),
                 Instruction::Concat { .. } => closed_concat,
-                Instruction::Ref { .. } if !allow_returns && inline_ref_deref_role[full_idx] == 1 => {
+                Instruction::Ref { .. } if sites.at(full_idx) == Step::Borrow => {
                     full_idx + 2 <= end_idx
                 }
                 Instruction::ChkRef { .. }
-                    if !allow_returns && inline_ref_deref_role[full_idx] == 2 =>
+                    if sites.at(full_idx) == Step::Check =>
                 {
                     full_idx >= start_idx + 1 && full_idx + 1 <= end_idx
                 }
                 Instruction::Deref { .. }
-                    if !allow_returns && inline_ref_deref_role[full_idx] == 3 =>
+                    if matches!(sites.at(full_idx), Step::Deref(_)) =>
                 {
                     full_idx >= start_idx + 2
                 }
@@ -5552,9 +5528,9 @@ fn verify_loop_regions(
                     if !allow_returns
                         && !joining
                         && !closed_concat
-                        && direct_method_role[full_idx] != 0 =>
+                        && sites.at(full_idx).is_method() =>
                 {
-                    direct_method_site[full_idx].is_some_and(|site| {
+                    sites.method(full_idx).is_some_and(|site| {
                         site.resume_idx >= start_idx && site.call_idx <= end_idx
                     })
                 }
@@ -5702,7 +5678,7 @@ fn verify_loop_regions(
                     | Instruction::CloneTyped { type_ref: TypeRef::Concrete(TypeId::TEXT), .. })
                 || matches!(instr, Instruction::DropTyped { type_ref, .. }
                     if super::backend::is_maybe_scalar_drop_type(module, type_ref).is_some())
-                || (!allow_returns && direct_method_role.get(full_idx).copied().unwrap_or(0) != 0)
+                || sites.at(full_idx).is_method()
                 || (matches!(instr, Instruction::Call { .. })
                     && loop_native_callees
                         .binary_search_by_key(&rel, |&(site, _)| site)
@@ -5740,36 +5716,7 @@ fn verify_loop_regions(
                 }
             }
         }
-        // Keep atomic multi-instruction sequences (`Ref->ChkRef->Deref` and
-        // `DirectMethod`) intact: if any member became a cold deopt barrier,
-        // demote the entire sequence to `loop_deopt` together.
-        if !allow_returns {
-            for rel in 0..body_len {
-                let full_idx = start_idx + rel;
-                if inline_ref_deref_role[full_idx] == 1 && rel + 2 < body_len
-                    && (loop_deopt[rel] || loop_deopt[rel + 1] || loop_deopt[rel + 2])
-                {
-                    loop_deopt[rel] = true;
-                    loop_deopt[rel + 1] = true;
-                    loop_deopt[rel + 2] = true;
-                    has_cold_deopt = true;
-                }
-                if direct_method_role[full_idx] == 3
-                    && let Some(site) = direct_method_site[full_idx]
-                    && site.resume_idx >= start_idx
-                    && site.call_idx <= end_idx
-                {
-                    let r_start = site.resume_idx - start_idx;
-                    let r_end = site.call_idx - start_idx;
-                    if (r_start..=r_end).any(|k| loop_deopt[k]) {
-                        for d in &mut loop_deopt[r_start..=r_end] {
-                            *d = true;
-                        }
-                        has_cold_deopt = true;
-                    }
-                }
-            }
-        }
+        has_cold_deopt |= sites.demote(start_idx, &mut loop_deopt);
 
         // Compute internal CFG successors over active (non-deopt) instructions;
         // cold deopt barriers exit straight to Tier-0 with no native successors.
@@ -6219,7 +6166,7 @@ fn verify_loop_regions(
                         }
                     }
                     Instruction::Ref { dst, src }
-                        if !allow_returns && inline_ref_deref_role[start_idx + rel] == 1 =>
+                        if sites.at(start_idx + rel) == Step::Borrow =>
                     {
                         if usize::from(src.0) == reg {
                             let d = usize::from(dst.0);
@@ -6231,7 +6178,7 @@ fn verify_loop_regions(
                         }
                     }
                     Instruction::Deref { dst, ref_reg }
-                        if !allow_returns && inline_ref_deref_role[start_idx + rel] == 3 =>
+                        if matches!(sites.at(start_idx + rel), Step::Deref(_)) =>
                     {
                         if usize::from(ref_reg.0) == reg {
                             let d = usize::from(dst.0);
@@ -6243,7 +6190,7 @@ fn verify_loop_regions(
                         }
                     }
                     Instruction::RefLocal { src, .. }
-                        if !allow_returns && direct_method_role[start_idx + rel] == 1 =>
+                        if matches!(sites.at(start_idx + rel), Step::Receiver(_)) =>
                     {
                         if usize::from(src.0) == reg {
                             req = Some(OsrEntryKind::TaggedValue);
@@ -6251,8 +6198,8 @@ fn verify_loop_regions(
                     }
                     Instruction::CallM {
                         receiver, args, ..
-                    } if !allow_returns && direct_method_role[start_idx + rel] == 3 => {
-                        if let Some(site) = direct_method_site[start_idx + rel] {
+                    } if matches!(sites.at(start_idx + rel), Step::Call(_)) => {
+                        if let Some(site) = sites.call(start_idx + rel) {
                             use crate::interpreter::dispatch_table::handlers::map_probe::DirectMethodKind as DMK;
                             match site.entry.kind {
                                 DMK::MapGet { .. } => {
@@ -6410,16 +6357,16 @@ fn verify_loop_regions(
                         }
                     }
                     Instruction::Deref { dst, .. }
-                        if !allow_returns && inline_ref_deref_role[start_idx + rel] == 3 =>
+                        if matches!(sites.at(start_idx + rel), Step::Deref(_)) =>
                     {
-                        if let Some(src) = inline_ref_deref_src[start_idx + rel] {
+                        if let Step::Deref(src) = sites.at(start_idx + rel) {
                             cur[usize::from(dst.0)] = cur[usize::from(src.0)];
                         }
                     }
                     Instruction::CallM { dst, .. }
-                        if !allow_returns && direct_method_role[start_idx + rel] == 3 =>
+                        if matches!(sites.at(start_idx + rel), Step::Call(_)) =>
                     {
-                        if let Some(site) = direct_method_site[start_idx + rel] {
+                        if let Some(site) = sites.call(start_idx + rel) {
                             use crate::interpreter::dispatch_table::handlers::map_probe::DirectMethodKind as DMK;
                             cur[usize::from(dst.0)] = match site.entry.kind {
                                 DMK::MapGet { .. } | DMK::MapInsert { .. } => {
@@ -7055,18 +7002,12 @@ fn verify_loop_regions(
             } else {
                 None
             };
-            let deref_local_src = if !is_deopt
-                && !allow_returns
-                && inline_ref_deref_role[full_idx] == 3
-            {
-                inline_ref_deref_src[full_idx]
-            } else {
-                None
+            let deref_local_src = match sites.at(full_idx) {
+                Step::Deref(src) if !is_deopt => Some(src),
+                _ => None,
             };
             let (direct_method_idx, direct_method_recv, direct_method_steps) = if !is_deopt
-                && !allow_returns
-                && direct_method_role[full_idx] == 3
-                && let Some(site) = direct_method_site[full_idx]
+                && let Some(site) = sites.call(full_idx)
             {
                 let dm_idx = u16::try_from(region_direct_methods.len()).ok();
                 if let Some(dm_idx) = dm_idx {
@@ -7218,7 +7159,7 @@ fn verify_loop_regions(
                     }
                 }
                 Instruction::Ref { dst, src }
-                    if !allow_returns && inline_ref_deref_role[start_idx + idx] == 1 =>
+                    if sites.at(start_idx + idx) == Step::Borrow =>
                 {
                     if not_view(*dst) && req_read(&out, *src, ScalarSlotKind::TaggedValue) {
                         out[usize::from(dst.0)] = ScalarSlotKind::Unknown;
@@ -7228,7 +7169,7 @@ fn verify_loop_regions(
                     }
                 }
                 Instruction::ChkRef { .. }
-                    if !allow_returns && inline_ref_deref_role[start_idx + idx] == 2 =>
+                    if sites.at(start_idx + idx) == Step::Check =>
                 {
                     true
                 }
@@ -7244,7 +7185,7 @@ fn verify_loop_regions(
                     }
                 }
                 Instruction::RefLocal { dst, src }
-                    if !allow_returns && direct_method_role[start_idx + idx] == 1 =>
+                    if matches!(sites.at(start_idx + idx), Step::Receiver(_)) =>
                 {
                     if not_view(*dst) && req_read(&out, *src, ScalarSlotKind::TaggedValue) {
                         out[usize::from(dst.0)] = ScalarSlotKind::Unknown;
@@ -7254,7 +7195,7 @@ fn verify_loop_regions(
                     }
                 }
                 Instruction::SetCallWitness { .. }
-                    if !allow_returns && direct_method_role[start_idx + idx] == 2 =>
+                    if matches!(sites.at(start_idx + idx), Step::Witness(_)) =>
                 {
                     true
                 }

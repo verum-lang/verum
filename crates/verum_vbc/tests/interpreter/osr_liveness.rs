@@ -343,3 +343,64 @@ fn fixed_ownership_envelopes_preserve_inputs_and_reject_incomplete_reads() {
     assert_eq!(check(replace(vec![3, 5, 1, 0])), [true; 6]);
     assert_eq!(check(replace(vec![3, 6, 1])), [true; 6]);
 }
+
+#[test]
+fn atomic_sites_share_one_recovery_record_and_demote_only_complete_spans() {
+    use super::{OsrDirectMethodSite, Sites, Step};
+    use crate::interpreter::dispatch_table::handlers::map_probe::DirectMethodKind;
+    use crate::jit::runtime_bridge::DirectMethodEntry;
+    let mut sites = Sites::new(MAX_JIT_INSTRUCTIONS);
+    assert_eq!(sites.at(0), Step::Plain);
+    let mut cold = [false, true, false];
+    assert!(!sites.demote(0, &mut cold));
+    assert_eq!(cold, [false, true, false]);
+    let start = MAX_JIT_INSTRUCTIONS - 8;
+    sites.record_borrow(start, Reg(53));
+    assert_eq!(sites.at(start + 2), Step::Deref(Reg(53)));
+    for (offset, len) in [(3usize, 2usize), (5, 3)] {
+        let first = start + offset;
+        let last = first + len - 1;
+        let kind = if len == 2 {
+            DirectMethodKind::MapGet {
+                map_tid: TypeId(500),
+                maybe_tid: TypeId(501),
+            }
+        } else {
+            DirectMethodKind::MapInsert {
+                map_tid: TypeId(500),
+                maybe_tid: TypeId(501),
+            }
+        };
+        sites.record_method(OsrDirectMethodSite {
+            resume_idx: first,
+            call_idx: last,
+            entry: DirectMethodEntry {
+                kind,
+                val_kind: K::Int,
+                recv_reg: 1,
+                arg0_reg: 2,
+                resume_pc: first as u32 * 7,
+                call_pc: last as u32 * 7,
+                step_count: len as u8,
+            },
+        });
+        for index in first..=last {
+            let entry = sites.method(index).unwrap();
+            assert!(std::ptr::eq(entry, sites.call(last).unwrap()));
+            assert_eq!(entry.entry.kind, kind);
+            assert_eq!(sites.call(index).is_some(), index == last);
+        }
+    }
+    for span in [0..3, 3..5, 5..8] {
+        for i in span.clone() {
+            let mut cold = [false; 8];
+            cold[i] = true;
+            assert!(sites.demote(start, &mut cold));
+            assert_eq!(cold, std::array::from_fn(|k| span.contains(&k)));
+        }
+    }
+    let mut cut = [false, true];
+    assert!(!sites.demote(start + 6, &mut cut));
+    assert!(!sites.demote(start, &mut cut));
+    assert_eq!(cut, [false, true]);
+}
