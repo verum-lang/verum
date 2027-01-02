@@ -144,6 +144,89 @@ fn immediate_cleanup_clears_the_slot_invalidates_borrows_and_respects_work_limit
 }
 
 #[test]
+fn repeated_generic_payloads_keep_both_array_extents_and_the_leaf_drop() {
+    use verum_common::Heap;
+    use verum_vbc::{
+        drop_plan::{DropPlan, build},
+        types::FieldDescriptor,
+    };
+    let mut m = module(&[Instruction::RetV], 1);
+    let id = TypeId(7100);
+    let param = TypeParamId(500);
+    let mut desc = TypeDescriptor {
+        id,
+        kind: TypeKind::Record,
+        ..Default::default()
+    };
+    desc.type_params.push(TypeParamDescriptor {
+        id: param,
+        ..Default::default()
+    });
+    for _ in 0..2 {
+        desc.fields.push(FieldDescriptor {
+            type_ref: TypeRef::Concrete(TypeId::UNIT),
+            declaration_type: Some(TypeRef::Generic(param)),
+            ..Default::default()
+        });
+    }
+    m.types.push(desc);
+    let record = |arg| TypeRef::Instantiated {
+        base: id,
+        args: [arg].into(),
+    };
+    let array = |ty, length| TypeRef::Array {
+        element: Heap::new(ty),
+        length,
+    };
+    let text = TypeRef::Concrete(TypeId::TEXT);
+    let declared = |element, length| TypeRef::Instantiated {
+        base: TypeId::ARRAY,
+        args: [element, TypeRef::ConstValue(length)].into(),
+    };
+    // The physical field type cannot replace a caller's ownership witness.
+    // Test the normalized one-level binding and a two-level substitution
+    // that must evaluate the extent expression before constructing the plan.
+    for outer in [None, Some(13)] {
+        let nested = match outer {
+            None => array(text.clone(), 5),
+            Some(n) => array(declared(text.clone(), 5), n),
+        };
+        let DropPlan::Record { fields, .. } = build(&m, &record(nested)).unwrap() else {
+            panic!("record")
+        };
+        assert_eq!(fields.len(), 2);
+        for field in fields {
+            let mut plan = &field;
+            for length in outer.into_iter().chain([5]) {
+                let DropPlan::SequenceStorage {
+                    fixed_length,
+                    element,
+                    ..
+                } = plan
+                else {
+                    panic!("owned array")
+                };
+                assert_eq!(*fixed_length, Some(length));
+                plan = element.as_ref();
+            }
+            assert!(matches!(plan, DropPlan::Text));
+        }
+    }
+    let invalid = record(array(declared(text, -1), 13));
+    assert!(
+        build(&m, &invalid)
+            .unwrap_err()
+            .contains("nonnegative integer")
+    );
+    let missing = record(array(TypeRef::Generic(param), 13));
+    assert!(
+        build(&m, &missing)
+            .unwrap_err()
+            .contains("unresolved declaration witnesses")
+    );
+}
+
+#[test]
 fn destruction_specialization_substitutes_sparse_witnesses_without_erasing_borrows() {
     let original = declared_type();
     let module = module(
@@ -294,6 +377,156 @@ fn generic_destructor_module() -> VbcModule {
     destructor.bytecode_length = module.bytecode.len() as u32 - destructor.bytecode_offset;
     module.functions.push(destructor);
     module
+}
+
+#[test]
+fn repeated_declarations_charge_every_occurrence_and_keep_generic_drop_order() {
+    use verum_vbc::{
+        drop_plan::{DropPlan, build},
+        types::FieldDescriptor,
+    };
+    let mut m = generic_destructor_module();
+    let id = TypeId(7002);
+    let parameter = TypeParamId(31);
+    let mut record = TypeDescriptor {
+        id,
+        kind: TypeKind::Record,
+        ..Default::default()
+    };
+    record.type_params.push(TypeParamDescriptor {
+        id: parameter,
+        ..Default::default()
+    });
+    let field = |ty: TypeRef| FieldDescriptor {
+        type_ref: ty.clone(),
+        declaration_type: Some(ty),
+        ..Default::default()
+    };
+    let int = TypeRef::Concrete(TypeId::INT);
+    let text = TypeRef::Concrete(TypeId::TEXT);
+    let array = TypeRef::Array {
+        element: verum_common::Heap::new(int.clone()),
+        length: 17,
+    };
+    let root = TypeRef::Instantiated {
+        base: id,
+        args: [array].into(),
+    };
+    // Root, 2047 (array, element) pairs and a scalar exhaust the 4096
+    // declaration visits exactly, even though every array cleanup is Ignore.
+    for _ in 0..2047 {
+        record.fields.push(field(TypeRef::Generic(parameter)));
+    }
+    record.fields.push(field(int.clone()));
+    m.types.push(record);
+    let DropPlan::Record { fields, .. } = build(&m, &root).unwrap() else {
+        panic!("record")
+    };
+    assert_eq!(fields.len(), 2048);
+    assert!(fields.iter().all(|p| matches!(p, DropPlan::Ignore)));
+    let d = m.types.iter_mut().find(|d| d.id == id).unwrap();
+    d.fields.push(field(int.clone()));
+    assert!(
+        build(&m, &root)
+            .unwrap_err()
+            .contains("finite declaration plan boundary")
+    );
+
+    let d = m.types.iter_mut().find(|d| d.id == id).unwrap();
+    d.fields = Default::default();
+    for ty in [&int, &text, &int] {
+        d.fields.push(field(owner_type(ty.clone())));
+    }
+    let callbacks = build(&m, &root).unwrap().generic_calls();
+    assert_eq!(callbacks.len(), 3);
+    for ((function, args), expected) in callbacks.iter().zip([&int, &text, &int]) {
+        assert_eq!(*function, FunctionId(1));
+        assert_eq!(args.as_slice(), std::slice::from_ref(expected));
+    }
+    let d = m.types.iter_mut().find(|d| d.id == id).unwrap();
+    d.fields.push(field(root.clone()));
+    assert!(
+        build(&m, &root)
+            .unwrap_err()
+            .contains("finite declaration plan boundary")
+    );
+    let d = m.types.iter_mut().find(|d| d.id == id).unwrap();
+    d.fields[3].declaration_type = None;
+    assert!(
+        build(&m, &root)
+            .unwrap_err()
+            .contains("field lacks declaration evidence")
+    );
+}
+
+#[test]
+fn scalar_array_drop_still_checks_extents_witnesses_and_owned_elements() {
+    use verum_vbc::drop_plan::{DropPlan, build};
+    let m = module(&[Instruction::RetV], 1);
+    let array = |args| TypeRef::Instantiated {
+        base: TypeId::ARRAY,
+        args,
+    };
+    let int = TypeRef::Concrete(TypeId::INT);
+    assert!(matches!(
+        build(&m, &array([int.clone()].into())),
+        Ok(DropPlan::Ignore)
+    ));
+    let text = TypeRef::Concrete(TypeId::TEXT);
+    let plan = build(&m, &array([text].into())).unwrap();
+    let DropPlan::SequenceStorage {
+        fixed_length,
+        element,
+        ..
+    } = plan
+    else {
+        panic!("expected an owned array");
+    };
+    assert_eq!(fixed_length, None);
+    assert!(matches!(*element, DropPlan::Text));
+    let negative = array([int, TypeRef::ConstValue(-1)].into());
+    assert!(
+        build(&m, &negative)
+            .unwrap_err()
+            .contains("nonnegative integer")
+    );
+    let unbound = array([TypeRef::Generic(TypeParamId(99))].into());
+    assert!(
+        build(&m, &unbound)
+            .unwrap_err()
+            .contains("unresolved declaration witnesses")
+    );
+    assert!(
+        build(&m, &array([TypeRef::Concrete(TypeId(7999))].into()))
+            .unwrap_err()
+            .contains("no descriptor")
+    );
+}
+
+#[test]
+fn borrowed_declaration_paths_stop_at_the_exact_alias_depth() {
+    use verum_vbc::drop_plan::{DropPlan, build};
+    let mut m = module(&[Instruction::RetV], 1);
+    let mut ty = TypeRef::Concrete(TypeId::INT);
+    for i in 0..64 {
+        let id = TypeId(8000 + i);
+        m.types.push(TypeDescriptor {
+            id,
+            kind: TypeKind::Alias,
+            alias_target: Some(ty),
+            ..Default::default()
+        });
+        ty = TypeRef::Concrete(id);
+        if i == 62 {
+            // 63 aliases plus one scalar leaf are legal.
+            assert!(matches!(build(&m, &ty), Ok(DropPlan::Ignore)));
+        }
+    }
+    assert!(
+        build(&m, &ty)
+            .unwrap_err()
+            .contains("finite declaration plan boundary")
+    );
 }
 
 #[test]

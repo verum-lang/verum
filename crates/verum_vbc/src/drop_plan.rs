@@ -6,7 +6,7 @@ use crate::{
     mono::TypeSubstitution,
     types::{BuiltinValueStorage, TypeId, TypeKind, TypeRef},
 };
-use std::sync::Arc;
+use std::{borrow::Cow, sync::Arc};
 use verum_common::{Heap, List, Text};
 
 /// Sites that can require an executable destructor, shared by discovery and
@@ -217,12 +217,38 @@ pub fn build(module: &VbcModule, ty: &TypeRef) -> Result<DropPlan, Text> {
     {
         return Ok(plan);
     }
-    let root = instantiate_storage(module, &TypeSubstitution::empty(), ty)
-        .map_err(|error| Text::from(error.to_string()))?;
+    let empty = TypeSubstitution::empty();
+    let root = storage_witness(module, &empty, ty)?;
     if !crate::mono::closed_storage(&root) {
         return Err("typed destruction has unresolved declaration witnesses".into());
     }
-    build_inner(module, &root, &mut List::new(), &mut 4096)
+    build_inner(module, &root, None, &mut 4096)
+}
+
+// A direct parameter uses its caller's witness with zero binder shift.
+// A concrete leaf or a one-level array of that leaf is already closed and
+// normalized. Borrow it even when several fields share the same argument.
+// Extent expressions, projections and nested witnesses keep the checked path.
+fn storage_witness<'a>(
+    module: &VbcModule,
+    substitution: &'a TypeSubstitution,
+    ty: &'a TypeRef,
+) -> Result<Cow<'a, TypeRef>, Text> {
+    let direct = match ty {
+        TypeRef::Generic(id) => substitution.get(*id).unwrap_or(ty),
+        _ => ty,
+    };
+    if matches!(direct, TypeRef::Concrete(_))
+        || matches!(
+            direct.array_storage_parts(),
+            Some((TypeRef::Concrete(_), _))
+        )
+    {
+        return Ok(Cow::Borrowed(direct));
+    }
+    instantiate_storage(module, substitution, ty)
+        .map(Cow::Owned)
+        .map_err(|error| Text::from(error.to_string()))
 }
 
 fn standard_record_kind(
@@ -242,16 +268,35 @@ fn standard_record_kind(
     )
 }
 
+// The caller owns every witness until its descendants return. Borrow
+// those declarations along this path only. Cloning at each level copied
+// every remaining subtree, including the siblings of the active child.
+struct Ancestor<'a> {
+    ty: &'a TypeRef,
+    parent: Option<&'a Self>,
+    depth: usize,
+}
+
 fn build_inner(
     module: &VbcModule,
     ty: &TypeRef,
-    active: &mut List<TypeRef>,
+    parent: Option<&Ancestor<'_>>,
     budget: &mut usize,
 ) -> Result<DropPlan, Text> {
-    if *budget == 0 || active.len() >= 64 || active.contains(ty) {
+    let depth = parent.map_or(0, |p| p.depth);
+    if *budget == 0
+        || depth >= 64
+        || std::iter::successors(parent, |p| p.parent).any(|p| p.ty == ty)
+    {
         return Err("typed destruction exceeds the finite declaration plan boundary".into());
     }
     *budget -= 1;
+    let current = Ancestor {
+        ty,
+        parent,
+        depth: depth + 1,
+    };
+    let active = Some(&current);
     // A runtime extent still carries its exact element declaration. The storage
     // supplies the initialized prefix; only a fixed extent asserts its length.
     let array = match ty {
@@ -261,10 +306,7 @@ fn build_inner(
         _ => None,
     };
     if let Some((element_type, fixed_length)) = array {
-        active.push(ty.clone());
-        let cleanup = build_inner(module, element_type, active, budget);
-        active.pop();
-        return Ok(match cleanup? {
+        return Ok(match build_inner(module, element_type, active, budget)? {
             DropPlan::Ignore => DropPlan::Ignore,
             plan => DropPlan::SequenceStorage {
                 fixed_length,
@@ -289,12 +331,10 @@ fn build_inner(
         }
         TypeRef::Instantiated { base, args } => (*base, args.as_slice()),
         TypeRef::Tuple(parts) => {
-            active.push(ty.clone());
             let fields = parts
                 .iter()
                 .map(|part| build_inner(module, part, active, budget))
                 .collect::<Result<List<_>, Text>>();
-            active.pop();
             return fields.map(|fields| DropPlan::Record {
                 owner: TypeId::TUPLE,
                 standard_record: None,
@@ -318,13 +358,11 @@ fn build_inner(
         let [element_type] = args else {
             return Err("built-in List destruction requires one declared element witness".into());
         };
-        active.push(ty.clone());
-        let element = build_inner(module, element_type, active, budget);
-        active.pop();
+        let element = build_inner(module, element_type, active, budget)?;
         return Ok(DropPlan::SequenceStorage {
             fixed_length: None,
             element_type: element_type.clone(),
-            element: Heap::new(element?),
+            element: Heap::new(element),
         });
     };
     if declaration.type_params.len() != args.len() {
@@ -344,12 +382,8 @@ fn build_inner(
             return Err("typed destruction of a transparent value requires a carrier-aware explicit Drop call".into());
         }
         let substitution = TypeSubstitution::new(&declaration.type_params, args);
-        let payload = instantiate_storage(module, &substitution, payload)
-            .map_err(|error| Text::from(error.to_string()))?;
-        active.push(ty.clone());
-        let result = build_inner(module, &payload, active, budget);
-        active.pop();
-        return result;
+        let payload = storage_witness(module, &substitution, payload)?;
+        return build_inner(module, &payload, active, budget);
     }
     if let Some(reference) = declaration.drop_fn {
         let receiver_type = module.lifecycle_receiver(ty)?;
@@ -405,10 +439,7 @@ fn build_inner(
             && is_pure_canonical_list_drop(module, function, descriptor)
         {
             let mut elem_budget = (*budget).min(64);
-            active.push(ty.clone());
-            let elem_plan = build_inner(module, &owner_args[0], active, &mut elem_budget);
-            active.pop();
-            match elem_plan {
+            match build_inner(module, &owner_args[0], active, &mut elem_budget) {
                 Ok(DropPlan::Ignore) => Some(CanonicalListCleanup::Ignore),
                 Ok(DropPlan::Text) => Some(CanonicalListCleanup::Text),
                 _ => None,
@@ -426,7 +457,6 @@ fn build_inner(
         });
     }
     let substitution = TypeSubstitution::new(&declaration.type_params, args);
-    active.push(ty.clone());
     let mut fields = |fields: &[crate::types::FieldDescriptor]| -> Result<List<DropPlan>, Text> {
         fields
             .iter()
@@ -434,13 +464,12 @@ fn build_inner(
                 let declared = field.declaration_type.as_ref().ok_or_else(|| {
                     Text::from("typed destruction field lacks declaration evidence")
                 })?;
-                let declared = instantiate_storage(module, &substitution, declared)
-                    .map_err(|error| Text::from(error.to_string()))?;
+                let declared = storage_witness(module, &substitution, declared)?;
                 build_inner(module, &declared, active, budget)
             })
             .collect()
     };
-    let result = match declaration.kind {
+    match declaration.kind {
         // The graph owns its base. A lexical handle is only a projection
         // ticket, exactly as at the GraphHandle parameter boundary. Never
         // destroy the base when a ticket leaves scope. Ordinary aliases
@@ -461,8 +490,7 @@ fn build_inner(
                     return Err("typed destruction alias target lacks scalar declaration evidence".into());
                 }
             }
-            let target = instantiate_storage(module, &substitution, target)
-                .map_err(|error| Text::from(error.to_string()))?;
+            let target = storage_witness(module, &substitution, target)?;
             build_inner(module, &target, active, budget)
         }
         TypeKind::Record => {
@@ -501,9 +529,7 @@ fn build_inner(
             declaration.kind,
             module.get_string(declaration.name).unwrap_or("<unnamed>"),
         ).into()),
-    };
-    active.pop();
-    result
+    }
 }
 
 /// Find a native destructor using the exact specialization receipt, never its
