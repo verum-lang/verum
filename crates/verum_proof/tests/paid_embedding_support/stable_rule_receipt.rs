@@ -150,3 +150,92 @@ fn two_identical_rows_never_issue_one_rule_receipt() {
         );
     });
 }
+
+#[test]
+fn two_correct_copies_do_not_close_the_remaining_nonpivot_row() {
+    with_stable_lesson(|entries, original, item, e| {
+        let pins = [equal::pin(entries[1].pair.pin().unwrap())];
+        let roster = registry(&pins);
+        let registered = roster.pin().unwrap();
+        let raw = "B tags RED red lid. B red.";
+        // The final row has no lid and supplies neither copy. The one red
+        // still matches both question positions, after both ledger copies.
+        let events = ledger(
+            2,
+            original.prior.sources[0].facts,
+            item.plan.left.text,
+            0,
+            "a",
+        )
+        .chain(ledger(3, raw, item.plan.right.text, 0, "b"))
+        .collect::<Box<[_]>>();
+        assert_eq!(events.len(), 15);
+        assert_eq!(&events[..12], e.ledger.records);
+        let contacts = [
+            ALL[0],
+            ALL[1],
+            ALL[2],
+            ALL[3],
+            ALL[4],
+            hit(1, 2, s(9, 12), 1, s(22, 25)),
+            ALL[5],
+            ALL[6],
+            hit(1, 3, s(13, 16), 1, s(22, 25)),
+            ALL[7],
+        ];
+        let rows = [
+            e.joint.rows[0],
+            rows::Row {
+                indices: &[2, 3, 7, 9],
+                ..e.joint.rows[1]
+            },
+        ];
+        let replay = |text: &'static str, records: &[Record<'_>], prior: Option<&[u8]>| {
+            let mut g = goal(original);
+            g.facts.sources[1].facts = text;
+            let lp = approve(registered, g);
+            let pin = rule::pin(lp);
+            let frozen = rule::freeze(registered, pin, roster, &entries[1..], g).unwrap();
+            let mut proof = proof_for(lp, g, e.joint);
+            proof.joint.facts.contacts = &contacts;
+            proof.joint.rows = &rows;
+            let ledger = r::Evidence {
+                pin,
+                closed: true,
+                records,
+            };
+            let received = frozen.verify_with_receipt(item, proof, ledger)?;
+            let bytes = Box::<[u8]>::from(received.as_bytes());
+            if let Some(prior) = prior {
+                let checked = received.confirm(prior)?;
+                assert_eq!(checked.copies, [events[3], events[11]]);
+                assert_eq!(checked.link.joint.facts.contacts, [2, 8]);
+            }
+            Ok::<_, ReceiptError>(bytes)
+        };
+        let saved = replay(raw, &events, None).unwrap();
+        assert_eq!(replay(raw, &events, Some(&saved)).unwrap(), saved);
+        let rejected = |e| ReceiptError::Rule(rule::Error::Ledger(e));
+        for cut in 12..15 {
+            assert_eq!(
+                replay(raw, &events[..cut], Some(&saved)).unwrap_err(),
+                rejected(r::Failure::Missing(cut))
+            );
+        }
+        let mut changed = events.clone();
+        changed[14] = events[9]; // same slot and spelling, but in the covering row
+        assert_eq!(
+            replay(raw, &changed, Some(&saved)).unwrap_err(),
+            rejected(r::Failure::Mismatch(14))
+        );
+        // Same complete ledger and identical physical copies, fresh raw field.
+        let other = "B tags RED red lid. C red.";
+        let fresh = replay(other, &events, None).unwrap();
+        assert_ne!(fresh, saved);
+        assert_eq!(replay(other, &events, Some(&fresh)).unwrap(), fresh);
+        assert_eq!(
+            replay(other, &events, Some(&saved)).unwrap_err(),
+            ReceiptError::Mismatch
+        );
+    });
+}
