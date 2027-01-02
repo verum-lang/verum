@@ -22,6 +22,70 @@ fn test_sha512_fips180_4_abc_and_streaming() {
     h.update(b"ab");
     h.update(b"c");
     let d2 = h.finalize();
-    assert_eq(d2[0], d[0]);
-    assert_eq(d2[63], d[63]);
+    let mut i: Int = 0;
+    while i < 64 {
+        assert_eq(d2[i], d[i]);
+        i = i + 1;
+    }
+}
+
+@test
+fn test_sha512_empty_448bit_and_896bit_fips_vectors() {
+    // SHA-512("") = cf83e135 ... f927da3e
+    let empty = Sha512.digest(&[]);
+    assert_eq(empty[0], 0xCF_u8);
+    assert_eq(empty[1], 0x83_u8);
+    assert_eq(empty[2], 0xE1_u8);
+    assert_eq(empty[3], 0x35_u8);
+    assert_eq(empty[60], 0xF9_u8);
+    assert_eq(empty[61], 0x27_u8);
+    assert_eq(empty[62], 0xDA_u8);
+    assert_eq(empty[63], 0x3E_u8);
+
+    // 448-bit vector
+    let d448 = Sha512.digest(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq");
+    assert_eq(d448[0], 0x20_u8);
+    assert_eq(d448[1], 0x4A_u8);
+    assert_eq(d448[2], 0x8F_u8);
+    assert_eq(d448[3], 0xC6_u8);
+    assert_eq(d448[60], 0x38_u8);
+    assert_eq(d448[61], 0xCA_u8);
+    assert_eq(d448[62], 0x34_u8);
+    assert_eq(d448[63], 0x45_u8);
+
+    // 896-bit vector (112 bytes — two 128-byte blocks after padding)
+    let m896 = b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu";
+    let d896 = Sha512.digest(m896);
+    assert_eq(d896[0], 0x8E_u8);
+    assert_eq(d896[1], 0x95_u8);
+    assert_eq(d896[2], 0x9B_u8);
+    assert_eq(d896[3], 0x75_u8);
+    assert_eq(d896[60], 0x87_u8);
+    assert_eq(d896[61], 0x4B_u8);
+    assert_eq(d896[62], 0xE9_u8);
+    assert_eq(d896[63], 0x09_u8);
+}
+
+@test
+fn test_sha512_multi_block_chunk_invariance() {
+    let mut msg: List<Byte> = [];
+    let mut i: Int = 0;
+    while i < 260 {
+        msg.push(((i * 19 + 3) % 256) as Byte);
+        i = i + 1;
+    }
+    let oneshot = Sha512.digest(msg.as_slice());
+
+    let mut h = Sha512.new();
+    h.update(&msg.as_slice()[0..17]);
+    h.update(&msg.as_slice()[17..128]);
+    h.update(&msg.as_slice()[128..131]);
+    h.update(&msg.as_slice()[131..260]);
+    let streamed = h.finalize();
+
+    let mut k: Int = 0;
+    while k < 64 {
+        assert_eq(streamed[k], oneshot[k]);
+        k = k + 1;
+    }
 }

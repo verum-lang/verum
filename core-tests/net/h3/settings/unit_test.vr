@@ -6,6 +6,8 @@
 // =============================================================================
 
 mount core.prelude.*;
+mount core.encoding.varint.QUIC_VARINT_MAX;
+mount core.net.h3.error.H3Error;
 mount core.net.h3.settings.H3Settings;
 
 @test
@@ -25,4 +27,44 @@ fn test_h3_settings_defaults_limits_and_roundtrip() {
     let empty_entries: List<(UInt64, UInt64)> = [];
     let empty_s = H3Settings.from_entries(&empty_entries).unwrap();
     assert(empty_s.field_section_limit().is_none());
+}
+
+@test
+fn test_h3_settings_all_known_ids_extras_and_clone() {
+    let wire: List<(UInt64, UInt64)> = [
+        (0x01_u64, 4096_u64),   // QPACK_MAX_TABLE_CAPACITY
+        (0x06_u64, 65536_u64),  // MAX_FIELD_SECTION_SIZE
+        (0x07_u64, 16_u64),     // QPACK_BLOCKED_STREAMS
+        (0x08_u64, 1_u64),      // ENABLE_CONNECT_PROTOCOL
+        (0x33_u64, 1_u64),      // H3_DATAGRAM
+        (0xDEAD_u64, 42_u64),   // Unknown extension setting preserved in extras
+    ];
+    let parsed = H3Settings.from_entries(&wire).unwrap();
+    assert_eq(parsed.field_section_limit(), Maybe.Some(65536_u64));
+
+    let cloned = parsed.clone();
+    let encoded = cloned.to_entries();
+    assert_eq(encoded.len(), 6);
+    assert_eq(encoded[0], (0x01_u64, 4096_u64));
+    assert_eq(encoded[1], (0x06_u64, 65536_u64));
+    assert_eq(encoded[2], (0x07_u64, 16_u64));
+    assert_eq(encoded[3], (0x08_u64, 1_u64));
+    assert_eq(encoded[4], (0x33_u64, 1_u64));
+    assert_eq(encoded[5], (0xDEAD_u64, 42_u64));
+}
+
+@test
+fn test_h3_settings_rejects_out_of_range_varints() {
+    let too_big: UInt64 = QUIC_VARINT_MAX + 1_u64;
+    assert(H3Settings.defaults().with_field_section_limit(too_big) is Result.Err(H3Error.SettingOutOfRange));
+
+    let bad_id: List<(UInt64, UInt64)> = [(too_big, 1_u64)];
+    assert(H3Settings.from_entries(&bad_id) is Result.Err(H3Error.SettingOutOfRange));
+
+    let bad_val: List<(UInt64, UInt64)> = [(0x01_u64, too_big)];
+    assert(H3Settings.from_entries(&bad_val) is Result.Err(H3Error.SettingOutOfRange));
+
+    // Exact boundary QUIC_VARINT_MAX is accepted.
+    let at_max = H3Settings.defaults().with_field_section_limit(QUIC_VARINT_MAX).unwrap();
+    assert_eq(at_max.field_section_limit(), Maybe.Some(QUIC_VARINT_MAX));
 }

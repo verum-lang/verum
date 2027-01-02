@@ -12,7 +12,10 @@ mount core.net.quic.recovery.rtt.RttEstimator;
 fn test_rtt_estimator_initial_and_samples() {
     let mut est = RttEstimator.new();
     assert(!est.has_first_sample());
-    assert(est.smoothed().as_micros() > 0);
+    assert_eq(est.smoothed().as_micros(), 333_000);
+    assert_eq(est.rttvar().as_micros(), 166_500);
+    assert_eq(est.min_rtt().as_micros(), 0);
+    assert_eq(est.latest().as_micros(), 0);
 
     est.on_rtt_sample(50_000_u64, 0_u64);
     assert(est.has_first_sample());
@@ -25,4 +28,52 @@ fn test_rtt_estimator_initial_and_samples() {
     est.on_rtt_sample(30_000_u64, 5_000_u64);
     assert_eq(est.min_rtt().as_micros(), 30_000);
     assert(est.smoothed().as_micros() < 50_000);
+}
+
+@test
+fn test_rtt_estimator_ack_delay_adjustment_and_ewma_math() {
+    let mut est = RttEstimator.new();
+    // First sample: min=40_000, smoothed=40_000, rttvar=20_000.
+    est.on_rtt_sample(40_000_u64, 10_000_u64);
+    assert_eq(est.min_rtt().as_micros(), 40_000);
+    assert_eq(est.smoothed().as_micros(), 40_000);
+    assert_eq(est.rttvar().as_micros(), 20_000);
+
+    // Second sample: latest=60_000, ack_delay=12_000.
+    // latest >= min_rtt + ack_delay (60_000 >= 52_000) => adjusted = 48_000.
+    // diff = |40_000 - 48_000| = 8_000
+    // rttvar = (3*20_000 + 8_000) >> 2 = 17_000
+    // smoothed = (7*40_000 + 48_000) >> 3 = 41_000
+    est.on_rtt_sample(60_000_u64, 12_000_u64);
+    assert_eq(est.latest().as_micros(), 60_000);
+    assert_eq(est.min_rtt().as_micros(), 40_000);
+    assert_eq(est.rttvar().as_micros(), 17_000);
+    assert_eq(est.smoothed().as_micros(), 41_000);
+
+    // Third sample: latest=45_000, ack_delay=10_000.
+    // latest < min_rtt + ack_delay (45_000 < 50_000) => unadjusted = 45_000.
+    // diff = |41_000 - 45_000| = 4_000
+    // rttvar = (3*17_000 + 4_000) >> 2 = 13_750
+    // smoothed = (7*41_000 + 45_000) >> 3 = 41_500
+    est.on_rtt_sample(45_000_u64, 10_000_u64);
+    assert_eq(est.rttvar().as_micros(), 13_750);
+    assert_eq(est.smoothed().as_micros(), 41_500);
+}
+
+@test
+fn test_rtt_estimator_steady_state_convergence() {
+    let mut est = RttEstimator.new();
+    est.on_rtt_sample(80_000_u64, 0_u64);
+    let mut prev_var = est.rttvar().as_micros();
+    let mut i: Int = 0;
+    while i < 20 {
+        est.on_rtt_sample(80_000_u64, 0_u64);
+        let cur_var = est.rttvar().as_micros();
+        assert(cur_var <= prev_var);
+        prev_var = cur_var;
+        i = i + 1;
+    }
+    assert_eq(est.min_rtt().as_micros(), 80_000);
+    assert_eq(est.smoothed().as_micros(), 80_000);
+    assert(est.rttvar().as_micros() < 150);
 }
