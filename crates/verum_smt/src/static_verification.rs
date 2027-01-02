@@ -868,6 +868,20 @@ impl StaticVerifier {
         tactic_with_timeout.solver()
     }
 
+    // Tag *both* namespaces. A source identifier may itself spell an
+    // internal endpoint. Use the same encoding when reading the model.
+    fn source_int(name: &Text) -> Int {
+        Int::new_const(format!("value_{}", name.as_str().escape_debug()))
+    }
+
+    fn lifetime_interval(name: &Text) -> (Int, Int) {
+        let name = name.as_str().escape_debug();
+        (
+            Int::new_const(format!("lifetime_start_{name}")),
+            Int::new_const(format!("lifetime_end_{name}")),
+        )
+    }
+
     /// Translate constraint formula to Z3 Bool
     fn translate_constraint(&self, formula: &ConstraintFormula) -> Option<Bool> {
         match formula {
@@ -876,13 +890,13 @@ impl StaticVerifier {
                 length_var,
                 length_value,
             } => {
-                let index = Int::new_const(index_var.as_str());
+                let index = Self::source_int(index_var);
                 let zero = Int::from_i64(0);
 
                 let length = if let Some(len) = length_value {
                     Int::from_i64(*len)
                 } else {
-                    Int::new_const(length_var.as_str())
+                    Self::source_int(length_var)
                 };
 
                 // 0 <= index < length
@@ -891,12 +905,12 @@ impl StaticVerifier {
                 Some(Bool::and(&[&lower_bound, &upper_bound]))
             }
             ConstraintFormula::NonNull { ptr_name } => {
-                let ptr = Int::new_const(ptr_name.as_str());
+                let ptr = Self::source_int(ptr_name);
                 let zero = Int::from_i64(0);
                 Some(ptr.eq(&zero).not())
             }
             ConstraintFormula::DivisionSafe { divisor_var } => {
-                let divisor = Int::new_const(divisor_var.as_str());
+                let divisor = Self::source_int(divisor_var);
                 let zero = Int::from_i64(0);
                 Some(divisor.eq(&zero).not())
             }
@@ -905,9 +919,9 @@ impl StaticVerifier {
                 base_addr,
                 size,
             } => {
-                let ptr = Int::new_const(ptr_name.as_str());
+                let ptr = Self::source_int(ptr_name);
                 let base = Int::from_i64(*base_addr);
-                let end = Int::from_i64(*base_addr + *size as i64);
+                let end = &base + &Int::from_u64(u64::try_from(*size).ok()?);
 
                 // base <= ptr < base + size
                 let lower = ptr.ge(&base);
@@ -919,13 +933,9 @@ impl StaticVerifier {
                 operands,
                 bit_width,
             } => {
-                // Check for overflow/underflow
-                let max_val = (1i64 << (*bit_width - 1)) - 1;
-                let min_val = -(1i64 << (*bit_width - 1));
-
-                if operands.len() >= 2 {
-                    let a = Int::new_const(operands[0].as_str());
-                    let b = Int::new_const(operands[1].as_str());
+                if operands.len() >= 2 && *bit_width != 0 {
+                    let a = Self::source_int(&operands[0]);
+                    let b = Self::source_int(&operands[1]);
 
                     let result = match operation {
                         ArithOp::Add => &a + &b,
@@ -935,10 +945,18 @@ impl StaticVerifier {
                         ArithOp::Neg => -&a,
                     };
 
-                    let min = Int::from_i64(min_val);
-                    let max = Int::from_i64(max_val);
-                    let in_range = Bool::and(&[&result.ge(&min), &result.le(&max)]);
-                    Some(in_range)
+                    // Only the exclusive bound 2^(w-1) is needed. Keep
+                    // common widths in one unsigned numeral, including 64.
+                    let exponent = u32::from(*bit_width - 1);
+                    let limit = match 1u64.checked_shl(exponent) {
+                        Some(n) => Int::from_u64(n),
+                        None => {
+                            let n = num_bigint::BigInt::from(1u8) << exponent;
+                            n.to_str_radix(10).parse::<Int>().ok()?
+                        }
+                    };
+                    let min = -&limit;
+                    Some(Bool::and(&[&result.ge(&min), &result.lt(&limit)]))
                 } else {
                     None
                 }
@@ -948,10 +966,8 @@ impl StaticVerifier {
                 owner_lifetime,
             } => {
                 // Model lifetimes as intervals [start, end]
-                let ref_start = Int::new_const(format!("{}_start", ref_lifetime).as_str());
-                let ref_end = Int::new_const(format!("{}_end", ref_lifetime).as_str());
-                let owner_start = Int::new_const(format!("{}_start", owner_lifetime).as_str());
-                let owner_end = Int::new_const(format!("{}_end", owner_lifetime).as_str());
+                let (ref_start, ref_end) = Self::lifetime_interval(ref_lifetime);
+                let (owner_start, owner_end) = Self::lifetime_interval(owner_lifetime);
 
                 // ref lifetime ⊆ owner lifetime
                 let start_valid = ref_start.ge(&owner_start);
@@ -964,7 +980,7 @@ impl StaticVerifier {
                 }
 
                 // All refs must be distinct
-                let ref_vars: List<Int> = refs.iter().map(|r| Int::new_const(r.as_str())).collect();
+                let ref_vars: List<Int> = refs.iter().map(Self::source_int).collect();
 
                 let mut distinct_constraints = List::new();
                 for i in 0..ref_vars.len() {
@@ -1010,7 +1026,7 @@ impl StaticVerifier {
             if let Some(ref m) = model {
                 match var.var_type {
                     VariableType::Int | VariableType::Ptr => {
-                        let z3_var = Int::new_const(var.name.as_str());
+                        let z3_var = Self::source_int(&var.name);
                         if let Some(value) = m.eval(&z3_var, true)
                             && let Some(i) = value.as_i64()
                         {

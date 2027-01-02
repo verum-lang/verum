@@ -195,3 +195,122 @@ fn an_exhausted_budget_never_populates_the_cache() {
     assert_eq!(v.stats().timeouts, 2);
     assert_eq!(v.stats().cache_hit_rate, 0.0);
 }
+
+fn point(name: &str, base_addr: i64) -> SafetyConstraint {
+    SafetyConstraint {
+        formula: ConstraintFormula::ReferenceValid {
+            ptr_name: name.into(),
+            base_addr,
+            size: 1,
+        },
+        category: ConstraintCategory::CbgrSafety,
+        ..non_null(name)
+    }
+}
+
+fn double(bit_width: u8) -> SafetyConstraint {
+    SafetyConstraint {
+        formula: ConstraintFormula::ArithmeticSafe {
+            operation: verum_smt::static_verification::ArithOp::Add,
+            operands: vec!["x".into(), "x".into()].into(),
+            bit_width,
+        },
+        category: ConstraintCategory::Arithmetic,
+        ..non_null("x")
+    }
+}
+
+#[test]
+fn signed_limits_are_exact_even_when_the_exclusive_bound_exceeds_i64() {
+    for (x, fits) in [
+        (i64::MIN / 2 - 1, false),
+        (i64::MIN / 2, true),
+        (i64::MAX / 2, true),
+        (i64::MAX / 2 + 1, false),
+    ] {
+        let mut v = verifier(8);
+        v.add_assumption(point("x", x));
+        if fits {
+            assert_proof(v.verify(&double(64)), false);
+        } else {
+            assert!(matches!(
+                v.verify(&double(64)),
+                VerificationResult::Unprovable { .. }
+            ));
+        }
+        assert_proof(v.verify(&double(128)), false);
+        assert_proof(v.verify(&double(u8::MAX)), false);
+    }
+    let mut v = verifier(8);
+    v.add_assumption(bounds("x", i64::MAX));
+    v.add_precondition(double(128));
+    let narrow = bounds("x", i64::MAX / 2 + 1);
+    for _ in 0..2 {
+        assert!(matches!(
+            v.verify(&narrow),
+            VerificationResult::Unprovable { .. }
+        ));
+    }
+    v.add_precondition(double(0));
+    assert_recoverable(v.verify(&narrow), "Failed to translate precondition_1 to Z3");
+}
+
+#[test]
+fn exclusive_pointer_end_and_countermodel_keep_the_original_address() {
+    use verum_smt::CounterExampleValue;
+    use verum_smt::static_verification::{VariableInfo, VariableType};
+
+    let mut v = verifier(8);
+    let name = "lifetime_start_r";
+    v.add_assumption(point(name, i64::MAX));
+    assert_proof(v.verify(&non_null(name)), false);
+    let mut goal = bounds(name, i64::MAX);
+    goal.variables.push(VariableInfo {
+        name: name.into(),
+        var_type: VariableType::Ptr,
+        source_name: None,
+    });
+    let VerificationResult::Unprovable { counterexample, .. } = v.verify(&goal) else {
+        panic!("the last address is the excluded endpoint of the goal");
+    };
+    assert!(matches!(
+        counterexample.base.get(name),
+        Some(CounterExampleValue::Int(i64::MAX))
+    ));
+}
+
+#[test]
+fn lifetime_endpoints_cannot_capture_source_names_even_with_the_internal_prefix() {
+    let within = |child: &str, owner: &str| SafetyConstraint {
+        formula: ConstraintFormula::LifetimeValid {
+            ref_lifetime: child.into(),
+            owner_lifetime: owner.into(),
+        },
+        category: ConstraintCategory::Lifetime,
+        ..non_null(child)
+    };
+    let mut v = verifier(8);
+    v.add_assumption(within("r", "o"));
+    v.add_precondition(within("o", "p"));
+    assert_proof(v.verify(&within("r", "p")), false);
+    for (known, independent) in [
+        ("o_start", "r_start"),
+        ("lifetime_start_o", "lifetime_start_r"),
+        ("r_end", "o_end"),
+        ("lifetime_end_r", "lifetime_end_o"),
+    ] {
+        v.push_context();
+        v.add_assumption(point(known, 1));
+        let goal = SafetyConstraint {
+            formula: ConstraintFormula::DivisionSafe {
+                divisor_var: independent.into(),
+            },
+            ..non_null(independent)
+        };
+        assert!(matches!(
+            v.verify(&goal),
+            VerificationResult::Unprovable { .. }
+        ));
+        v.pop_context();
+    }
+}
