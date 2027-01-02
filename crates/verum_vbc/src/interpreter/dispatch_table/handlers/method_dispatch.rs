@@ -7584,7 +7584,7 @@ fn dispatch_primitive_method(
                 name if is_list && crate::intrinsics::registry::appends_owned_element(
                     verum_common::well_known_types::WellKnownType::List, name, usize::from(args.count),
                 ) => {
-                    return push_selected(state, *receiver, *args).map(Some);
+                    return push_selected(state, *receiver, header.type_id, *args).map(Some);
                 }
                 "contains" => {
                     // `List.contains(&value)` and `[..].contains(&value)` lower
@@ -11053,11 +11053,13 @@ pub(super) fn unwrap_maybe_some(value: Value) -> Option<Value> {
 fn push_selected(
     state: &mut InterpreterState,
     receiver: Value,
+    kind: TypeId,
     args: RegRange,
 ) -> InterpreterResult<Value> {
     debug_assert_eq!(args.count, 1);
+    debug_assert!(kind.is_list_like());
     let element = state.get_reg(args.start);
-    list_push(state, receiver, element)?;
+    list_push(state, receiver, kind, element)?;
     super::memory_collections::Locals::selected_detach_operands(state, receiver, args, 1);
     Ok(Value::unit())
 }
@@ -11066,89 +11068,60 @@ fn push_selected(
 #[path = "../../../../tests/interpreter/list_method_push.rs"]
 mod list_method_push;
 
-/// Push a value onto a List or BYTE_LIST.
-/// Both share `[len: Value(i64), cap: Value(i64), backing: Value(ptr)]`
-/// header; element stride dispatches on `list.type_id`:
-///   * `LIST` — 8-byte NaN-boxed Value per element.
-///   * `BYTE_LIST` — 1 byte per element (red-team §4 packed layout).
-pub(super) fn list_push(
+/// Use the representation selected from this receiver's live header.
+/// The element is already evaluated. Only the caller knows whether it
+/// was the actual operand of a selected CallM.
+fn list_push(
     state: &mut InterpreterState,
-    list_val: Value,
-    new_val: Value,
+    list: Value,
+    kind: TypeId,
+    element: Value,
 ) -> InterpreterResult<()> {
-    let list_ptr = list_val.as_ptr::<u8>();
-    let header = unsafe { heap::ObjectHeader::ref_or_stub(list_ptr) };
-    let is_byte_list = header.type_id == TypeId::BYTE_LIST;
-    let elem_size = if is_byte_list {
-        std::mem::size_of::<u8>()
-    } else {
-        std::mem::size_of::<Value>()
+    let packed = kind == TypeId::BYTE_LIST;
+    let stride = if packed { 1 } else { size_of::<Value>() };
+    let fields = list.as_ptr::<u8>().wrapping_add(heap::OBJECT_HEADER_SIZE).cast::<Value>();
+    // SAFETY: both List representations have the same three descriptor words.
+    let (len, cap, backing) = unsafe {
+        (
+            fields.read().as_i64() as usize,
+            fields.add(1).read().as_i64() as usize,
+            fields.add(2).read(),
+        )
     };
-    let data_ptr = unsafe { list_ptr.add(heap::OBJECT_HEADER_SIZE) as *mut Value };
-    let len = unsafe { (*data_ptr).as_i64() } as usize;
-    let cap = unsafe { (*data_ptr.add(1)).as_i64() } as usize;
-    let backing_ptr = state
-        .heap
-        .backing_view(super::ffi_extended::value_as_addr(unsafe { *data_ptr.add(2) }) as *mut u8)
-        .data;
-
-    if len >= cap {
-        // Grow: allocate new backing with 2x capacity, tagged with
-        // the matching TypeId so the root / CBGR scan knows the
-        // element stride.
-        let new_cap = (cap * 2).max(8);
-        let new_backing = if is_byte_list {
-            state.heap.alloc(TypeId::BYTE_LIST, new_cap)?
+    // The size hint only chooses directory order. Keep payload aliases,
+    // managed headers and the raw bridge on the ordinary resolution path.
+    let address = super::ffi_extended::value_as_addr(backing) as *mut u8;
+    let old = state.heap.backing_view_for(address, cap.saturating_mul(stride)).data;
+    let growth = if len >= cap {
+        let capacity = (cap * 2).max(8);
+        let buffer = if packed {
+            state.heap.alloc(TypeId::BYTE_LIST, capacity)?
         } else {
-            state.heap.alloc_array(TypeId::LIST, new_cap)?
+            state.heap.alloc_array(TypeId::LIST, capacity)?
         };
         state.record_allocation();
-        let new_backing_ptr = new_backing.as_ptr() as *mut u8;
-
-        // Copy old elements with the right stride
-        if len > 0 {
-            let old_data = backing_ptr;
-            let new_data = unsafe { new_backing_ptr.add(heap::OBJECT_HEADER_SIZE) };
-            unsafe { std::ptr::copy_nonoverlapping(old_data, new_data, len * elem_size) };
+        if len != 0 {
+            // SAFETY: the fresh buffer is disjoint from the initialized
+            // prefix and has room for that prefix plus the new element.
+            unsafe { std::ptr::copy_nonoverlapping(old, buffer.data_ptr(), len * stride) };
         }
-
-        // Write new element
-        if is_byte_list {
-            let elem_ptr = unsafe {
-                new_backing_ptr.add(heap::OBJECT_HEADER_SIZE + len * elem_size)
-            };
-            unsafe { *elem_ptr = (new_val.as_i64() & 0xFF) as u8 };
-        } else {
-            let elem_ptr = unsafe {
-                new_backing_ptr.add(heap::OBJECT_HEADER_SIZE + len * elem_size) as *mut Value
-            };
-            unsafe { *elem_ptr = new_val };
-        }
-
-        // Update list header
-        unsafe {
-            *data_ptr = Value::from_i64((len + 1) as i64);
-            *data_ptr.add(1) = Value::from_i64(new_cap as i64);
-            *data_ptr.add(2) = Value::from_ptr(new_backing_ptr);
-        }
-        super::memory_collections::Locals::appended(
-            state, list_val, new_val, backing_ptr, len, cap, Some((&new_backing, new_cap)),
-        );
+        Some((buffer, capacity))
     } else {
-        // Write directly with the right stride.
-        if is_byte_list {
-            let elem_ptr = unsafe {
-                backing_ptr.add(len * elem_size)
-            };
-            unsafe { *elem_ptr = (new_val.as_i64() & 0xFF) as u8 };
-        } else {
-            let backing_data = backing_ptr as *mut Value;
-            unsafe { *backing_data.add(len) = new_val };
+        None
+    };
+
+    let next = growth.as_ref().map(|(buffer, capacity)| (buffer, *capacity));
+    let target = next.map_or(old, |(buffer, _)| buffer.data_ptr());
+    // SAFETY: either the old buffer has space or growth succeeded. Publish
+    // without another allocation or dispatch before reporting the transfer.
+    unsafe {
+        super::list_storage::publish_append(fields, target, len, element, packed);
+        if let Some((buffer, capacity)) = next {
+            fields.add(1).write(Value::from_i64(capacity as i64));
+            fields.add(2).write(Value::from_ptr(buffer.as_ptr()));
         }
-        // Update len
-        unsafe { *data_ptr = Value::from_i64((len + 1) as i64) };
-        super::memory_collections::Locals::appended(state, list_val, new_val, backing_ptr, len, cap, None);
     }
+    super::memory_collections::Locals::appended(state, list, element, old, len, cap, next);
     Ok(())
 }
 
@@ -11539,6 +11512,12 @@ pub(super) fn dispatch_array_method(
         return Ok(None);
     }
 
+    // The writer reads the descriptor length once together with capacity.
+    if header.type_id.is_list_like() && crate::intrinsics::registry::appends_owned_element(
+        WKT::List, method, usize::from(args.count),
+    ) {
+        return push_selected(state, receiver, header.type_id, *args).map(Some);
+    }
     let len = get_array_length(ptr, header)?;
     let caller_base = state.reg_base();
     use crate::intrinsics::registry::IndexedListOperation;
@@ -11643,11 +11622,6 @@ pub(super) fn dispatch_array_method(
         }
 
         // ===== Mutating methods =====
-        name if header.type_id.is_list_like() && crate::intrinsics::registry::appends_owned_element(
-            verum_common::well_known_types::WellKnownType::List, name, usize::from(args.count),
-        ) => {
-            push_selected(state, receiver, *args).map(Some)
-        }
         "pop" => {
             if header.type_id != TypeId::LIST {
                 return Ok(None); // pop only works on Lists
@@ -11674,7 +11648,7 @@ pub(super) fn dispatch_array_method(
             let idx = state.registers.get(caller_base, Reg(args.start.0)).as_i64() as usize;
             let new_val = state.registers.get(caller_base, Reg(args.start.0 + 1));
             // First push a dummy to ensure capacity (this also increments len)
-            list_push(state, receiver, Value::unit())?;
+            list_push(state, receiver, header.type_id, Value::unit())?;
             // Re-read pointers after potential reallocation
             let data_ptr = unsafe { ptr.add(heap::OBJECT_HEADER_SIZE) as *mut Value };
             let current_len = unsafe { (*data_ptr).as_i64() } as usize; // already incremented by push
@@ -12220,8 +12194,10 @@ pub(super) fn dispatch_array_method(
         }
 
         // ===== In-place mutation with other list =====
-        "extend" => {
-            let other_val = state.registers.get(caller_base, Reg(args.start.0));
+        // Fixed arrays can supply the source, but only a resizable
+        // receiver can implement this unary operation.
+        "extend" if header.type_id.is_list_like() && args.count == 1 => {
+            let other_val = state.get_reg(args.start);
             if !other_val.is_ptr() || other_val.is_nil() {
                 return Ok(Some(Value::unit()));
             }
@@ -12253,13 +12229,13 @@ pub(super) fn dispatch_array_method(
             }
             let other_len = get_array_length(other_ptr, other_header)?;
             // Collect elements from the other list first
-            let mut other_elems = Vec::with_capacity(other_len);
+            let mut other_elems = verum_common::List::with_capacity(other_len);
             for i in 0..other_len {
                 other_elems.push(get_array_element(state, other_ptr, other_header, i)?);
             }
             // Push each element (list_push handles growth and pointer updates)
             for elem in other_elems {
-                list_push(state, receiver, elem)?;
+                list_push(state, receiver, header.type_id, elem)?;
             }
             Ok(Some(Value::unit()))
         }

@@ -1313,6 +1313,34 @@ pub(super) fn take_private_last(state: &mut InterpreterState, owner: Value) -> O
     }
 }
 
+/// Write one already evaluated element and then publish its new length.
+/// Selection, allocation and transfer accounting stay with the caller.
+///
+/// # Safety
+/// The live descriptor and backing must be writable through publication.
+/// `data` has a free slot at `len`, with byte stride for a packed List and
+/// Value stride otherwise. The logical length must fit a Verum Int.
+#[inline]
+pub(super) unsafe fn publish_append(
+    length: *mut Value,
+    data: *mut u8,
+    len: usize,
+    element: Value,
+    packed: bool,
+) -> usize {
+    let next = len + 1;
+    // SAFETY: the caller established both extents and the element encoding.
+    unsafe {
+        if packed {
+            data.add(len).write(element.as_i64() as u8);
+        } else {
+            data.cast::<Value>().add(len).write_unaligned(element);
+        }
+        length.write_unaligned(Value::from_i64(next as i64));
+    }
+    next
+}
+
 /// An exclusive, non-growing ListPush window. Reacquire after every return
 /// to dispatch, especially after a push that may replace the backing.
 pub(super) struct DirectAppend<'a> {
@@ -1343,14 +1371,9 @@ impl<'a> DirectAppend<'a> {
         if s.len == s.capacity || !(value.is_inline_int() || value.is_float() || value.is_bool()) {
             return false;
         }
-        // SAFETY: the exclusive state borrow preserves both live, distinct
-        // allocations and the checked capacity. Publish the new length only
-        // after its element, in the same order as a non-growing ListPush.
-        unsafe {
-            s.data.cast::<Value>().add(s.len).write_unaligned(value);
-            s.len += 1;
-            self.length.write_unaligned(Value::from_i64(s.len as i64));
-        }
+        // SAFETY: the exclusive state borrow preserves both allocations,
+        // their Value stride and the checked spare capacity.
+        s.len = unsafe { publish_append(self.length, s.data, s.len, value, false) };
         true
     }
 }
