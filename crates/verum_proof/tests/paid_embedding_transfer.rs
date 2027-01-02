@@ -184,6 +184,79 @@ fn every_two_by_three_relation_and_all_pairs_of_masks() {
 }
 
 #[test]
+fn incomparable_embeddings_preserve_direction_before_rank_across_masks() {
+    use Cell::{Allowed as A, Forbidden as F};
+    use verum_proof::paid_embedding::Outcome::Ambiguous;
+
+    // Four full maps [0 or 1, 2, 3 or 4]. Only the middle image is fixed.
+    // The 2 x 3 exhaustive test above cannot express incomparable paths.
+    let plan = Plan {
+        left: Sequence { owner: "a", text: "red red red?" },
+        right: Sequence { owner: "b", text: " red\tred   red red red?\n" },
+        relation: &[A, A, F, F, F, F, F, A, F, F, F, F, F, A, A],
+        closed: true,
+    };
+    let root = plan.pin().unwrap();
+    let end = |start| Image { left: site(8), right: site(start) };
+    let lo = [image(0, 0), image(1, 2), end(15)];
+    let hi = [image(0, 1), image(1, 2), end(19)];
+    let plan_bytes = b"red red red?\n red\tred   red red red?\n11000/00100/00011";
+    let masks: [[&[usize]; 2]; 3] = [
+        [&[1], &[2]],
+        [&[1, 2], &[2, 3]],
+        [&[0, 2], &[0, 4]],
+    ];
+    let files: [&[u8]; 3] = [b"1/2", b"12/23", b"02/04"];
+    let slots: [_; 3] = std::array::from_fn(|i| Slot {
+        id: i as u64,
+        ppin: blake3::hash(plan_bytes).into(),
+        spin: blake3::hash(files[i]).into(),
+        root,
+        masks: masks[i],
+        budget: 8,
+    });
+    let counts = masks.map(|[a, b]| [
+        [Count { word: "red", total: 3, selected: a.len() }],
+        [Count { word: "red", total: 5, selected: b.len() }],
+    ]);
+    let mut items: [_; 3] = std::array::from_fn(|i| Submission {
+        id: slots[i].id,
+        plan_bytes,
+        scope_bytes: files[i],
+        plan,
+        scopes: std::array::from_fn(|side| Scope {
+            mask: masks[i][side],
+            counts: &counts[i][side],
+            closed: true,
+        }),
+        evidence: Evidence { pin: root, earliest: Full(&lo), latest: Full(&hi) },
+    });
+    let reg = Registry { closed: true, slots: &slots };
+    let got = verify(reg, &items).unwrap();
+    for entry in got.iter() {
+        assert_eq!(entry.embedding.result.steps, 8);
+        assert_eq!(entry.embedding.result.outcome, Ambiguous {
+            at: site(0), earliest: site(1), latest: site(5),
+        });
+    }
+    assert_eq!(got[0].transfer, Outcome::Universal);
+    assert_eq!(got[1].transfer, Outcome::Counterexample {
+        direction: Direction::Latest, rank: 1, image: hi[2], actual: 4, required: 3,
+    });
+    // Latest fails at rank zero, but the lower bound fails at rank one.
+    assert_eq!(got[2].transfer, Outcome::Counterexample {
+        direction: Direction::Earliest, rank: 1, image: lo[2], actual: 3, required: 4,
+    });
+    // A valid intermediate path agrees on the only selected coordinate
+    // of slot zero. It still cannot replace the required latest path.
+    let interior = [lo[0], hi[1], hi[2]];
+    items[0].evidence.latest = Full(&interior);
+    assert_eq!(verify(reg, &items), Err(slots::Failure::Replay(
+        0, Failure::Mismatch(Direction::Latest),
+    )));
+}
+
+#[test]
 fn no_partial_transfer_if_later_slot_fails() {
     let plan = Plan {
         left: Sequence {

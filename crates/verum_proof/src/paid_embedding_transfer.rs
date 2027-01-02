@@ -68,21 +68,26 @@ fn classify(
     // Since the maps are strictly increasing, equality of the image sets
     // means equality at every selected rank. Either failing bound is itself
     // a counterexample, including when only the latest path fails.
-    for (direction, witness) in [
-        (path::Direction::Earliest, item.evidence.earliest),
-        (path::Direction::Latest, item.evidence.latest),
-    ] {
-        let path::Witness::Full(images) = witness else {
-            return Err(path::Failure::Incomplete);
-        };
+    let [path::Witness::Full(lo), path::Witness::Full(hi)] =
+        [item.evidence.earliest, item.evidence.latest]
+    else {
+        return Err(path::Failure::Incomplete);
+    };
+    for (direction, images) in [(path::Direction::Earliest, lo), (path::Direction::Latest, hi)] {
         let mut cursor = 0;
         let mut actual = 0;
         for (rank, (&source, &required)) in left.iter().zip(right).enumerate() {
-            // Already checked: masks are in bounds and strictly increasing,
-            // each path covers the full left sequence and uses increasing
-            // ASCII word sites. Count disjoint prefixes to recover ordinals.
-            // No relation cells are inspected here.
             let image = images[source];
+            if direction == path::Direction::Latest {
+                // The lower bound passed every rank. Equal physical sites
+                // already have the required ordinal. At the first difference
+                // count only the gap from that known site to the upper bound.
+                if image == lo[source] {
+                    continue;
+                }
+                cursor = lo[source].right.start;
+                actual = required;
+            }
             let start = image.right.start;
             actual += item.plan.right.text[cursor..start]
                 .split_ascii_whitespace()
@@ -97,6 +102,9 @@ fn classify(
                     required,
                 });
             }
+        }
+        if checked.result.outcome == path::Outcome::Unique {
+            break;
         }
     }
     Ok(Outcome::Universal)
