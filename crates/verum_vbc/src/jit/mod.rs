@@ -1223,6 +1223,13 @@ impl<'m> BoundBodies<'m> {
         }
     }
 
+    fn facts(self) -> &'m TypedExecutionFacts {
+        match self.source {
+            FactSource::External(facts) => facts,
+            FactSource::Image => &self.module.typed_facts,
+        }
+    }
+
     #[inline]
     fn bind(self, id: FunctionId) -> Option<BoundBody<'m>> {
         ((id.0 as usize) < self.limit).then_some(BoundBody { table: self, id })
@@ -1253,21 +1260,12 @@ impl<'m> BoundBody<'m> {
     )> {
         let module = self.table.module;
         let desc = module.get_function(self.id)?;
-        let facts = match self.table.source {
-            FactSource::External(facts) => facts,
-            FactSource::Image => &module.typed_facts,
-        };
-        let fact = facts.get(self.id)?;
+        let fact = self.table.facts().get(self.id)?;
         if desc.id != self.id || !eligible(desc, fact) {
             return None;
         }
-        if !self.admitted()
-            && (desc.params.len() != fact.param_reps.len()
-                || fact.param_reps.len() != fact.param_ownership.len()
-                || TypedExecutionFacts::function_bytecode_digest(module, self.id).ok()?
-                    != fact.bytecode_digest)
-        {
-            return None;
+        if !self.admitted() {
+            fact.verify_binding(module, desc).ok()?;
         }
         Some((desc, fact))
     }
@@ -1954,10 +1952,9 @@ impl JitCache {
         let metered = *self.metered.get_or_insert(false);
         let mut pending = None;
         let mut scalars = verify::ScalarCalls::new(bodies, metered);
-        let verified = verify::verify_resolved_region(
-            module,
+        let verified = verify::verify_bound_region(
+            bodies,
             func_id,
-            &module.typed_facts,
             depth == 0,
             &mut pending,
             &mut |callee_id| {

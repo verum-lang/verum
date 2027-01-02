@@ -1222,3 +1222,52 @@ fn scalar_calls_bind_the_image_and_read_its_own_constant_pool() {
     assert!(!bound.bind(ENTRY).unwrap().admitted());
     assert_eq!(verify::ScalarCalls::new(bound, false).resolve(ENTRY), None);
 }
+
+#[test]
+fn only_the_checked_body_prefix_may_pass_a_root_to_loop_analysis() {
+    use crate::interpreter::{InterpreterConfig, InterpreterImage};
+    use crate::typed_facts::TypedFactsError;
+    let vm = InterpreterImage::from_linked(image(true))
+        .unwrap()
+        .instantiate(InterpreterConfig {
+            jit_policy: JitPolicy::AllowNative,
+            ..Default::default()
+        })
+        .unwrap();
+    let module = &vm.state.module;
+    let cache = vm.state.baseline_jit().unwrap();
+    let bodies = cache.bind_bodies(module).unwrap();
+    let mut pending = None;
+    // The list constructor prevents whole-body lowering. The loop may
+    // still be tried after successful verification of the root binding.
+    let mut cold = |_| CalleeResolution::Unavailable;
+    assert!(verify::verify_bound_region(bodies, ENTRY, true, &mut pending, &mut cold).is_err());
+    assert!(pending.is_some());
+    let short = JitCache::new(module, 0);
+    let truncated = short.bind_bodies(module).unwrap();
+    assert!(matches!(
+        verify::verify_bound_region(truncated, ENTRY, true, &mut pending, &mut cold),
+        Err(JitRejectReason::InvalidTypedFacts(TypedFactsError::FunctionNotFound(ENTRY)))
+    ));
+    assert!(pending.is_none());
+
+    let mut altered = (**module).clone();
+    let mut bad = altered.typed_facts.get(ENTRY).unwrap().clone();
+    bad.bytecode_digest[0] ^= 1;
+    altered.typed_facts = TypedExecutionFacts::new();
+    altered.typed_facts.insert(bad).unwrap();
+    let altered = Arc::new(altered);
+    assert!(cache.bind_bodies(&altered).is_none());
+    let direct = JitCache::new(&altered, 1);
+    for table in [
+        direct.bind_bodies(&altered).unwrap(),
+        BoundBodies::standalone(module, &altered.typed_facts),
+    ] {
+        assert!(matches!(
+            verify::verify_bound_region(table, ENTRY, true, &mut pending, &mut cold),
+            Err(JitRejectReason::InvalidTypedFacts(TypedFactsError::BytecodeDigestMismatch(ENTRY)))
+        ));
+        assert!(pending.is_none());
+    }
+    assert!(verify::verify_osr_loop_regions(module, ENTRY, &altered.typed_facts).is_empty());
+}

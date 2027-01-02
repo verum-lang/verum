@@ -1868,47 +1868,44 @@ pub(super) fn verify_resolved_region(
     pending: &mut Option<LoopCandidate>,
     resolve_callee: &mut dyn FnMut(FunctionId) -> CalleeResolution,
 ) -> Result<VerifiedScalarRegion, JitRejectReason> {
+    verify_bound_region(
+        super::BoundBodies::standalone(module, facts),
+        func_id,
+        allow_entry_cold_deopt,
+        pending,
+        resolve_callee,
+    )
+}
+
+// Only a cache bound to the original image can supply an admitted prefix.
+// Keep the descriptor owner and facts inseparable through recursive lowering.
+pub(super) fn verify_bound_region(
+    bodies: super::BoundBodies<'_>,
+    func_id: FunctionId,
+    allow_entry_cold_deopt: bool,
+    pending: &mut Option<LoopCandidate>,
+    resolve_callee: &mut dyn FnMut(FunctionId) -> CalleeResolution,
+) -> Result<VerifiedScalarRegion, JitRejectReason> {
     *pending = None;
+    let module = bodies.module;
+    let facts = bodies.facts();
     let fact = facts
         .get(func_id)
         .ok_or(JitRejectReason::MissingTypedFacts(func_id))?;
-
-    // Re-verify exact bytecode digest and descriptor arity against the live module.
-    let desc = module
-        .get_function(func_id)
-        .ok_or(JitRejectReason::InvalidTypedFacts(
-            TypedFactsError::FunctionNotFound(func_id),
-        ))?;
+    let missing = || {
+        JitRejectReason::InvalidTypedFacts(TypedFactsError::FunctionNotFound(func_id))
+    };
+    let bound = bodies.bind(func_id).ok_or_else(missing)?;
+    let desc = module.get_function(func_id).ok_or_else(missing)?;
     if !permits_native_body(module, desc) {
         return Err(JitRejectReason::UnsupportedInstruction {
             pc: 0,
             detail: "direct call route does not permit this native body".into(),
         });
     }
-    if desc.params.len() != fact.param_reps.len() {
-        return Err(JitRejectReason::InvalidTypedFacts(
-            TypedFactsError::ArityMismatch {
-                function_id: func_id,
-                expected: desc.params.len(),
-                actual: fact.param_reps.len(),
-            },
-        ));
-    }
-    if fact.param_reps.len() != fact.param_ownership.len() {
-        return Err(JitRejectReason::InvalidTypedFacts(
-            TypedFactsError::OwnershipLengthMismatch {
-                function_id: func_id,
-                reps: fact.param_reps.len(),
-                ownership: fact.param_ownership.len(),
-            },
-        ));
-    }
-    let actual_digest = TypedExecutionFacts::function_bytecode_digest(module, func_id)
-        .map_err(JitRejectReason::InvalidTypedFacts)?;
-    if actual_digest != fact.bytecode_digest {
-        return Err(JitRejectReason::InvalidTypedFacts(
-            TypedFactsError::BytecodeDigestMismatch(func_id),
-        ));
+    if !bound.admitted() {
+        fact.verify_binding(module, desc)
+            .map_err(JitRejectReason::InvalidTypedFacts)?;
     }
 
     if (1..=MAX_JIT_REGISTERS).contains(&desc.register_count) && desc.bytecode_length != 0 {
@@ -3607,7 +3604,7 @@ pub(super) fn verify_resolved_region(
         has_runtime_ops,
         has_inline_ref_deref: false,
         slot_kinds: summary_kinds,
-        bytecode_digest: actual_digest,
+        bytecode_digest: fact.bytecode_digest,
         bytecode_len: body.len(),
         instructions,
         pc_to_index,
@@ -5016,12 +5013,7 @@ fn verify_loop_regions(
     }
     // A cache request consumed the matching LoopCandidate after checking
     // the Arc identity. External and portable requests carry no such proof.
-    if route != LoopRoute::Image
-        && (desc.params.len() != fact.param_reps.len()
-            || fact.param_reps.len() != fact.param_ownership.len()
-            || TypedExecutionFacts::function_bytecode_digest(module, func_id).ok()
-                != Some(fact.bytecode_digest))
-    {
+    if route != LoopRoute::Image && fact.verify_binding(module, desc).is_err() {
         return results;
     }
     let start_off = desc.bytecode_offset as usize;

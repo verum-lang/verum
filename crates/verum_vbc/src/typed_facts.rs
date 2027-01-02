@@ -144,6 +144,37 @@ pub struct TypedExecutionFacts {
     facts: Map<FunctionId, FunctionExecutionFact>,
 }
 
+impl FunctionExecutionFact {
+    /// Check an exact body binding. The descriptor comes from the same
+    /// immutable module. Native eligibility is a separate decision.
+    pub(crate) fn verify_binding(
+        &self,
+        module: &VbcModule,
+        desc: &crate::module::FunctionDescriptor,
+    ) -> Result<(), TypedFactsError> {
+        let fid = self.function_id;
+        if self.param_reps.len() != self.param_ownership.len() {
+            return Err(TypedFactsError::OwnershipLengthMismatch {
+                function_id: fid,
+                reps: self.param_reps.len(),
+                ownership: self.param_ownership.len(),
+            });
+        }
+        if desc.params.len() != self.param_reps.len() {
+            return Err(TypedFactsError::ArityMismatch {
+                function_id: fid,
+                expected: desc.params.len(),
+                actual: self.param_reps.len(),
+            });
+        }
+        let actual_digest = TypedExecutionFacts::function_bytecode_digest(module, fid)?;
+        if actual_digest != self.bytecode_digest {
+            return Err(TypedFactsError::BytecodeDigestMismatch(fid));
+        }
+        Ok(())
+    }
+}
+
 impl TypedExecutionFacts {
     pub fn new() -> Self {
         Self::default()
@@ -205,27 +236,10 @@ impl TypedExecutionFacts {
     /// entry's function existence, parameter arity, and exact bytecode digest.
     pub fn verify_against(&self, module: &VbcModule) -> Result<(), TypedFactsError> {
         for (&fid, fact) in &self.facts {
-            if fact.param_reps.len() != fact.param_ownership.len() {
-                return Err(TypedFactsError::OwnershipLengthMismatch {
-                    function_id: fid,
-                    reps: fact.param_reps.len(),
-                    ownership: fact.param_ownership.len(),
-                });
-            }
             let desc = module
                 .get_function(fid)
                 .ok_or(TypedFactsError::FunctionNotFound(fid))?;
-            if desc.params.len() != fact.param_reps.len() {
-                return Err(TypedFactsError::ArityMismatch {
-                    function_id: fid,
-                    expected: desc.params.len(),
-                    actual: fact.param_reps.len(),
-                });
-            }
-            let actual_digest = Self::function_bytecode_digest(module, fid)?;
-            if actual_digest != fact.bytecode_digest {
-                return Err(TypedFactsError::BytecodeDigestMismatch(fid));
-            }
+            fact.verify_binding(module, desc)?;
         }
         Ok(())
     }
