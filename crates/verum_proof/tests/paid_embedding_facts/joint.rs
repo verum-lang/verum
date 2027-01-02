@@ -238,3 +238,76 @@ fn pin_closure_and_both_size_bounds_precede_the_claim() {
         Err(Error::Limit)
     );
 }
+
+// One question word leaves at most 127 distinct sites on the short side.
+// Two words leave 126 on the long side. The global contact with index 128
+// is valid even though 128 is the sentinel for a side-local chain.
+#[test]
+fn full_scene_width_keeps_the_last_row_and_global_contact_128() {
+    use super::{A, F, Image, L, Witness, anchor, count};
+
+    const IMAGE: Image = Image { left: s(0, 1), right: s(0, 1) };
+    const COUNTS: &[super::Count<'static>] = &[count("A", 1, 1), count("B", 1, 1)];
+    let (mut prior, mut selection, mut ext, mut item) = fixture();
+    item.plan.left.text = "A?";
+    item.plan.right.text = "A B?";
+    item.plan.relation = &[A, F];
+    item.plan_bytes = b"A?\nA B?\n";
+    item.scope_bytes = b"0\n0 1\n";
+    ext.slot.ppin = blake3::hash(item.plan_bytes).into();
+    ext.slot.spin = blake3::hash(item.scope_bytes).into();
+    ext.slot.root = item.plan.pin().unwrap();
+    ext.slot.masks = [&[0], &[0, 1]];
+    for (i, scope) in item.scopes.iter_mut().enumerate() {
+        scope.mask = ext.slot.masks[i];
+        scope.counts = &COUNTS[..=i];
+    }
+    ext.embedding = &[0];
+    ext.projected = &[0];
+    ext.pattern = &[L("A")];
+    ext.expanded = &[L("A"), L("B")];
+    selection.extension_pin = ext.pin().unwrap();
+    selection.slots = &[0];
+    prior.anchor_pin = selection.pin().unwrap();
+    let short = "a.".repeat(127);
+    let long = "a b.".repeat(63);
+    prior.sources[0].facts = &short;
+    prior.sources[1].facts = &long;
+    let pin = joint::pin(prior.pin().unwrap());
+
+    item.evidence.pin = ext.slot.root;
+    item.evidence.earliest = Witness::Full(&[IMAGE]);
+    item.evidence.latest = Witness::Full(&[IMAGE]);
+    let records = (0..127)
+        .map(|i| hit(0, 0, s(0, 1), i, s(2 * i, 2 * i + 1)))
+        .chain((0..2).flat_map(|p| (0..63).map(move |i| {
+            let start = 4 * i + 2 * p;
+            hit(1, p, s(2 * p, 2 * p + 1), i, s(start, start + 1))
+        })))
+        .collect::<Box<[_]>>();
+    let mut facts = proof(prior, &records);
+    facts.anchor.bindings = &[anchor::Binding {
+        positions: [0, 0],
+        mask_ranks: [0, 0],
+        image: IMAGE,
+    }];
+    let check = |rows: &[Row<'_>]| {
+        joint::verify(pin, prior, selection, ext, item, joint::Evidence {
+            pin, closed: true, facts, rows,
+        })
+    };
+    let left = (0..127).map(|i| [i]).collect::<Box<[_]>>();
+    let right = (0..63).map(|i| [127 + i, 190 + i]).collect::<Box<[_]>>();
+    let mut rows = left.iter().enumerate().map(|(row, indices)| Row {
+        side: 0, row, event: s(2 * row, 2 * row + 1), indices,
+    }).chain(right.iter().enumerate().map(|(row, indices)| Row {
+        side: 1, row, event: s(4 * row, 4 * row + 3), indices,
+    })).collect::<Box<[_]>>();
+    let checked = check(&rows).unwrap();
+    assert_eq!(checked.coverage, [Covered(127), Covered(63)]);
+    assert_eq!(checked.facts.contacts, [127, 126]);
+    rows[189].indices = &[189, 251]; // previous row's B instead of contact 252
+    assert_eq!(check(&rows), Err(Error::Address { index: 189, rank: 1 }));
+    rows[126].indices = &[125];
+    assert_eq!(check(&rows), Err(Error::Address { index: 126, rank: 0 }));
+}

@@ -137,6 +137,15 @@ fn side_coverage(
             *rank += 1;
         }
     }
+    // Chosen contacts arrive in question order, interleaved across rows.
+    // Prepend in reverse to retain that order without rescanning all k
+    // choices per eligible row. WIDTH is outside 0..k even at capacity.
+    let mut first = [WIDTH; WIDTH];
+    let mut link = [WIDTH; WIDTH];
+    for i in (0..k).rev() {
+        let row = evidence.facts.contacts[chosen[i]].row;
+        link[i] = std::mem::replace(&mut first[row], i);
+    }
     let mut covered = 0;
     for (row, &event) in ranges[..n].iter().enumerate() {
         if matched[row] != mask.len() {
@@ -158,15 +167,14 @@ fn side_coverage(
         if actual.indices.len() != mask.len() {
             return Err(Error::Length(index));
         }
-        let mut expected = chosen[..k]
-            .iter()
-            .filter(|&&i| evidence.facts.contacts[i].row == row);
+        let mut expected = first[row];
         for (rank, supplied) in actual.indices.iter().enumerate() {
-            if expected.next() != Some(supplied) {
+            if chosen.get(expected) != Some(supplied) {
                 return Err(Error::Address { index, rank });
             }
+            expected = link[expected];
         }
-        if expected.next().is_some() {
+        if expected != WIDTH {
             return Err(Error::Length(index));
         }
         *next += 1;

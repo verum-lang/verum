@@ -349,5 +349,149 @@ fn same_names_cannot_supply_a_contact_from_a_different_row() {
     });
 }
 
+// Two lengths of one fact stream, all row breaks, one approved question pair.
+// Keep the full unique image fixed. Independently enumerate each possible injection in a row.
+#[test]
+fn all_partitions_of_repeated_contacts_keep_the_first_complete_injection_per_row() {
+    use rows::Coverage::{Covered, Split};
+    with_stable_lesson(|entries, original, item, e| {
+        let lessons = [entries[1]; 2];
+        let pins = lessons.map(|l| equal::pin(l.proof.lessons.pin));
+        let roster = registry(&pins);
+        let r = roster.pin().unwrap();
+        let mut outcomes = [0usize; 3];
+        let mut two_complete_rows = 0;
+        let sites = [
+            s(0, 4), s(5, 8), s(9, 12), s(13, 16),
+            s(17, 21), s(22, 25), s(26, 29), s(30, 33),
+        ];
+        for len in [7usize, 8] {
+            for cuts in 0..(1usize << (len - 1)) {
+                let mut raw = *b"tags red RED lid tags red RED lid!";
+                let row_of = |i: usize| (cuts & ((1usize << i) - 1)).count_ones() as usize;
+                let mut events = [s(0, 0); 8];
+                for (i, site) in sites[..len].iter().enumerate() {
+                    let event = &mut events[row_of(i)];
+                    if event.end == 0 {
+                        event.start = site.start;
+                    }
+                    event.end = site.end;
+                    if i + 1 == len || row_of(i + 1) != row_of(i) {
+                        raw[site.end] = b'.';
+                    }
+                }
+                let mut g = goal(original);
+                g.facts.sources[1].facts =
+                    std::str::from_utf8(&raw[..=sites[len - 1].end]).unwrap();
+                let pin = approve(r, g);
+                let freeze = || combined::freeze(r, pin, roster, &lessons, g).unwrap();
+                let token = freeze();
+
+                // Contact indices are fixed by the two question positions of
+                // red, including all occurrences in rows that will be split.
+                let mut records = [ALL[0]; 14];
+                records[1] = ALL[1];
+                let mut n = 2;
+                for (query, ids) in [
+                    (ALL[2], &[0, 4][..]),
+                    (ALL[3], &[1, 2, 5, 6]),
+                    (ALL[5], &[1, 2, 5, 6]),
+                    (ALL[7], &[3, 7]),
+                ] {
+                    for &i in ids.iter().filter(|&&i| i < len) {
+                        records[n] = hit(1, query.position, query.query, row_of(i), sites[i]);
+                        n += 1;
+                    }
+                }
+                let mut best = [None; 8];
+                for a in 2..4 {
+                    for b in 4..8 {
+                        for c in 8..12 {
+                            for d in 12..n {
+                                let picks = [a, b, c, d];
+                                let row = records[a].row;
+                                if picks.iter().all(|&i| records[i].row == row)
+                                    && records[b].mention != records[c].mention
+                                {
+                                    best[row].get_or_insert(picks);
+                                }
+                            }
+                        }
+                    }
+                }
+                let mut rows = [e.joint.rows[0]; 3];
+                let mut size = 1;
+                for (row, picks) in best.iter().enumerate() {
+                    if let Some(indices) = picks {
+                        rows[size] = rows::Row {
+                            side: 1,
+                            row,
+                            event: events[row],
+                            indices,
+                        };
+                        size += 1;
+                    }
+                }
+                let mut proof = proof_for(pin, g, e.joint);
+                proof.joint.facts.contacts = &records[..n];
+                proof.joint.rows = &rows[..size];
+                let got = token.verify(item, proof);
+                if size == 1 {
+                    outcomes[0] += 1;
+                    assert_eq!(
+                        got,
+                        Err(Failure::Split {
+                            coverage: [Covered(1), Split],
+                            mentions: [1, len - 6],
+                        })
+                    );
+                } else if len == 8 {
+                    outcomes[1] += 1;
+                    assert_eq!(got, Err(Failure::AmbiguousPivot { mentions: [1, 2] }));
+                } else {
+                    outcomes[2] += 1;
+                    let checked = got.unwrap().joint;
+                    assert_eq!(checked.coverage, [Covered(1); 2]);
+                    assert_eq!(checked.facts.anchor.pivot.positions, [2, 4]);
+                }
+
+                if size == 3 {
+                    two_complete_rows += 1;
+                    assert_eq!(
+                        combined::freeze(r, pin, roster, &lessons[..1], g).err(),
+                        Some(Failure::Support(stable::Error::Count))
+                    );
+                    let open = stable::Registry {
+                        closed: false,
+                        ..roster
+                    };
+                    assert_eq!(
+                        combined::freeze(r, pin, open, &lessons, g).err(),
+                        Some(Failure::Support(stable::Error::Open))
+                    );
+                    let mut bad = rows;
+                    bad[2].indices = rows[1].indices;
+                    proof.joint.rows = &bad;
+                    assert_eq!(
+                        freeze().verify(item, proof),
+                        Err(Failure::Joint(rows::Error::Address { index: 2, rank: 0 }))
+                    );
+                    let mut shifted = bad;
+                    shifted[2].event.start += 1;
+                    proof.joint.rows = &shifted;
+                    assert_eq!(
+                        freeze().verify(item, proof),
+                        Err(Failure::Joint(rows::Error::Event(2)))
+                    );
+                }
+            }
+        }
+        // A complete row contains at least four consecutive words. There
+        // are 44 + 81 partitions with no such run, across the two lengths.
+        assert_eq!(outcomes, [125, 47, 20]);
+        assert_eq!(two_complete_rows, 1);
+    });
+}
+
 #[path = "stable_rule.rs"]
 mod stable_rule;
