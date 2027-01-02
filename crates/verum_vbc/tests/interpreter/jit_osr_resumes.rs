@@ -1153,27 +1153,32 @@ fn osr_forwarded_scalar_requires_consistent_value_parameter_and_live_tag() {
     assert!(check(TypeId::TEXT, None).is_empty());
 }
 
-#[test]
-fn osr_forwarded_moves_check_the_live_frame_and_resume_at_the_unpaid_call() {
+fn live_index() -> I {
+    I::BinaryI { op: BinaryIntOp::Add, dst: Reg(2), a: Reg(2), b: Reg(6) }
+}
+
+fn cold_moves(after_call: I) -> (VbcModule, FunctionId) {
     use crate::instruction::RegRange;
-    use crate::interpreter::{InterpreterConfig, InterpreterImage};
 
     // The handler keeps this ordinary callee out of the scalar region.
     let child = [
-        I::TryBegin { handler_offset: 4 },
+        I::TryBegin { handler_offset: 6 },
+        I::JmpCmp { op: CompareOp::Ne, a: Reg(0), b: Reg(1), offset: 2 },
+        I::Throw { error: Reg(0) },
         I::BinaryI { op: BinaryIntOp::Add, dst: Reg(2), a: Reg(0), b: Reg(1) },
         I::TryEnd,
         I::Ret { value: Reg(2) },
         I::RethrowException,
     ];
     let parent = [
-        I::JmpCmp { op: CompareOp::Ge, a: Reg(2), b: Reg(3), offset: 7 },
+        I::JmpCmp { op: CompareOp::Ge, a: Reg(2), b: Reg(3), offset: 8 },
         I::UnaryI { op: UnaryIntOp::Inc, dst: Reg(2), src: Reg(2) },
-        I::JmpCmp { op: CompareOp::Ne, a: Reg(2), b: Reg(3), offset: 4 },
+        I::JmpCmp { op: CompareOp::Ne, a: Reg(2), b: Reg(3), offset: 5 },
         I::Mov { dst: Reg(4), src: Reg(0) },
         I::Mov { dst: Reg(5), src: Reg(1) },
         I::Call { dst: Reg(6), func_id: 0, args: RegRange::new(Reg(4), 2) },
-        I::Jmp { offset: -6 },
+        after_call,
+        I::Jmp { offset: -7 },
         I::Ret { value: Reg(2) },
     ];
     let mut m = VbcModule::new("cold_moves".into());
@@ -1198,6 +1203,14 @@ fn osr_forwarded_moves_check_the_live_frame_and_resume_at_the_unpaid_call() {
     }
     m.header.function_table_count = 2;
     m.typed_facts = TypedExecutionFacts::derive_for_module(&m);
+    (m, id)
+}
+
+#[test]
+fn osr_forwarded_moves_check_the_live_frame_and_resume_at_the_unpaid_call() {
+    use crate::interpreter::{InterpreterConfig, InterpreterImage};
+
+    let (m, id) = cold_moves(live_index());
     let loops = verify_osr_loop_regions(&m, id, &m.typed_facts);
     assert_eq!(loops.len(), 1);
     let call = &loops[0].region.instructions[5];
@@ -1248,6 +1261,177 @@ fn osr_forwarded_moves_check_the_live_frame_and_resume_at_the_unpaid_call() {
     }
     s.call_stack.pop_frame().unwrap();
     s.registers.pop_frame(base);
+}
+
+#[test]
+fn only_the_paid_child_return_can_supply_the_next_osr_header() {
+    use crate::interpreter::{InterpreterConfig, InterpreterImage, dispatch_loop_table};
+
+    let (module, id) = cold_moves(live_index());
+    let loops = verify_osr_loop_regions(&module, id, &module.typed_facts);
+    assert_eq!(loops.len(), 1);
+    let osr = &loops[0];
+    let ops = &osr.region.instructions;
+    let call = &ops[5];
+    assert!(call.deopt_to_tier0 && matches!(call.instr, I::Call { .. }));
+    // This path is reachable only through the unpaid Call. The add is
+    // executable bytecode, but has no verified native inputs at this PC.
+    assert!(ops[6].deopt_to_tier0);
+    assert_eq!(call.next_pc, ops[6].pc);
+    assert_eq!(call.in_slot_kinds[2], K::Int);
+    let m = Arc::new(module);
+    let run = |jit_policy, max_instructions, rhs| {
+        let mut vm = InterpreterImage::from_linked(m.clone())
+            .unwrap()
+            .instantiate(InterpreterConfig {
+                jit_policy,
+                max_instructions,
+                count_instructions: false,
+                timeout_ms: 0,
+                cancel_flag: None,
+                ..Default::default()
+            })
+            .unwrap();
+        let result = vm.execute_function_with_args(id, &[6, rhs, 0, 2].map(Value::from_i64));
+        (vm, result)
+    };
+    for policy in [JitPolicy::Disabled, JitPolicy::AllowNative] {
+        // Four steps on the bypass, five to reach Call, then Call and five
+        // child steps. Ret publishes r6 before adding to the live index.
+        for (limit, pc, index) in [
+            (9, call.pc, 2),
+            (15, call.next_pc, 2),
+            (16, ops[7].pc, 11),
+            (17, osr.entry_pc, 11),
+        ] {
+            let (mut vm, result) = run(policy, limit, 3);
+            assert!(
+                matches!(result, Err(InterpreterError::InstructionLimitExceeded { count, limit: cap }) if count == limit + 1 && cap == limit)
+            );
+            let s = &mut vm.state;
+            assert_eq!(s.call_stack.depth(), 1);
+            assert_eq!((s.pc(), s.get_reg(Reg(2)).try_as_i64()), (pc, Some(index)));
+            if limit >= 15 {
+                assert_eq!(s.get_reg(Reg(6)).try_as_i64(), Some(9));
+            }
+            if limit == 15 && policy == JitPolicy::AllowNative && host_supports_native_jit() {
+                let cache = s.baseline_jit().unwrap();
+                assert!(cache.osr_site(&s.module, id, call.next_pc).is_none());
+                let site = cache.osr_site(&s.module, id, osr.entry_pc).unwrap();
+                assert!(matches!(site, OsrSite::Installed(_)));
+                s.config.max_instructions = 1000;
+                // A stale hint must not redirect the add to the loop header.
+                let reject = |s: &mut InterpreterState| {
+                    let before = (s.pc(), s.global_instruction_count, s.get_reg(Reg(2)).bits());
+                    assert_eq!(
+                        execute_osr_site(s, site, 1000, None).unwrap(),
+                        LiveJitStep::Skipped
+                    );
+                    assert_eq!(
+                        (s.pc(), s.global_instruction_count, s.get_reg(Reg(2)).bits()),
+                        before
+                    );
+                };
+                reject(s);
+                s.set_pc(osr.entry_pc);
+                let extra = s.registers.push_frame(1);
+                reject(s);
+                s.registers.pop_frame(extra);
+                s.call_stack
+                    .current_mut()
+                    .unwrap()
+                    .parameter_convention_checked = false;
+                reject(s);
+                s.call_stack
+                    .current_mut()
+                    .unwrap()
+                    .parameter_convention_checked = true;
+                s.set_pc(call.next_pc);
+                let exits = s.baseline_jit().unwrap().live_frame_exits();
+                assert_eq!(dispatch_loop_table(s).unwrap().try_as_i64(), Some(11));
+                assert_eq!(s.global_instruction_count, 20); // includes the refused step
+                assert_eq!(
+                    s.baseline_jit().unwrap().live_frame_exits().returned,
+                    exits.returned + 1
+                );
+            }
+        }
+        let (vm, stopped) = run(policy, 14, 3);
+        assert!(matches!(
+            stopped,
+            Err(InterpreterError::InstructionLimitExceeded {
+                count: 15,
+                limit: 14
+            })
+        ));
+        let child = vm.state.call_stack.current().unwrap();
+        assert_eq!(
+            (child.function, child.return_pc, child.return_reg),
+            (FunctionId(0), call.next_pc, Reg(6))
+        );
+        assert_eq!(vm.state.call_stack.parent().unwrap().pc, call.next_pc);
+        let (vm, failed) = run(policy, 1000, 6);
+        assert!(matches!(failed, Err(InterpreterError::Panic { .. })));
+        assert_eq!(vm.state.global_instruction_count, 14); // TryBegin, comparison, Throw, Rethrow
+        assert_eq!(vm.state.call_stack.depth(), 2);
+        let parent = vm.state.call_stack.parent().unwrap();
+        assert_eq!(
+            vm.state.registers.get(parent.reg_base, Reg(2)).try_as_i64(),
+            Some(2)
+        );
+        assert_ne!(
+            vm.state.registers.get(parent.reg_base, Reg(6)).try_as_i64(),
+            Some(12)
+        );
+        let (vm, done) = run(policy, 1000, 3);
+        assert_eq!(done.unwrap().try_as_i64(), Some(11));
+        assert_eq!(vm.state.global_instruction_count, 19);
+    }
+}
+
+#[test]
+fn overwrite_after_return_does_not_restore_the_dead_index_at_call() {
+    use crate::interpreter::{InterpreterConfig, InterpreterImage, dispatch_loop_table};
+
+    // Unlike an add, this continuation kills the index before the next read.
+    // The sparse row must omit r2. Resuming still needs the returned r6.
+    let (module, id) = cold_moves(I::Mov { dst: Reg(2), src: Reg(6) });
+    let loops = verify_osr_loop_regions(&module, id, &module.typed_facts);
+    assert_eq!(loops.len(), 1);
+    let call = &loops[0].region.instructions[5];
+    assert!(call.deopt_to_tier0 && matches!(call.instr, I::Call { .. }));
+    assert_eq!(call.in_slot_kinds[2], K::Unknown);
+    let m = Arc::new(module);
+    for jit_policy in [JitPolicy::Disabled, JitPolicy::AllowNative] {
+        for (limit, pc) in [(9, call.pc), (15, call.next_pc)] {
+            let mut vm = InterpreterImage::from_linked(m.clone())
+                .unwrap()
+                .instantiate(InterpreterConfig {
+                    jit_policy,
+                    max_instructions: limit,
+                    count_instructions: false,
+                    timeout_ms: 0,
+                    cancel_flag: None,
+                    ..Default::default()
+                })
+                .unwrap();
+            let result = vm.execute_function_with_args(id, &[6, 3, 0, 2].map(Value::from_i64));
+            assert!(matches!(
+                result,
+                Err(InterpreterError::InstructionLimitExceeded { count, limit: cap })
+                    if count == limit + 1 && cap == limit
+            ));
+            let s = &mut vm.state;
+            assert_eq!(s.call_stack.depth(), 1);
+            assert_eq!(s.pc(), pc);
+            if limit == 15 {
+                assert_eq!(s.get_reg(Reg(6)).try_as_i64(), Some(9));
+            }
+            s.config.max_instructions = 1000;
+            assert_eq!(dispatch_loop_table(s).unwrap().try_as_i64(), Some(9));
+            assert_eq!(s.global_instruction_count, 20);
+        }
+    }
 }
 
 fn preheader_module(before: I, load: I, after: I, ty: TypeId, value: Constant) -> VbcModule {
