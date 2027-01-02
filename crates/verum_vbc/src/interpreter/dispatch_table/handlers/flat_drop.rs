@@ -275,25 +275,73 @@ pub(super) fn simple_generic_template(ty: &TypeRef) -> bool {
     }
 }
 
+// An allocation supplies the declaration. Hold only the resulting plan
+// across publication of the empty slot and any reentrant user destructor.
+// Builtins and plans outside the existing retention bounds stay local.
+pub(super) enum PayloadPlan {
+    Local(DropPlan),
+    Linked(Shared<Prepared>),
+}
+
+impl PayloadPlan {
+    pub(super) fn resolve(
+        cache: &mut Maybe<Box<Plans>>,
+        module: &Arc<VbcModule>,
+        ty: &TypeRef,
+    ) -> crate::interpreter::InterpreterResult<Self> {
+        if let TypeRef::Concrete(id) = ty
+            && let Some(leaf) = crate::drop_plan::builtin_drop_plan(*id)
+        {
+            return Ok(Self::Local(leaf));
+        }
+        // Exactly the DropTyped key policy. Never cache a raw frame
+        // parameter or replace an issuing witness with a requested type.
+        let closed = simple(ty);
+        if closed && let Some(bound) = cache.as_deref().and_then(|plans| plans.find(module, ty)) {
+            return Ok(Self::Linked(bound));
+        }
+        let plan = crate::drop_plan::build(module, ty).map_err(|message| {
+            crate::interpreter::InterpreterError::InvalidOperand {
+                message: message.into_string(),
+            }
+        })?;
+        if !closed || !Prepared::fits(ty, &plan) {
+            return Ok(Self::Local(plan));
+        }
+        let prepared = Prepared {
+            ty: ty.clone(),
+            flat: flat_work(module, ty, &plan),
+            plan,
+        };
+        Ok(Self::Linked(Plans::remember(cache, module, prepared)))
+    }
+
+    pub(super) fn plan(&self) -> &DropPlan {
+        match self {
+            Self::Local(plan) => plan,
+            Self::Linked(bound) => &bound.plan,
+        }
+    }
+}
+
 impl Prepared {
     pub(super) fn reusable(&self) -> bool {
-        if !simple(&self.ty)
-            || matches!(
-                self.plan,
-                DropPlan::Ignore
-                    | DropPlan::Text
-                    | DropPlan::TensorStorage
-                    | DropPlan::Callable { .. }
-            )
-        {
+        simple(&self.ty) && Self::fits(&self.ty, &self.plan)
+    }
+
+    fn fits(ty: &TypeRef, plan: &DropPlan) -> bool {
+        if matches!(
+            plan,
+            DropPlan::Ignore | DropPlan::Text | DropPlan::TensorStorage | DropPlan::Callable { .. }
+        ) {
             return false;
         }
         // Preserve the direct window's original retention policy for metadata
         // reached only through a declaration (e.g. an expanded alias).
-        let composite = !direct_key(&self.ty);
+        let composite = !direct_key(ty);
         let accepts = |ty: &TypeRef| direct_key(ty) || (composite && simple(ty));
         let mut pending = smallvec::SmallVec::<[&DropPlan; 8]>::new();
-        pending.push(&self.plan);
+        pending.push(plan);
         let mut left = MAX_PLAN - 1;
         let mut charge = |n: usize| {
             if n > left {

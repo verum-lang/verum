@@ -611,16 +611,19 @@ fn source_owner_slot(
                 Value::from_bool(false)
             }
             Op::HeapSlotDrop | Op::SharedSlotDrop => {
-                let plan = crate::drop_plan::build(&state.module, allocated)
-                    .map_err(|reason| invalid(&reason))?;
+                let binding = super::flat_drop::PayloadPlan::resolve(
+                    &mut state.drop_plans,
+                    &state.module,
+                    allocated,
+                )?;
                 // SAFETY: the live aligned slot and its allocating declaration were checked above.
                 let payload = unsafe { slot.read() };
-                super::cbgr::validate_typed_drop(state, payload, &plan)?;
+                super::cbgr::validate_typed_drop(state, payload, binding.plan())?;
                 state.source_heap_slots.insert(address, entry(None));
                 // SAFETY: publish vacancy before user Drop can re-enter this allocation.
                 unsafe { slot.write(Value::nil()) };
                 state.set_reg(dst, Value::unit());
-                return super::cbgr::execute_typed_drop_dispatch(state, payload, &plan);
+                return super::cbgr::execute_typed_drop_dispatch(state, payload, binding.plan());
             }
             Op::HeapSlotTake | Op::SharedSlotTake => {
                 state.source_heap_slots.insert(address, entry(None));

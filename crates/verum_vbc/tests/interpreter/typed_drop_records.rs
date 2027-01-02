@@ -1068,6 +1068,144 @@ fn unique_composite_witnesses_cannot_evict_a_direct_plan_or_hide_a_projection() 
 }
 
 #[test]
+fn heap_and_shared_slots_link_the_issuing_plan_but_recheck_each_owner() {
+    use super::super::mem_extended::handle_mem_extended;
+    use crate::instruction::{HeapSlotAction as Action, Instruction};
+    for shared in [false, true] {
+        let mut f = Fixture::new();
+        let key = TypeRef::Concrete(RECORD);
+        declare_record(&mut f, TypeRef::Concrete(TypeId::TEXT));
+        let module = Arc::make_mut(&mut f.state.module);
+        let actions = if shared {
+            [Action::SharedInit(Reg(1)), Action::SharedDrop, Action::Drop]
+        } else {
+            [Action::Init(Reg(1)), Action::Drop, Action::SharedDrop]
+        };
+        let [init, dispose, wrong_owner] = actions.map(|action| {
+            let pc = module.bytecode.len() as u32 + 1;
+            crate::bytecode::encode_instruction(
+                &Instruction::HeapSlot {
+                    dst: Reg(2),
+                    address: Reg(0),
+                    action,
+                    type_ref: key.clone(),
+                },
+                &mut module.bytecode,
+            );
+            pc
+        });
+        module.functions[0].bytecode_length = module.bytecode.len() as u32;
+        let invoke = |f: &mut Fixture, pc| {
+            f.state.set_pc(pc);
+            handle_mem_extended(&mut f.state)
+                .map(|result| assert!(matches!(result, DispatchResult::Continue)))
+        };
+        let lookup = |f: &Fixture| f.state.drop_plans.as_deref()?.find(&f.state.module, &key);
+        let mut held = None;
+        for _ in 0..2 {
+            let address = super::cbgr_user_allocate(&mut f.state, (3 * VALUE_BYTES) as i64, 8);
+            assert!(address > 0);
+            f.allocations.push(address);
+            let word = f.state.heap.alloc_text(b"owned by this slot").unwrap();
+            let payload = triple(&mut f, RECORD, Value::from_ptr(word.as_ptr()));
+            f.state.set_reg(Reg(0), Value::from_i64(address));
+            f.state.set_reg(Reg(1), payload);
+            invoke(&mut f, init).unwrap();
+            f.state.set_reg(Reg(1), Value::unit());
+            f.state.set_reg(Reg(2), Value::from_i64(17));
+            let frees = f.state.heap.stats().total_frees;
+            assert!(matches!(
+                invoke(&mut f, wrong_owner), Err(InterpreterError::InvalidOperand { message })
+                    if message.contains("cannot exchange allocation identities")
+            ));
+            f.state.config.typed_copy_limits.max_work = 4;
+            budget_error(invoke(&mut f, dispose));
+            let current = lookup(&f).unwrap();
+            let first = held.get_or_insert_with(|| current.clone());
+            assert!(std::ptr::eq(&**first, &*current));
+            // Same opcode and TypeId in another image, different declaration.
+            let original = Arc::clone(&f.state.module);
+            let changed = Arc::make_mut(&mut f.state.module);
+            changed
+                .types
+                .iter_mut()
+                .find(|t| t.id == RECORD)
+                .unwrap()
+                .fields[2]
+                .declaration_type = None;
+            f.state.config.typed_copy_limits.max_work = 5;
+            assert!(lookup(&f).is_none());
+            assert!(matches!(
+                invoke(&mut f, dispose), Err(InterpreterError::InvalidOperand { message })
+                    if message.contains("lacks declaration evidence")
+            ));
+            assert_eq!(f.state.heap.stats().total_frees, frees);
+            assert_eq!(f.state.get_reg(Reg(2)).try_as_i64(), Some(17));
+            assert!(f.state.heap.contains(word.as_ptr()));
+            f.state.module = original;
+            invoke(&mut f, dispose).unwrap();
+            assert!(f.state.get_reg(Reg(2)).is_unit());
+            assert!(!f.state.heap.contains(payload.as_ptr()));
+            assert!(!f.state.heap.contains(word.as_ptr()));
+            assert!(std::ptr::eq(&**first, &*lookup(&f).unwrap()));
+            assert!(matches!(
+                invoke(&mut f, dispose), Err(InterpreterError::InvalidOperand { message })
+                    if message.contains("already transferred")
+            ));
+        }
+    }
+}
+
+#[test]
+fn cell_and_packet_cleanup_reuse_exact_typed_plans_without_sharing_permissions() {
+    use super::super::{exceptions, wrapper_runtime};
+    use crate::interpreter::heap::OwnedPayload;
+    let mut f = Fixture::new();
+    declare_record(&mut f, INT);
+    let ty = TypeRef::Concrete(RECORD);
+    let lookup = |f: &Fixture| f.state.drop_plans.as_deref()?.find(&f.state.module, &ty);
+    let payload = triple(&mut f, RECORD, Value::from_i64(3));
+    let cell =
+        wrapper_runtime::allocate_heap_cell(&mut f.state, payload, Some(std::slice::from_ref(&ty)))
+            .unwrap();
+    let address = cell.as_ptr::<Value>() as usize;
+    f.state.set_reg(Reg(0), cell);
+    f.state.config.typed_copy_limits.max_work = 4;
+    f.state.set_pc(0);
+    budget_error(super::handle_drop_ref(&mut f.state).map(|_| ()));
+    assert!(f.state.heap.contains(payload.as_ptr()));
+    assert_eq!(f.state.get_reg(Reg(0)), cell);
+    assert_eq!(f.state.heap_cell_elements.get(&address), Some(&ty));
+    let held = lookup(&f).unwrap();
+    f.state.config.typed_copy_limits.max_work = 5;
+    f.drop_register();
+    assert!(!f.state.heap.contains(payload.as_ptr()));
+    assert!(!f.state.heap_cell_elements.contains_key(&address));
+    assert!(f.state.get_reg(Reg(0)).is_unit());
+
+    let value = triple(&mut f, RECORD, Value::from_i64(4));
+    let packet = exceptions::own_payload(
+        &mut f.state,
+        OwnedPayload {
+            value,
+            declaration: ty.clone(),
+        },
+    )
+    .unwrap();
+    f.state.config.typed_copy_limits.max_work = 4;
+    budget_error(exceptions::discard_payload(&mut f.state, packet));
+    assert_eq!(
+        f.state.heap.borrow_owned_packet(packet).unwrap(),
+        (value, &ty)
+    );
+    f.state.config.typed_copy_limits.max_work = 5;
+    exceptions::discard_payload(&mut f.state, packet).unwrap();
+    assert!(!f.state.heap.contains(value.as_ptr()));
+    assert!(exceptions::discard_payload(&mut f.state, packet).is_err());
+    assert!(std::ptr::eq(&*held, &*lookup(&f).unwrap()));
+}
+
+#[test]
 fn warm_generic_site_checks_projection_and_survives_plan_eviction() {
     let key = TypeRef::Concrete(RECORD);
     let mut f = prepare_generic_drop(Value::unit(), Some(key.clone()), 5);

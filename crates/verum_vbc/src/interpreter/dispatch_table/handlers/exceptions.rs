@@ -6,6 +6,7 @@ use super::super::super::state::{ExceptionHandler, InterpreterState, PendingExce
 use super::super::DispatchResult;
 use super::super::format_value_for_print;
 use super::bytecode_io::*;
+use super::flat_drop::PayloadPlan;
 use crate::{TypeRef, Value, interpreter::heap::OwnedPayload};
 
 /// Form an opaque owner only after the ordinary declared destruction plan
@@ -13,19 +14,11 @@ use crate::{TypeRef, Value, interpreter::heap::OwnedPayload};
 pub(super) fn own_payload(state: &mut InterpreterState, payload: OwnedPayload)
     -> InterpreterResult<Value>
 {
-    let plan = payload_plan(state, &payload.declaration)?;
-    super::cbgr::validate_typed_drop(state, payload.value, &plan)?;
+    let binding = PayloadPlan::resolve(&mut state.drop_plans, &state.module, &payload.declaration)?;
+    super::cbgr::validate_typed_drop(state, payload.value, binding.plan())?;
     let packet = state.heap.alloc_owned_packet(payload)?;
     state.record_allocation();
     Ok(packet)
-}
-
-fn payload_plan(state: &InterpreterState, declared: &TypeRef)
-    -> InterpreterResult<crate::drop_plan::DropPlan>
-{
-    crate::drop_plan::build(&state.module, declared).map_err(|message| InterpreterError::InvalidOperand {
-        message: message.into_string(),
-    })
 }
 
 /// Preflight the whole declared plan before consuming the owner. Afterwards
@@ -51,10 +44,10 @@ pub(super) fn discard_payload(state: &mut InterpreterState, packet: Value)
         }
         return Ok(());
     }
-    let plan = payload_plan(state, declared)?;
-    super::cbgr::validate_typed_drop(state, value, &plan)?;
+    let binding = PayloadPlan::resolve(&mut state.drop_plans, &state.module, declared)?;
+    super::cbgr::validate_typed_drop(state, value, binding.plan())?;
     let payload = state.heap.take_owned_packet(packet)?;
-    super::cbgr::execute_typed_drop(state, payload.value, &plan)
+    super::cbgr::execute_typed_drop(state, payload.value, binding.plan())
 }
 
 pub(in super::super) fn discard_unread_panic(state: &mut InterpreterState) -> InterpreterResult<()> {

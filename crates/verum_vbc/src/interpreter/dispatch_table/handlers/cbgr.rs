@@ -2678,15 +2678,16 @@ pub(in super::super) fn handle_drop_ref(
     if val.is_regular_ptr()
         && let Some(element) = state.heap_cell_elements.get(&(val.as_ptr::<Value>() as usize))
     {
-        let plan = crate::drop_plan::build(&state.module, element)
-            .map_err(|reason| InterpreterError::InvalidOperand { message: reason.into_string() })?;
+        let binding = super::flat_drop::PayloadPlan::resolve(
+            &mut state.drop_plans, &state.module, element,
+        )?;
         validate_reference(state, val)?;
         // SAFETY: the constructor issued this witness for its initialized Value slot.
         let payload = unsafe { val.as_ptr::<Value>().read() };
-        validate_typed_drop(state, payload, &plan)?;
+        validate_typed_drop(state, payload, binding.plan())?;
         retire_typed_slot(state, src);
         cbgr_user_deallocate(state, val.as_ptr::<Value>() as i64);
-        return execute_typed_drop_dispatch(state, payload, &plan);
+        return execute_typed_drop_dispatch(state, payload, binding.plan());
     }
     if let Some(signature) = state.heap.owned_callable_signature(&state.module, val)? {
         let plan = crate::drop_plan::DropPlan::Callable { signature };
