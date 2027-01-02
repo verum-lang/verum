@@ -569,3 +569,127 @@ mod boundary {
         );
     }
 }
+
+#[test]
+fn freeze_checks_unvisited_cells_and_replay_keeps_the_approved_order() {
+    use Cell::{Allowed as A, Forbidden as F};
+    use verum_proof::{
+        paid_embedding::{self as path, Outcome::Ambiguous},
+        paid_embedding_relation::Error::Pair,
+        paid_embedding_transfer::{AdmissionError, Checked, Policy, freeze},
+    };
+
+    // Only the two fresh, selected, singleton spellings "lid" and "cup"
+    // can replace "box". Both extremal paths skip cell (1, 0).
+    let left = Sequence { owner: "L", text: "red box?" };
+    let right = Sequence { owner: "R", text: " red\tlid   cup?" };
+    let count = |word: &'static str, selected| Count { word, total: 1, selected };
+    let l = [count("red", 0), count("box", 1)];
+    let r = [count("red", 0), count("lid", 1), count("cup", 1)];
+    let scopes = [
+        Scope { mask: &[1], counts: &l, closed: true },
+        Scope { mask: &[1, 2], counts: &r, closed: true },
+    ];
+    let good = [A, F, F, F, A, A];
+    let extra = [A, F, F, A, A, A];
+    let matrices = [&good[..], &extra[..]];
+    // Independent registrar encoding for these fixed axes. One file stores
+    // the row-major bits, the other repeats them and adds both mask bitsets.
+    let plans = [b"100011", b"100111"];
+    let files = [b"100011/2/6", b"100111/2/6"];
+    let roots = plans.map(|bytes| {
+        let mut h = blake3::Hasher::new_derive_key(path::PROFILE);
+        for s in [left.owner, left.text, right.owner, right.text] {
+            h.update(&(s.len() as u64).to_le_bytes());
+            h.update(s.as_bytes());
+        }
+        h.update(&(*bytes).map(|digit| digit - b'0'));
+        *h.finalize().as_bytes()
+    });
+    let slot = |id, k: usize| Slot {
+        id,
+        ppin: blake3::hash(plans[k]).into(),
+        spin: blake3::hash(files[k]).into(),
+        root: roots[k],
+        masks: [&[1], &[1, 2]],
+        budget: 5,
+    };
+    let item = |id, k: usize| slots::Registration {
+        id,
+        plan_bytes: plans[k],
+        scope_bytes: files[k],
+        plan: Plan { left, right, relation: matrices[k], closed: true },
+        scopes,
+    };
+    let approved = [slot(19, 0), slot(7, 0)];
+    let reg = Registry { closed: true, slots: &approved };
+    let items = [item(19, 0), item(7, 0)];
+    let admit = || freeze(reg, &items, Policy::Relation).unwrap();
+    let frozen = admit();
+
+    let lo = [image(0, 0), image(1, 1)];
+    let hi = [image(0, 0), image(1, 2)];
+    let proof = Evidence { pin: roots[0], earliest: Full(&lo), latest: Full(&hi) };
+    let packet = [(19, proof), (7, proof)];
+    let expected = approved.map(|slot| Checked {
+        embedding: slots::Checked {
+            slot,
+            result: path::Checked {
+                pin: roots[0],
+                steps: 5,
+                outcome: Ambiguous { at: site(4), earliest: site(5), latest: site(11) },
+            },
+        },
+        transfer: Outcome::DifferentSizes,
+    });
+    let submitted = items.each_ref().map(|x| Submission {
+        id: x.id,
+        plan_bytes: x.plan_bytes,
+        scope_bytes: x.scope_bytes,
+        plan: x.plan,
+        scopes: x.scopes,
+        evidence: proof,
+    });
+    assert_eq!(&*verify(reg, &submitted).unwrap(), &expected);
+    assert_eq!(&*frozen.replay(&packet).unwrap(), &expected);
+    assert_eq!(admit().replay(&[packet[1], packet[0]]), Err(slots::Failure::Order(0)));
+    assert_eq!(admit().replay(&packet[..1]), Err(slots::Failure::Incomplete));
+    let swapped_pin = (7, Evidence { pin: roots[1], ..proof });
+    assert_eq!(
+        admit().replay(&[packet[0], swapped_pin]),
+        Err(slots::Failure::Replay(1, Failure::Approval))
+    );
+
+    let mut stale = [item(19, 0), item(7, 0)];
+    stale[1].scope_bytes = files[1];
+    assert!(matches!(
+        freeze(reg, &stale, Policy::Relation),
+        Err(AdmissionError::Binding(slots::Failure::ScopePin(1)))
+    ));
+    stale[1] = item(7, 0);
+    stale[1].plan_bytes = plans[1];
+    assert!(matches!(
+        freeze(reg, &stale, Policy::External),
+        Err(AdmissionError::Binding(slots::Failure::PlanPin(1)))
+    ));
+    assert!(matches!(
+        freeze(reg, &items[..1], Policy::External),
+        Err(AdmissionError::Binding(slots::Failure::Incomplete))
+    ));
+
+    // Reapprove the changed matrix, including both file pins. The two
+    // witnesses still work under External. Relation must fail before replay.
+    let changed = [approved[0], slot(7, 1)];
+    let reg = Registry { closed: true, slots: &changed };
+    let items = [item(19, 0), item(7, 1)];
+    let external = freeze(reg, &items, Policy::External).unwrap();
+    let got = external.replay(&[packet[0], swapped_pin]).unwrap();
+    let mut revised = expected;
+    revised[1].embedding.slot = changed[1];
+    revised[1].embedding.result.pin = roots[1];
+    assert_eq!(&*got, &revised);
+    assert!(matches!(
+        freeze(reg, &items, Policy::Relation),
+        Err(AdmissionError::Relation(1, Pair { left: 1, right: 0, expected: F }))
+    ));
+}

@@ -136,7 +136,7 @@ fn replay(
     groups: &relation::Matrix,
 ) -> Result<Checked, Error> {
     let mut bytes = crate::admission::MAX_BYTES;
-    slots::check_files(0, &prior.slot, &item, &mut bytes).map_err(Error::Replay)?;
+    slots::check_files(0, &prior.slot, &item.registration(), &mut bytes).map_err(Error::Replay)?;
     let checked = path::replay(&input, prior.slot.root, item.evidence, prior.slot.budget)
         .map_err(|e| Error::Replay(slots::Failure::Replay(0, e)))?;
     match checked.outcome {

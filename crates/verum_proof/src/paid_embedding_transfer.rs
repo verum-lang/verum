@@ -1,7 +1,10 @@
 //! Universal exact image of the two externally registered position masks.
 //! The complete relation is supplied, not inferred. No claim is made about
 //! the historical selection of a path, or the policy that allowed a pair.
-use crate::{paid_embedding as path, paid_embedding_slots as slots};
+use crate::{
+    paid_embedding as path, paid_embedding_relation as relation, paid_embedding_scope as scope,
+    paid_embedding_slots as slots,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
@@ -35,10 +38,68 @@ pub fn verify<'a>(
     registry: slots::Registry<'a>,
     items: &[slots::Submission<'_>],
 ) -> Result<Box<[Checked<'a>]>, slots::Failure> {
-    slots::replay_with(registry, items, |embedding, input, evidence| {
-        let transfer = classify(&embedding, input, evidence)?;
-        Ok(Checked { embedding, transfer })
+    slots::replay_with(registry, items, finish)
+}
+
+fn finish<'s>(
+    embedding: slots::Checked<'s>,
+    input: &path::Input<'_>,
+    evidence: path::Evidence<'_>,
+) -> Result<Checked<'s>, path::Failure> {
+    let transfer = classify(&embedding, input, evidence)?;
+    Ok(Checked { embedding, transfer })
+}
+
+/// Who establishes the complete pair relation before the paths arrive.
+#[derive(Clone, Copy)]
+pub enum Policy {
+    /// The registrar supplies a closed matrix. Its origin is external.
+    External,
+    /// Reconstruct every cell from the two physical inventories.
+    Relation,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum AdmissionError {
+    Binding(slots::Failure),
+    Relation(usize, relation::Error),
+}
+
+impl From<slots::Failure> for AdmissionError {
+    fn from(error: slots::Failure) -> Self {
+        Self::Binding(error)
+    }
+}
+
+/// Admitted axes and file bindings only. An embedding is still unproven.
+/// Replay consumes this value and cannot change the roster or its policy.
+pub struct Frozen<'s, 'p>(slots::Admitted<'s, 'p>);
+
+pub fn freeze<'s, 'p>(
+    registry: slots::Registry<'s>,
+    items: &[slots::Registration<'p>],
+    policy: Policy,
+) -> Result<Frozen<'s, 'p>, AdmissionError> {
+    slots::admit(registry, items.iter().copied(), |i, slot, x| {
+        match policy {
+            Policy::External => scope::checked_input(x.plan, slot.root, x.scopes)
+                .map_err(relation::Error::Scope),
+            Policy::Relation => {
+                relation::with_checked(slot, x.plan, x.scopes, None, |input, _| input)
+            }
+        }
+        .map_err(|e| AdmissionError::Relation(i, e))
     })
+    .map(Frozen)
+}
+
+impl<'s> Frozen<'s, '_> {
+    pub fn replay(
+        self,
+        evidence: &[(u64, path::Evidence<'_>)],
+    ) -> Result<Box<[Checked<'s>]>, slots::Failure> {
+        self.0.replay(evidence.iter().copied(), finish)
+    }
 }
 
 fn classify(

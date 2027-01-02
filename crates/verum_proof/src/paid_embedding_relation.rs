@@ -211,12 +211,12 @@ pub fn check(
     with_checked(slot, plan, scopes, None, |_, _| ())
 }
 
-pub(crate) fn with_checked<T>(
+pub(crate) fn with_checked<'a, T>(
     slot: Slot<'_>,
-    plan: path::Plan<'_>,
+    plan: path::Plan<'a>,
     scopes: [scope::Scope<'_>; 2],
     prepared: Option<&Prepared<'_>>,
-    accept: impl FnOnce(path::Input<'_>, &Matrix) -> T,
+    accept: impl FnOnce(path::Input<'a>, &Matrix) -> T,
 ) -> Result<T, Error> {
     let input = plan.input().map_err(Error::Plan)?;
     bounds([plan.left, plan.right], scopes)?;

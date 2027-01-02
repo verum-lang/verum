@@ -30,6 +30,23 @@ pub struct Submission<'a> {
     pub evidence: path::Evidence<'a>,
 }
 
+/// Inputs available to a registrar before any witness is read.
+#[derive(Clone, Copy)]
+pub struct Registration<'a> {
+    pub id: u64,
+    pub plan_bytes: &'a [u8],
+    pub scope_bytes: &'a [u8],
+    pub plan: path::Plan<'a>,
+    pub scopes: [scope::Scope<'a>; 2],
+}
+
+impl<'a> Submission<'a> {
+    pub(crate) fn registration(self) -> Registration<'a> {
+        let Self { id, plan_bytes, scope_bytes, plan, scopes, .. } = self;
+        Registration { id, plan_bytes, scope_bytes, plan, scopes }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct Checked<'a> {
     pub slot: Slot<'a>,
@@ -67,53 +84,91 @@ pub(crate) fn replay_with<'a, T>(
     items: &[Submission<'_>],
     finish: impl Fn(Checked<'a>, &path::Input<'_>, path::Evidence<'_>) -> Result<T, path::Failure>,
 ) -> Result<Box<[T]>, Failure> {
+    let inputs = items.iter().map(|x| x.registration());
+    let ready = admit(registry, inputs, |i, slot, item| {
+        scope::checked_input(item.plan, slot.root, item.scopes).map_err(|e| Failure::Scope(i, e))
+    })?;
+    ready.replay(items.iter().map(|item| (item.id, item.evidence)), finish)
+}
+
+// Borrow the exact approved axes and matrices, one per slot even for
+// identical pins. No external caller can construct this capability.
+pub(crate) struct Admitted<'s, 'p> {
+    slots: &'s [Slot<'s>],
+    inputs: Box<[path::Input<'p>]>,
+}
+
+fn count(expected: usize, actual: usize, closed: bool) -> Result<(), Failure> {
+    if expected > 128 || actual > 128 {
+        return Err(Failure::Limit);
+    }
+    if !closed || expected == 0 || actual < expected {
+        return Err(Failure::Incomplete);
+    }
+    if actual > expected {
+        return Err(Failure::Extra);
+    }
+    Ok(())
+}
+
+/// Admit all slots, files and typed data before beginning the first path.
+pub(crate) fn admit<'s, 'p, E: From<Failure>>(
+    registry: Registry<'s>,
+    items: impl ExactSizeIterator<Item = Registration<'p>>,
+    check: impl Fn(usize, Slot<'s>, Registration<'p>) -> Result<path::Input<'p>, E>,
+) -> Result<Admitted<'s, 'p>, E> {
     use Failure::*;
     let slots = registry.slots;
-    if slots.len() > 128 || items.len() > 128 {
-        return Err(Limit);
-    }
-    if !registry.closed || slots.is_empty() || items.len() < slots.len() {
-        return Err(Incomplete);
-    }
-    if items.len() > slots.len() {
-        return Err(Extra);
-    }
+    count(slots.len(), items.len(), registry.closed)?;
     let mut bytes = MAX_BYTES;
-    // One input per slot, even when file pins coincide. Borrow the matrices,
-    // retain at most 128 * 2 * 128 words, and admit the entire roster first.
     let inputs = slots
         .iter()
         .zip(items)
         .enumerate()
         .map(|(i, (s, x))| {
             if s.masks.iter().any(|m| m.len() > 128) {
-                return Err(Limit);
+                return Err(Limit.into());
             }
-            for (prev, submitted) in slots[..i].iter().zip(&items[..i]) {
-                if prev.id == s.id || submitted.id == x.id {
-                    return Err(Duplicate(i));
+            // All earlier submitted IDs have already matched their slots.
+            for prev in &slots[..i] {
+                if prev.id == s.id || prev.id == x.id {
+                    return Err(Duplicate(i).into());
                 }
                 if (prev.ppin == s.ppin && (prev.root != s.root || prev.budget != s.budget))
                     || (prev.spin == s.spin && (prev.ppin != s.ppin || prev.masks != s.masks))
                 {
-                    return Err(Conflict(i));
+                    return Err(Conflict(i).into());
                 }
             }
-            check_files(i, s, x, &mut bytes)?;
-            scope::checked_input(x.plan, s.root, x.scopes).map_err(|e| Scope(i, e))
+            check_files(i, s, &x, &mut bytes)?;
+            check(i, *s, x)
         })
-        .collect::<Result<Box<[_]>, _>>()?;
-    slots
-        .iter()
-        .zip(items)
-        .zip(inputs)
-        .enumerate()
-        .map(|(i, ((&slot, x), input))| {
-            let result = path::replay(&input, slot.root, x.evidence, slot.budget)
-                .map_err(|e| Replay(i, e))?;
-            finish(Checked { slot, result }, &input, x.evidence).map_err(|e| Replay(i, e))
-        })
-        .collect()
+        .collect::<Result<Box<[_]>, E>>()?;
+    Ok(Admitted { slots, inputs })
+}
+
+impl<'s> Admitted<'s, '_> {
+    pub(crate) fn replay<'e, T>(
+        self,
+        evidence: impl ExactSizeIterator<Item = (u64, path::Evidence<'e>)>,
+        finish: impl Fn(Checked<'s>, &path::Input<'_>, path::Evidence<'e>) -> Result<T, path::Failure>,
+    ) -> Result<Box<[T]>, Failure> {
+        count(self.slots.len(), evidence.len(), true)?;
+        self.slots
+            .iter()
+            .zip(self.inputs)
+            .zip(evidence)
+            .enumerate()
+            .map(|(i, ((&slot, input), (id, proof)))| {
+                if id != slot.id {
+                    return Err(Failure::Order(i));
+                }
+                let result = path::replay(&input, slot.root, proof, slot.budget)
+                    .map_err(|e| Failure::Replay(i, e))?;
+                finish(Checked { slot, result }, &input, proof).map_err(|e| Failure::Replay(i, e))
+            })
+            .collect()
+    }
 }
 
 // Shared by roster admission and the single-slot extension replay. This
@@ -121,7 +176,7 @@ pub(crate) fn replay_with<'a, T>(
 pub(crate) fn check_files(
     i: usize,
     s: &Slot<'_>,
-    x: &Submission<'_>,
+    x: &Registration<'_>,
     bytes: &mut usize,
 ) -> Result<(), Failure> {
     use Failure::*;
