@@ -60,6 +60,7 @@ mod error;
 pub mod gpu_simulator;
 mod heap;
 mod image;
+pub(crate) use image::AdmittedBodies;
 pub use image::InterpreterImage;
 /// Numeric coercions for the enveloped handlers — and the count of how
 /// often the interpreter answers with a zero it invented.

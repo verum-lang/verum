@@ -14,9 +14,10 @@ use crate::{
     instruction::{Instruction, Reg},
     interpreter::dispatch_table::handlers::{permits_native_body, positional_target},
     module::{FunctionId, VbcModule},
-    typed_facts::TypedExecutionFacts,
     types::TypeId,
 };
+#[cfg(test)]
+use crate::typed_facts::TypedExecutionFacts;
 use std::sync::Arc;
 use verum_common::List;
 
@@ -272,19 +273,13 @@ impl Body {
     // Classify from the physical beginning in one pass, including negative
     // PCs. Suffix entries share their instructions with the first entry.
     #[cold]
-    fn read(module: &VbcModule, caller: FunctionId) -> Option<Box<Self>> {
-        let desc = module.get_function(caller)?;
-        let fact = module.typed_facts.get(caller)?;
-        if desc.id != caller
-            || !permits_native_body(module, desc)
-            || !(1..=MAX_JIT_REGISTERS).contains(&desc.register_count)
-            || desc.params.len() != fact.param_reps.len()
-            || fact.param_reps.len() != fact.param_ownership.len()
-            || TypedExecutionFacts::function_bytecode_digest(module, caller).ok()?
-                != fact.bytecode_digest
-        {
-            return None;
-        }
+    fn read(bound: super::BoundBody<'_>) -> Option<Box<Self>> {
+        let module = bound.table.module;
+        let caller = bound.id;
+        let (desc, _) = bound.checked(|desc, _| {
+            permits_native_body(module, desc)
+                && (1..=MAX_JIT_REGISTERS).contains(&desc.register_count)
+        })?;
         let start = desc.bytecode_offset as usize;
         let end = start.checked_add(desc.bytecode_length as usize)?;
         let body = module.bytecode.get(start..end)?;
@@ -687,12 +682,10 @@ impl JitCache {
         pc: u32,
         present: impl FnOnce(u16) -> bool,
     ) -> Option<BorrowedRoute> {
-        if self.metered != Some(false)
-            || caller.0 as usize >= self.verified_functions
-            || !self.is_bound_to(module)
-        {
+        if self.metered != Some(false) {
             return None;
         }
+        self.bind_body(module, caller)?;
         let Some(cached) = self.borrowed_plans.get(&caller) else {
             return Some(BorrowedRoute::Prepare);
         };
@@ -723,14 +716,15 @@ impl JitCache {
         caller: FunctionId,
         pc: u32,
     ) -> bool {
-        if self.metered != Some(false)
-            || !self.is_bound_to(module)
-            || caller.0 as usize >= self.verified_functions
-        {
+        if self.metered != Some(false) {
             return false;
         }
+        let Some(bound) = self.bind_body(module, caller) else {
+            return false;
+        };
         if !self.borrowed_plans.contains_key(&caller) {
-            self.borrowed_plans.insert(caller, Body::read(module, caller));
+            let plan = Body::read(bound);
+            self.borrowed_plans.insert(caller, plan);
         }
         self.borrowed_plans
             .get_mut(&caller)

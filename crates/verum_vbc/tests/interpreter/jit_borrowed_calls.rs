@@ -639,3 +639,98 @@ fn same_receiver_runs_share_eligibility_but_never_cross_a_gap() {
     };
     assert!(!has_many(&ops));
 }
+
+#[test]
+fn only_checked_primary_images_carry_reader_body_evidence() {
+    use crate::{
+        interpreter::{InterpreterConfig, InterpreterImage},
+        jit::JitPolicy,
+    };
+
+    let config = || InterpreterConfig {
+        jit_policy: JitPolicy::AllowNative,
+        ..Default::default()
+    };
+    let ops = wire();
+    let pc = boundaries(&ops)[1];
+    let m = image(&ops, Mutability::Immutable);
+    let plain = InterpreterImage::from(Arc::clone(&m))
+        .instantiate(config())
+        .unwrap();
+    assert!(plain.state.baseline_jit().is_none());
+
+    let mut persisted = (*m).clone();
+    let bytes = crate::serialize::serialize_interpreter_cache(&mut persisted).unwrap();
+    for mut admitted in [
+        InterpreterImage::decode_cache(&bytes).unwrap(),
+        InterpreterImage::from_linked(Arc::clone(&m)).unwrap(),
+    ] {
+        // Force allocation changes before publication. The cache must bind
+        // the final Arc, never the one originally presented to the validator.
+        let old = Arc::clone(admitted.module());
+        admitted.set_source_dir("reader_image");
+        admitted.prepare_dispatch();
+        let mut vm = admitted.instantiate(config()).unwrap();
+        let mut cache = vm.state.baseline_jit.take().unwrap();
+        cache.select_metering(false);
+        assert!(cache.bind_body(&old, ROOT).is_none());
+        let primary = &vm.state.module;
+        assert!(cache.bind_body(primary, ROOT).unwrap().admitted());
+        assert!(cache.bind_body(primary, FunctionId(3)).is_none());
+        assert!(!cache.prepare_borrowed_calls(primary, ROOT, pc));
+        assert!(cache.reader_body(ROOT).is_some());
+
+        // Load and replace an unrelated module with the same function IDs.
+        // Neither import inherits the primary's evidence.
+        for name in ["first", "second"] {
+            let mut other = (*m).clone();
+            other.name = "imported".into();
+            other.source_dir = Some(name.into());
+            let import = Arc::new(other);
+            vm.state.load_module(Arc::clone(&import));
+            assert!(cache.bind_body(&import, ROOT).is_none());
+            assert!(cache.bind_body(&vm.state.module, ROOT).unwrap().admitted());
+        }
+        let _ = Arc::make_mut(&mut vm.state.module);
+        assert!(!cache.prepare_borrowed_calls(&vm.state.module, ROOT, pc));
+        assert!(cache.bind_body(&vm.state.module, ROOT).is_none());
+        vm.state.baseline_jit = Some(cache);
+        vm.state.load_module(Arc::clone(&m));
+        assert!(vm.state.baseline_jit().is_none());
+    }
+
+    // Sparse VBTF covers only present entries, even inside an admitted prefix.
+    let mut sparse = (*m).clone();
+    let leaf = sparse.typed_facts.get(LEAF).unwrap().clone();
+    sparse.typed_facts = TypedExecutionFacts::new();
+    sparse.typed_facts.insert(leaf).unwrap();
+    let mut vm = InterpreterImage::from_linked(Arc::new(sparse))
+        .unwrap()
+        .instantiate(config())
+        .unwrap();
+    let mut cache = vm.state.baseline_jit.take().unwrap();
+    cache.select_metering(false);
+    assert!(!cache.prepare_borrowed_calls(&vm.state.module, ROOT, pc));
+    assert!(matches!(cache.borrowed_plans.get(&ROOT), Some(None)));
+
+    // A public prefix is a slot count only. Corrupt the digest for a valid
+    // reader group while keeping every byte and the descriptor unchanged.
+    let mut stale = (*m).clone();
+    let mut fact = stale.typed_facts.get(ROOT).unwrap().clone();
+    fact.bytecode_digest[0] ^= 1;
+    let mut facts = TypedExecutionFacts::new();
+    facts.insert(fact).unwrap();
+    for id in [LEAF, WRAPPER] {
+        facts
+            .insert(stale.typed_facts.get(id).unwrap().clone())
+            .unwrap();
+    }
+    stale.typed_facts = facts;
+    let stale = Arc::new(stale);
+    assert!(InterpreterImage::from_linked(Arc::clone(&stale)).is_err());
+    let mut direct = JitCache::new(&stale, stale.functions.len());
+    direct.select_metering(false);
+    assert!(!direct.bind_body(&stale, ROOT).unwrap().admitted());
+    assert!(!direct.prepare_borrowed_calls(&stale, ROOT, pc));
+    assert!(matches!(direct.borrowed_plans.get(&ROOT), Some(None)));
+}

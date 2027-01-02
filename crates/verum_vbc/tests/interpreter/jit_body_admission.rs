@@ -1080,8 +1080,8 @@ fn shared_lowering_is_image_local_and_only_literals_cross_metering() {
     let leaf = add("leaf", &ops);
     m.header.function_table_count = 2;
     m.typed_facts = TypedExecutionFacts::derive_for_module(&m);
-    let mut normal = verify::ScalarCalls::new(&m, false);
-    let mut limited = verify::ScalarCalls::new(&m, true);
+    let mut normal = verify::ScalarCalls::new(BoundBodies::standalone(&m, &m.typed_facts), false);
+    let mut limited = verify::ScalarCalls::new(BoundBodies::standalone(&m, &m.typed_facts), true);
     for cursor in [&mut normal, &mut limited] {
         for _ in 0..2 {
             assert!(matches!(
@@ -1121,10 +1121,104 @@ fn shared_lowering_is_image_local_and_only_literals_cross_metering() {
         m.functions[literal.0 as usize].bytecode_length as usize
     );
     m.bytecode[at..at + replacement.len()].copy_from_slice(&replacement);
-    assert_eq!(verify::ScalarCalls::new(&m, false).resolve(literal), None);
+    assert_eq!(
+        verify::ScalarCalls::new(BoundBodies::standalone(&m, &m.typed_facts), false)
+            .resolve(literal),
+        None
+    );
     m.typed_facts = TypedExecutionFacts::derive_for_module(&m);
     assert!(matches!(
-        verify::ScalarCalls::new(&m, true).resolve(literal),
+        verify::ScalarCalls::new(BoundBodies::standalone(&m, &m.typed_facts), true).resolve(literal),
         Some(CalleeResolution::ConstGetter { bits: 43, .. })
     ));
+}
+
+#[test]
+fn scalar_calls_bind_the_image_and_read_its_own_constant_pool() {
+    use crate::{
+        interpreter::{InterpreterConfig, InterpreterImage},
+        module::Constant,
+    };
+    let mut module = VbcModule::new("reader_constants".into());
+    let key = module.add_constant(Constant::Int(42));
+    let mut f = FunctionDescriptor::new(module.intern_string("answer"));
+    f.id = ENTRY;
+    f.return_type = TypeRef::Concrete(TypeId::INT);
+    f.register_count = 1;
+    f.bytecode_length = encode_instructions_with_fixup(
+        &[
+            I::LoadK {
+                dst: Reg(0),
+                const_id: key.0,
+            },
+            I::Ret { value: Reg(0) },
+        ],
+        &mut module.bytecode,
+    ) as u32;
+    module.add_function(f);
+    module.finalize_header();
+    module.typed_facts = TypedExecutionFacts::derive_for_module(&module);
+
+    let instantiate = |m| {
+        InterpreterImage::from_linked(Arc::new(m))
+            .unwrap()
+            .instantiate(InterpreterConfig {
+                jit_policy: JitPolicy::AllowNative,
+                ..Default::default()
+            })
+            .unwrap()
+    };
+    let mut vm = instantiate(module.clone());
+    let cache = vm.state.baseline_jit.take().unwrap();
+    let bodies = cache.bind_bodies(&vm.state.module).unwrap();
+    assert!(bodies.bind(ENTRY).unwrap().admitted());
+    let mut calls = verify::ScalarCalls::new(bodies, false);
+    assert!(matches!(
+        calls.resolve(ENTRY),
+        Some(CalleeResolution::ConstGetter { bits: 42, .. })
+    ));
+    // A pool edit changes the lowering without changing the body digest.
+    module.constants[key.0 as usize] = Constant::Int(43);
+    module.typed_facts.verify_against(&module).unwrap();
+    let other = instantiate(module.clone());
+    assert!(cache.bind_bodies(&other.state.module).is_none());
+    let second = other
+        .state
+        .baseline_jit()
+        .unwrap()
+        .bind_bodies(&other.state.module)
+        .unwrap();
+    assert!(matches!(
+        verify::ScalarCalls::new(second, true).resolve(ENTRY),
+        Some(CalleeResolution::ConstGetter { bits: 43, .. })
+    ));
+    assert!(matches!(
+        calls.resolve(ENTRY),
+        Some(CalleeResolution::ConstGetter { bits: 42, .. })
+    ));
+    let _ = Arc::make_mut(&mut vm.state.module);
+    assert!(cache.bind_bodies(&vm.state.module).is_none());
+
+    // A public cache and both standalone classifiers recheck supplied
+    // evidence, even for the same function ID and a valid instruction stream.
+    let mut different_arity = module.clone();
+    different_arity.functions[0].params.push(Default::default());
+    let different_arity = Arc::new(different_arity);
+    let detached = JitCache::new(&different_arity, 1);
+    let bound = detached.bind_bodies(&different_arity).unwrap();
+    assert_eq!(verify::ScalarCalls::new(bound, false).resolve(ENTRY), None);
+    assert!(verify::classify_const_getter(&different_arity, ENTRY, &module.typed_facts).is_none());
+    assert!(verify::classify_inline_leaf(&different_arity, ENTRY, &module.typed_facts).is_none());
+    let mut bad = module.typed_facts.get(ENTRY).unwrap().clone();
+    bad.bytecode_digest[0] ^= 1;
+    let mut stale = TypedExecutionFacts::new();
+    stale.insert(bad).unwrap();
+    assert!(verify::classify_const_getter(&module, ENTRY, &stale).is_none());
+    assert!(verify::classify_inline_leaf(&module, ENTRY, &stale).is_none());
+    module.typed_facts = stale;
+    let stale = Arc::new(module);
+    let direct = JitCache::new(&stale, 1);
+    let bound = direct.bind_bodies(&stale).unwrap();
+    assert!(!bound.bind(ENTRY).unwrap().admitted());
+    assert_eq!(verify::ScalarCalls::new(bound, false).resolve(ENTRY), None);
 }

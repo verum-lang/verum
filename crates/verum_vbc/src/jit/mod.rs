@@ -1191,6 +1191,88 @@ impl NativeWindowReturns {
     }
 }
 
+// Public caches accept an arbitrary module and count. Only from_image
+// consumes the proof of VBTF admission. The Weak ties either source to the
+// allocation and cannot keep the bytecode alive after image replacement.
+enum BodyOwner {
+    Standalone(Weak<VbcModule>),
+    Image(Weak<VbcModule>),
+}
+
+// A table borrow outlives a single caller lookup but never outlives the
+// immutable module. It does not borrow the mutable code arena or JIT slots.
+#[derive(Clone, Copy)]
+enum FactSource<'m> {
+    External(&'m TypedExecutionFacts),
+    Image,
+}
+
+#[derive(Clone, Copy)]
+struct BoundBodies<'m> {
+    module: &'m VbcModule,
+    limit: usize,
+    source: FactSource<'m>,
+}
+
+impl<'m> BoundBodies<'m> {
+    fn standalone(module: &'m VbcModule, facts: &'m TypedExecutionFacts) -> Self {
+        Self {
+            module,
+            limit: module.functions.len(),
+            source: FactSource::External(facts),
+        }
+    }
+
+    #[inline]
+    fn bind(self, id: FunctionId) -> Option<BoundBody<'m>> {
+        ((id.0 as usize) < self.limit).then_some(BoundBody { table: self, id })
+    }
+}
+
+struct BoundBody<'m> {
+    table: BoundBodies<'m>,
+    id: FunctionId,
+}
+
+impl<'m> BoundBody<'m> {
+    fn admitted(&self) -> bool {
+        matches!(self.table.source, FactSource::Image)
+    }
+
+    // Eligibility still depends on the current lowering. Only
+    // verify_against's three invariants survive the image handoff.
+    fn checked(
+        &self,
+        eligible: impl FnOnce(
+            &crate::module::FunctionDescriptor,
+            &crate::typed_facts::FunctionExecutionFact,
+        ) -> bool,
+    ) -> Option<(
+        &'m crate::module::FunctionDescriptor,
+        &'m crate::typed_facts::FunctionExecutionFact,
+    )> {
+        let module = self.table.module;
+        let desc = module.get_function(self.id)?;
+        let facts = match self.table.source {
+            FactSource::External(facts) => facts,
+            FactSource::Image => &module.typed_facts,
+        };
+        let fact = facts.get(self.id)?;
+        if desc.id != self.id || !eligible(desc, fact) {
+            return None;
+        }
+        if !self.admitted()
+            && (desc.params.len() != fact.param_reps.len()
+                || fact.param_reps.len() != fact.param_ownership.len()
+                || TypedExecutionFacts::function_bytecode_digest(module, self.id).ok()?
+                    != fact.bytecode_digest)
+        {
+            return None;
+        }
+        Some((desc, fact))
+    }
+}
+
 /// Per-image W^X code cache owned by [`InterpreterState`] when opted into
 /// `JitPolicy::AllowNative`.
 ///
@@ -1199,7 +1281,7 @@ impl NativeWindowReturns {
 /// all compiled functions densely into a shared [`ExecCodeArena`] and unmaps
 /// every slab deterministically on `Drop` or image replacement.
 pub struct JitCache {
-    owner: Weak<VbcModule>,
+    owner: BodyOwner,
     verified_functions: usize,
     arena: ExecCodeArena,
     slots: List<JitSlot>,
@@ -1227,10 +1309,19 @@ pub struct JitCache {
 
 impl JitCache {
     pub fn new(module: &Arc<VbcModule>, verified_functions: usize) -> Self {
+        Self::with_owner(BodyOwner::Standalone(Arc::downgrade(module)), verified_functions)
+    }
+
+    pub(crate) fn from_image(image: crate::interpreter::AdmittedBodies<'_>) -> Self {
+        let (module, count) = image.into_parts();
+        Self::with_owner(BodyOwner::Image(Arc::downgrade(module)), count)
+    }
+
+    fn with_owner(owner: BodyOwner, verified_functions: usize) -> Self {
         let mut slots = List::with_capacity(verified_functions);
         slots.resize_with(verified_functions, || JitSlot::Unseen);
         Self {
-            owner: Arc::downgrade(module),
+            owner,
             verified_functions,
             arena: ExecCodeArena::new(),
             slots,
@@ -1286,7 +1377,36 @@ impl JitCache {
     /// was constructed for.
     #[inline]
     pub fn is_bound_to(&self, module: &Arc<VbcModule>) -> bool {
-        Weak::as_ptr(&self.owner) == Arc::as_ptr(module) && self.owner.strong_count() > 0
+        self.owns_module(module)
+    }
+
+    #[inline]
+    fn owns_module(&self, module: &VbcModule) -> bool {
+        let owner = match &self.owner {
+            BodyOwner::Standalone(owner) | BodyOwner::Image(owner) => owner,
+        };
+        std::ptr::eq(Weak::as_ptr(owner), module) && owner.strong_count() > 0
+    }
+
+    #[inline]
+    fn bind_bodies<'m>(&self, module: &'m VbcModule) -> Option<BoundBodies<'m>> {
+        if !self.owns_module(module) {
+            return None;
+        }
+        let source = match &self.owner {
+            BodyOwner::Standalone(_) => FactSource::External(&module.typed_facts),
+            BodyOwner::Image(_) => FactSource::Image,
+        };
+        Some(BoundBodies {
+            module,
+            limit: self.verified_functions,
+            source,
+        })
+    }
+
+    #[inline]
+    fn bind_body<'m>(&self, module: &'m Arc<VbcModule>, id: FunctionId) -> Option<BoundBody<'m>> {
+        self.bind_bodies(module)?.bind(id)
     }
 
     pub fn verified_functions(&self) -> usize {
@@ -1422,11 +1542,14 @@ impl JitCache {
         candidate: verify::LoopCandidate,
     ) {
         debug_assert!(matches!(self.slots[idx], JitSlot::CheckLoops(_)));
+        let Some(bodies) = self.bind_bodies(module) else {
+            return;
+        };
         let metered = *self.metered.get_or_insert(false);
         let mut chains = List::new();
         #[cfg(feature = "dispatch_samples")]
         let mut scan = osr_samples::LoopScan::default();
-        let mut scalars = verify::ScalarCalls::new(module, metered);
+        let mut scalars = verify::ScalarCalls::new(bodies, metered);
         let verified_loops = candidate.verify_scanned(
             module,
             &mut chains,
@@ -1824,10 +1947,13 @@ impl JitCache {
         if idx >= self.verified_functions || !matches!(self.slots[idx], JitSlot::Unseen) {
             return CompileSlotOutcome::Rejected;
         }
+        let Some(bodies) = self.bind_bodies(module) else {
+            return CompileSlotOutcome::Rejected;
+        };
         self.slots[idx] = JitSlot::Compiling;
         let metered = *self.metered.get_or_insert(false);
         let mut pending = None;
-        let mut scalars = verify::ScalarCalls::new(module, metered);
+        let mut scalars = verify::ScalarCalls::new(bodies, metered);
         let verified = verify::verify_resolved_region(
             module,
             func_id,

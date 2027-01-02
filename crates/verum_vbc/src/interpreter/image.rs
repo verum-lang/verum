@@ -21,6 +21,19 @@ pub struct InterpreterImage {
     verified_functions: usize,
 }
 
+/// Only an admitted image can transfer its original prefix. Dispatch may
+/// append wrappers and copy the Arc, but never edits the checked bodies.
+pub(crate) struct AdmittedBodies<'a> {
+    module: &'a Arc<VbcModule>,
+    count: usize,
+}
+
+impl<'a> AdmittedBodies<'a> {
+    pub(crate) fn into_parts(self) -> (&'a Arc<VbcModule>, usize) {
+        (self.module, self.count)
+    }
+}
+
 enum Dispatch {
     Assembled,
     Checked,
@@ -156,9 +169,11 @@ impl InterpreterImage {
             if vm.state.config.jit_policy == crate::jit::JitPolicy::AllowNative
                 && !vm.state.module.typed_facts.is_empty()
             {
-                vm.state.baseline_jit = Some(Box::new(crate::jit::JitCache::new(
-                    &vm.state.module,
-                    self.verified_functions,
+                vm.state.baseline_jit = Some(Box::new(crate::jit::JitCache::from_image(
+                    AdmittedBodies {
+                        module: &vm.state.module,
+                        count: self.verified_functions,
+                    },
                 )));
             }
         }

@@ -719,37 +719,22 @@ struct ScalarBody<'a> {
 }
 
 impl<'a> ScalarBody<'a> {
-    fn check(
-        module: &'a VbcModule,
-        id: FunctionId,
-        facts: &'a TypedExecutionFacts,
-    ) -> Option<Self> {
-        let fact = facts.get(id)?;
-        if !fact.pure_no_alloc
-            || !is_scalar_rep(fact.return_rep)
-            || !fact.param_reps.iter().all(|&r| is_scalar_rep(r))
-        {
-            return None;
-        }
-        let desc = module.get_function(id)?;
-        if desc.id != id
-            || desc.params.len() != fact.param_reps.len()
-            || fact.param_reps.len() != fact.param_ownership.len()
-            || desc.register_count == 0
-            || desc.requires_intrinsic_implementation()
-            || !permits_native_body(module, desc)
-        {
-            return None;
-        }
+    fn check(bound: super::BoundBody<'a>, literal_only: bool) -> Option<Self> {
+        let module = bound.table.module;
+        let id = bound.id;
+        let (desc, fact) = bound.checked(|desc, fact| {
+            (!literal_only || fact.param_reps.is_empty())
+                && fact.pure_no_alloc
+                && is_scalar_rep(fact.return_rep)
+                && fact.param_reps.iter().all(|&r| is_scalar_rep(r))
+                && desc.register_count != 0
+                && desc.bytecode_length != 0
+                && !desc.requires_intrinsic_implementation()
+                && permits_native_body(module, desc)
+        })?;
         let start = desc.bytecode_offset as usize;
         let end = start.checked_add(desc.bytecode_length as usize)?;
         let bytes = module.bytecode.get(start..end)?;
-        if bytes.is_empty()
-            || TypedExecutionFacts::function_bytecode_digest(module, id).ok()?
-                != fact.bytecode_digest
-        {
-            return None;
-        }
         Some(Self {
             module,
             id,
@@ -789,26 +774,22 @@ enum Lowering {
 }
 
 pub(super) struct ScalarCalls<'m> {
-    module: &'m VbcModule,
+    bodies: super::BoundBodies<'m>,
     metered: bool,
     last: Option<(FunctionId, Option<Lowering>)>,
 }
 
 impl<'m> ScalarCalls<'m> {
-    pub(super) fn new(module: &'m VbcModule, metered: bool) -> Self {
+    pub(super) fn new(bodies: super::BoundBodies<'m>, metered: bool) -> Self {
         Self {
-            module,
+            bodies,
             metered,
             last: None,
         }
     }
 
     fn lower(&self, id: FunctionId) -> Option<Lowering> {
-        let facts = &self.module.typed_facts;
-        if self.metered && !facts.get(id)?.param_reps.is_empty() {
-            return None;
-        }
-        let body = ScalarBody::check(self.module, id, facts)?;
+        let body = ScalarBody::check(self.bodies.bind(id)?, self.metered)?;
         if let Some((kind, bits)) = body.getter() {
             return Some(Lowering::Literal(kind, bits));
         }
@@ -850,10 +831,8 @@ pub(crate) fn classify_const_getter(
     callee_id: FunctionId,
     facts: &TypedExecutionFacts,
 ) -> Option<(ScalarSlotKind, i64)> {
-    if !facts.get(callee_id)?.param_reps.is_empty() {
-        return None;
-    }
-    ScalarBody::check(module, callee_id, facts)?.getter()
+    let bound = super::BoundBodies::standalone(module, facts).bind(callee_id)?;
+    ScalarBody::check(bound, true)?.getter()
 }
 
 fn scalar_literal(module: &VbcModule, op: &Instruction) -> Option<(Reg, ScalarSlotKind, i64)> {
@@ -885,7 +864,8 @@ pub(crate) fn classify_inline_leaf(
     callee_id: FunctionId,
     facts: &TypedExecutionFacts,
 ) -> Option<Shared<InlineLeafBody>> {
-    inline_body(&ScalarBody::check(module, callee_id, facts)?)
+    let bound = super::BoundBodies::standalone(module, facts).bind(callee_id)?;
+    inline_body(&ScalarBody::check(bound, false)?)
 }
 
 fn inline_body(candidate: &ScalarBody<'_>) -> Option<Shared<InlineLeafBody>> {
