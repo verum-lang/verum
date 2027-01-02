@@ -19,9 +19,14 @@ fn run(dir: &TempDir, extra: &[&str], success: bool) -> List<Value> {
     run_tier(dir, "--interp", extra, success)
 }
 
-fn run_tier(dir: &TempDir, tier: &str, extra: &[&str], success: bool) -> List<Value> {
+fn run_tier(
+    dir: impl AsRef<std::path::Path>,
+    tier: &str,
+    extra: &[&str],
+    success: bool,
+) -> List<Value> {
     let out = Command::new(env!("CARGO_BIN_EXE_verum"))
-        .current_dir(dir.path())
+        .current_dir(dir)
         .args([
             "test",
             tier,
@@ -658,6 +663,53 @@ fn malformed_ignored_rows_fail_listing_and_selection_only() {
         let error = std::str::from_utf8(&output.stderr).unwrap();
         assert!(error.contains("pins.vr:2:") && error.contains("literal"), "{error}");
     }
+}
+
+#[test]
+fn t7024_only_the_stdlib_package_collects_sibling_core_tests() {
+    use std::fs::{create_dir_all, write};
+
+    // Even the pre-fix binary can see only this miniature sibling roster.
+    let tree = tempfile::tempdir().unwrap();
+    let app = tree.path().join("app");
+    let core = tree.path().join("core");
+    let sibling = tree.path().join("core-tests");
+    let manifest = "[cog]\nname=\"core\"\nversion=\"0.1.0\"\n";
+    for file in [
+        app.join("tests/member.vr"),
+        app.join("core-tests/local.vr"),
+        sibling.join("sentinel.vr"),
+    ] {
+        create_dir_all(file.parent().unwrap()).unwrap();
+        write(file, "@test fn selected() {}\nfn main() {}\n").unwrap();
+    }
+    let list = |dir: &std::path::Path| run_tier(dir, "--interp", &["--list"], true);
+
+    // A matching manifest and module in another directory are insufficient.
+    write(app.join("Verum.toml"), manifest).unwrap();
+    write(app.join("mod.vr"), "module core;\n").unwrap();
+    let names = list(&app);
+    assert_eq!(names.len(), 2, "{names:?}");
+    assert_eq!(names[0]["name"], "local::selected");
+    assert_eq!(names[1]["name"], "member::selected");
+    let rows = run_tier(&app, "--interp", &[], true);
+    summary(&rows, 2, 0);
+    assert_eq!(rows[1]["name"], names[0]["name"]);
+    assert_eq!(rows[2]["name"], names[1]["name"]);
+
+    create_dir_all(&core).unwrap();
+    write(core.join("verum.toml"), manifest).unwrap();
+    assert!(list(&core).is_empty());
+    write(core.join("mod.vr"), "module core;\n").unwrap();
+    write(core.join("verum.toml"), manifest.replace("core", "other")).unwrap();
+    assert!(list(&core).is_empty());
+    write(core.join("verum.toml"), manifest).unwrap();
+    let names = list(&core);
+    assert_eq!(names.len(), 1, "{names:?}");
+    assert_eq!(names[0]["name"], "sentinel::selected");
+    let rows = run_tier(&core, "--interp", &[], true);
+    summary(&rows, 1, 0);
+    assert_eq!(rows[1]["name"], names[0]["name"]);
 }
 
 #[test]

@@ -270,7 +270,7 @@ pub(crate) fn execute_dispatched(opts: TestOptions, child: worker::Child) -> Res
     }
 
     // Discovery
-    let mut test_files = find_test_files(&manifest_dir)?;
+    let mut test_files = find_test_files(&manifest_dir, manifest.cog.name.as_str())?;
     // A file worker must apply the original filter, not every test whose
     // name happens to share a prefix. Narrow the existing roster only.
     if let Some(file) = child.file() {
@@ -2998,18 +2998,12 @@ fn file_level_ignore_reason(source: &str) -> Option<Text> {
 /// * `<project>/tests/`           — user-project tests (libtest convention).
 /// * `<project>/core-tests/`      — stdlib tests when they live alongside
 ///                                  the package source.
-/// * `<project>/../core-tests/`   — stdlib tests at the workspace root,
-///                                  one level up from a package whose
-///                                  `Verum.toml` lives in a member
-///                                  directory (the canonical layout for
-///                                  this repo: `core/verum.toml` is the
-///                                  package, `core-tests/` is its test
-///                                  suite at the workspace level).
+/// * `<project>/../core-tests/`   — the sibling suite of the standard
+///                                  library package at `core/mod.vr`.
 ///
-/// Each directory that exists is walked; missing directories are ignored.
-/// The discovery contract is: any stdlib module gets its tests run by
-/// `verum test` (interp + AOT) without explicit manifest configuration.
-fn test_source_dirs(project_dir: &Path) -> List<PathBuf> {
+/// An unrelated package may share a parent with the standard library.
+/// Its local test roots remain independent of that workspace layout.
+fn test_source_dirs(project_dir: &Path, cog_name: &str) -> List<PathBuf> {
     let mut dirs = List::new();
     for name in verum_compiler::module_utils::TEST_SOURCE_DIRS {
         let d = project_dir.join(name);
@@ -3017,16 +3011,16 @@ fn test_source_dirs(project_dir: &Path) -> List<PathBuf> {
             dirs.push(d);
         }
     }
-    // Workspace-level `core-tests/` (sibling of the package directory).
-    // Picked up only when *not* already in `dirs` and the parent
-    // directory exists. Skip when project_dir is at filesystem root.
-    if let Some(parent) = project_dir.parent() {
-        let workspace_core_tests = parent.join("core-tests");
-        if workspace_core_tests.exists()
-            && workspace_core_tests.is_dir()
-            && !dirs.iter().any(|d| d == &workspace_core_tests)
-        {
-            dirs.push(workspace_core_tests);
+    // Match the compiler's standard library source root as well as
+    // the declared package. A directory name alone grants no sibling.
+    if cog_name == "core"
+        && project_dir.file_name().is_some_and(|name| name == "core")
+        && project_dir.join("mod.vr").is_file()
+        && let Some(parent) = project_dir.parent()
+    {
+        let sibling = parent.join("core-tests");
+        if sibling.is_dir() {
+            dirs.push(sibling);
         }
     }
     dirs
@@ -3040,8 +3034,8 @@ fn core_root_beside(test_dir: &Path) -> Option<PathBuf> {
     if core.is_dir() { Some(core) } else { None }
 }
 
-fn find_test_files(project_dir: &Path) -> Result<List<PathBuf>> {
-    let dirs = test_source_dirs(project_dir);
+fn find_test_files(project_dir: &Path, cog_name: &str) -> Result<List<PathBuf>> {
+    let dirs = test_source_dirs(project_dir, cog_name);
     if dirs.is_empty() {
         return Ok(List::new());
     }
