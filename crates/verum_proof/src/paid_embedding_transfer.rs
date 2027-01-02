@@ -216,21 +216,7 @@ impl<'s, 'p> Frozen<'s, 'p> {
             if prior.policy != self.1 || prior.slot != slot {
                 return Err(PositionError::Approval(i));
             }
-            let Binding {
-                positions,
-                mask_ranks,
-                image,
-            } = prior.binding;
-            for (side, span) in [image.left, image.right].into_iter().enumerate() {
-                let index = positions[side];
-                if slot.masks[side].get(mask_ranks[side]) != Some(&index) {
-                    return Err(PositionError::Mask { slot: i, side });
-                }
-                // Admission already established every mask index in bounds.
-                if input.axes()[side].words()[index].span() != span {
-                    return Err(PositionError::Span { slot: i, side });
-                }
-            }
+            address(i, slot.masks, input, prior.binding)?;
         }
         Ok(Bound(self, positions))
     }
@@ -282,4 +268,254 @@ fn point(
         }
     }
     Ok(PositionOutcome::Universal)
+}
+
+fn address(
+    slot: usize,
+    masks: [&[usize]; 2],
+    input: &path::Input<'_>,
+    binding: Binding,
+) -> Result<(), PositionError> {
+    let Binding {
+        positions,
+        mask_ranks,
+        image,
+    } = binding;
+    for (side, span) in [image.left, image.right].into_iter().enumerate() {
+        let index = positions[side];
+        if masks[side].get(mask_ranks[side]) != Some(&index) {
+            return Err(PositionError::Mask { slot, side });
+        }
+        // Admission established every mask index in bounds.
+        if input.axes()[side].words()[index].span() != span {
+            return Err(PositionError::Span { slot, side });
+        }
+    }
+    Ok(())
+}
+
+/// One nonempty ordered subset per entry. The registrar approves all
+/// pairs and their order before seeing either path. The full masks remain
+/// unchanged, including every occurrence outside this subset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Subset<'a> {
+    pub policy: Policy,
+    pub slot: slots::Slot<'a>,
+    pub closed: bool,
+    pub bindings: &'a [Binding],
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum SubsetError {
+    Incomplete,
+    Extra,
+    Approval(usize),
+    Open(usize),
+    Empty(usize),
+    Limit(usize),
+    Order {
+        slot: usize,
+        pair: usize,
+        side: usize,
+    },
+    Address {
+        pair: usize,
+        error: PositionError,
+    },
+}
+
+/// This classifies universal agreement only. In particular, a refutation
+/// does not decide whether *some* full path realizes the whole subset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubsetOutcome {
+    /// One or more full paths exist. Every one carries all pairs together.
+    Universal,
+    /// This full extremum disagrees at the given zero-based subset rank.
+    Counterexample {
+        pair: usize,
+        direction: path::Direction,
+        image: path::Image,
+    },
+    /// Both checks blocked before any subset restrictions were imposed.
+    NoEmbedding,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct CheckedSubset<'s, 'a> {
+    pub checked: Checked<'s>,
+    pub subset: Subset<'a>,
+    pub outcome: SubsetOutcome,
+}
+
+pub struct BoundSubsets<'s, 'p, 'a>(Frozen<'s, 'p>, &'a [Subset<'a>]);
+
+impl<'s, 'p> Frozen<'s, 'p> {
+    pub fn bind_subsets<'a>(
+        self,
+        subsets: &'a [Subset<'a>],
+    ) -> Result<BoundSubsets<'s, 'p, 'a>, SubsetError> {
+        let inputs = self.0.entries();
+        match subsets.len().cmp(&inputs.len()) {
+            std::cmp::Ordering::Less => return Err(SubsetError::Incomplete),
+            std::cmp::Ordering::Greater => return Err(SubsetError::Extra),
+            std::cmp::Ordering::Equal => {}
+        }
+        for (slot, ((approved, input), prior)) in inputs.zip(subsets).enumerate() {
+            if prior.policy != self.1 || prior.slot != approved {
+                return Err(SubsetError::Approval(slot));
+            }
+            if !prior.closed {
+                return Err(SubsetError::Open(slot));
+            }
+            if prior.bindings.is_empty() {
+                return Err(SubsetError::Empty(slot));
+            }
+            if prior.bindings.len() > scope::WIDTH {
+                return Err(SubsetError::Limit(slot));
+            }
+            for (pair, &binding) in prior.bindings.iter().enumerate() {
+                address(slot, approved.masks, input, binding)
+                    .map_err(|error| SubsetError::Address { pair, error })?;
+                if pair > 0 {
+                    for side in 0..2 {
+                        if prior.bindings[pair - 1].positions[side] >= binding.positions[side] {
+                            return Err(SubsetError::Order { slot, pair, side });
+                        }
+                    }
+                }
+            }
+        }
+        Ok(BoundSubsets(self, subsets))
+    }
+}
+
+impl<'s, 'a> BoundSubsets<'s, '_, 'a> {
+    /// The same immutable extrema bound every coordinate simultaneously.
+    /// Never join possibilities from different paths or roster entries.
+    pub fn replay(
+        self,
+        evidence: &[(u64, path::Evidence<'_>)],
+    ) -> Result<Box<[CheckedSubset<'s, 'a>]>, slots::Failure> {
+        self.replay_with(evidence, |row, _, _| Ok(row))
+    }
+
+    fn replay_with<T>(
+        self,
+        evidence: &[(u64, path::Evidence<'_>)],
+        decide: impl Fn(
+            CheckedSubset<'s, 'a>,
+            &path::Input<'_>,
+            path::Evidence<'_>,
+        ) -> Result<T, path::Failure>,
+    ) -> Result<Box<[T]>, slots::Failure> {
+        let Self(Frozen(admitted, _), subsets) = self;
+        let mut goals = subsets.iter();
+        admitted.replay(evidence.iter().copied(), |entry, input, proof| {
+            let subset = *goals.next().ok_or(path::Failure::Incomplete)?;
+            let checked = finish(entry, input, proof)?;
+            let mut outcome = SubsetOutcome::Universal;
+            for (pair, &binding) in subset.bindings.iter().enumerate() {
+                outcome = match point(binding, checked.embedding.result.outcome, proof)? {
+                    PositionOutcome::Universal => continue,
+                    PositionOutcome::NoEmbedding => SubsetOutcome::NoEmbedding,
+                    PositionOutcome::Counterexample { direction, image } => {
+                        SubsetOutcome::Counterexample {
+                            pair,
+                            direction,
+                            image,
+                        }
+                    }
+                };
+                break;
+            }
+            decide(
+                CheckedSubset {
+                    checked,
+                    subset,
+                    outcome,
+                },
+                input,
+                proof,
+            )
+        })
+    }
+}
+
+/// Two unrestricted scans and at most one restricted scan per entry.
+pub const MAX_JOINT_STEPS: usize = path::MAX_STEPS + scope::WIDTH;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum JointOutcome {
+    /// There is a full embedding and every one satisfies the entire subset.
+    All,
+    /// A full satisfying map. The ordinary subset check also supplies a
+    /// counterexample, so the same subset fails on a different full map.
+    SomeOnly { witness: Box<[path::Image]> },
+    /// Full maps exist, but none contain all the requested pairs together.
+    /// This is the maximal greedy prefix under the simultaneous restrictions.
+    Incompatible {
+        prefix: Box<[path::Image]>,
+        at: crate::paid_suffix::Span,
+    },
+    /// Even the unrestricted problem is impossible.
+    NoEmbedding,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct CheckedJoint<'s, 'a> {
+    pub selected: CheckedSubset<'s, 'a>,
+    pub outcome: JointOutcome,
+    /// Total including the original two scans, under the same approved cap.
+    pub steps: usize,
+}
+
+impl<'s, 'a> BoundSubsets<'s, '_, 'a> {
+    /// Decide simultaneous existence as well as universal transfer. The
+    /// budget never resets between passes. Exhaustion returns
+    /// slots::Failure::Replay(slot, path::Failure::Budget) without results.
+    pub fn replay_joint(
+        self,
+        evidence: &[(u64, path::Evidence<'_>)],
+    ) -> Result<Box<[CheckedJoint<'s, 'a>]>, slots::Failure> {
+        self.replay_with(evidence, |selected, input, proof| {
+            let budget = selected.subset.slot.budget;
+            let spent = selected.checked.embedding.result.steps;
+            let mut remaining = budget.checked_sub(spent).ok_or(path::Failure::Budget)?;
+            let outcome = match selected.outcome {
+                SubsetOutcome::NoEmbedding => JointOutcome::NoEmbedding,
+                SubsetOutcome::Universal => JointOutcome::All,
+                SubsetOutcome::Counterexample { direction, .. } => {
+                    // One bound has already failed. If the other bound works
+                    // in its entirety there is no need for a third scan.
+                    let other = match direction {
+                        path::Direction::Earliest => proof.latest,
+                        path::Direction::Latest => proof.earliest,
+                    };
+                    let path::Witness::Full(images) = other else {
+                        return Err(path::Failure::Incomplete);
+                    };
+                    let pairs = selected.subset.bindings;
+                    if pairs.iter().all(|b| images[b.positions[0]] == b.image) {
+                        JointOutcome::SomeOnly {
+                            witness: Box::from(images),
+                        }
+                    } else {
+                        let (path, blocked) = input.constrained_earliest(
+                            pairs.iter().map(|b| b.positions),
+                            &mut remaining,
+                        )?;
+                        match blocked {
+                            None => JointOutcome::SomeOnly { witness: path },
+                            Some(at) => JointOutcome::Incompatible { prefix: path, at },
+                        }
+                    }
+                }
+            };
+            Ok(CheckedJoint {
+                selected,
+                outcome,
+                steps: budget - remaining,
+            })
+        })
+    }
 }

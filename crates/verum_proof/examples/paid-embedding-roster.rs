@@ -73,17 +73,26 @@ type Bound = (Rows<[usize; 4], 128>, Option<[usize; 2]>);
 type Position = ([usize; 2], [usize; 2], [usize; 4]);
 
 // Missing is allowed in the original modes. Explicit null is never allowed.
-fn position<'de, D: serde::Deserializer<'de>>(
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     d: D,
-) -> std::result::Result<Option<Position>, D::Error> {
-    Position::deserialize(d).map(Some)
+) -> std::result::Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Subset {
+    closed: bool,
+    bindings: Rows<Position, 128>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Entry {
-    #[serde(default, deserialize_with = "position")]
+    #[serde(default, deserialize_with = "present")]
     position: Option<Position>,
+    #[serde(default, deserialize_with = "present")]
+    subset: Option<Object<Subset>>,
     slot: (u64, usize, [Name; 2]),
     files: [Name; 2],
     questions: [Axis; 2],
@@ -264,6 +273,14 @@ fn image([a, b, c, d]: [usize; 4]) -> path::Image {
     }
 }
 
+fn binding((positions, mask_ranks, raw): Position) -> Binding {
+    Binding {
+        positions,
+        mask_ranks,
+        image: image(raw),
+    }
+}
+
 fn position_error(error: transfer::PositionError, out: &mut Value) -> Error {
     use transfer::PositionError::*;
     let (slot, side, reason) = match error {
@@ -278,6 +295,29 @@ fn position_error(error: transfer::PositionError, out: &mut Value) -> Error {
     };
     out["slot"] = json!(slot);
     out["side"] = json!(side);
+    Error::Reason(reason)
+}
+
+fn subset_error(error: transfer::SubsetError, out: &mut Value) -> Error {
+    use transfer::SubsetError::*;
+    let (slot, reason) = match error {
+        Incomplete => return Reject::Incomplete.into(),
+        Extra => return Error::Reason("extra"),
+        Approval(i) => (i, "registry_mismatch"),
+        Open(i) => (i, "open_subset"),
+        Empty(i) => (i, "empty_subset"),
+        Limit(i) => (i, "resource_exhausted"),
+        Order { slot, pair, side } => {
+            out["pair"] = json!(pair);
+            out["side"] = json!(side);
+            (slot, "subset_order")
+        }
+        Address { pair, error } => {
+            out["pair"] = json!(pair);
+            return position_error(error, out);
+        }
+    };
+    out["slot"] = json!(slot);
     Error::Reason(reason)
 }
 
@@ -357,9 +397,16 @@ fn describe(c: &transfer::Checked<'_>, paths: &[Side; 2]) -> Value {
         "steps":c.embedding.result.steps, "embedding":embedding, "transfer":transfer, "selected":selected})
 }
 
+fn encode(p: path::Image) -> [usize; 4] {
+    [p.left.start, p.left.end, p.right.start, p.right.end]
+}
+
+fn claim(b: Binding) -> Position {
+    (b.positions, b.mask_ranks, encode(b.image))
+}
+
 fn describe_position(c: &transfer::CheckedPosition<'_>, paths: &[Side; 2]) -> Value {
     use transfer::PositionOutcome::*;
-    let encode = |p: path::Image| [p.left.start, p.left.end, p.right.start, p.right.end];
     let outcome = match c.outcome {
         Universal => json!(["universal"]),
         NoEmbedding => json!(["no_embedding"]),
@@ -368,17 +415,58 @@ fn describe_position(c: &transfer::CheckedPosition<'_>, paths: &[Side; 2]) -> Va
         }
     };
     let mut row = describe(&c.checked, paths);
-    let b = c.binding;
     row["position"] = json!({
-        "claim": [b.positions, b.mask_ranks, encode(b.image)],
+        "claim": claim(c.binding),
         "outcome": outcome,
     });
     row
 }
 
+fn describe_joint(c: &transfer::CheckedJoint<'_, '_>, paths: &[Side; 2]) -> Value {
+    use transfer::{JointOutcome as J, SubsetOutcome as S};
+    let images = |p: &[path::Image]| p.iter().copied().map(encode).collect::<Box<[_]>>();
+    let outcome = match &c.outcome {
+        J::All => json!(["all"]),
+        J::SomeOnly { witness } => json!(["some_only", images(witness)]),
+        J::Incompatible { prefix, at } => {
+            json!(["incompatible", images(prefix), [at.start, at.end]])
+        }
+        J::NoEmbedding => json!(["no_embedding"]),
+    };
+    let exception = match c.selected.outcome {
+        S::Universal | S::NoEmbedding => Value::Null,
+        S::Counterexample {
+            pair,
+            direction,
+            image,
+        } => json!({
+            "pair": pair, "direction": direction_label(direction), "image": encode(image),
+        }),
+    };
+    let checked = &c.selected.checked;
+    let mut row = describe(checked, paths);
+    // 'steps' always includes every scan that this mode charged the slot.
+    row["steps"] = json!(c.steps);
+    row["joint"] = json!({
+        "bindings": c.selected.subset.bindings.iter().copied().map(claim).collect::<Box<[_]>>(),
+        "bounds_steps": checked.embedding.result.steps,
+        "counterexample": exception,
+        "outcome": outcome,
+    });
+    row
+}
+
+#[derive(Clone, Copy)]
+enum Selection {
+    Masks,
+    Position,
+    Joint,
+}
+
 enum Ready<'s, 'p, 'a> {
     Masks(transfer::Frozen<'s, 'p>),
     Positions(transfer::Bound<'s, 'p, 'a>),
+    Joint(transfer::BoundSubsets<'s, 'p, 'a>),
 }
 
 fn run(args: &[OsString], out: &mut Value) -> Result<()> {
@@ -398,8 +486,20 @@ fn run(args: &[OsString], out: &mut Value) -> Result<()> {
     if entries.is_empty() {
         return Err(Reject::Incomplete.into());
     }
-    let by_position = matches!(reg.mode.as_ref(), "relation_position" | "external_position");
-    if !by_position && entries.iter().any(|Object(e)| e.position.is_some()) {
+    use transfer::Policy::{External, Relation};
+    let mode = match reg.mode.as_ref() {
+        "external" => Some((External, Selection::Masks)),
+        "relation" => Some((Relation, Selection::Masks)),
+        "external_position" => Some((External, Selection::Position)),
+        "relation_position" => Some((Relation, Selection::Position)),
+        "external_joint" => Some((External, Selection::Joint)),
+        "relation_joint" => Some((Relation, Selection::Joint)),
+        _ => None,
+    };
+    if entries.iter().any(|Object(e)| {
+        (e.position.is_some() && !matches!(mode, Some((_, Selection::Position))))
+            || (e.subset.is_some() && !matches!(mode, Some((_, Selection::Joint))))
+    }) {
         return Err(Reject::Malformed.into());
     }
     let inputs = entries
@@ -412,11 +512,7 @@ fn run(args: &[OsString], out: &mut Value) -> Result<()> {
         .collect::<Result<Box<[_]>>>()?;
     let slots: Box<[_]> = inputs.iter().map(|x| x.slot).collect();
     out["slot"] = json!(0);
-    let policy = match reg.mode.as_ref() {
-        "relation" | "relation_position" => transfer::Policy::Relation,
-        "external" | "external_position" => transfer::Policy::External,
-        _ => return Err(Reject::Unsupported.into()),
-    };
+    let (policy, selection) = mode.ok_or(Reject::Unsupported)?;
     let registry = slots::Registry {
         closed: true,
         slots: &slots,
@@ -425,34 +521,64 @@ fn run(args: &[OsString], out: &mut Value) -> Result<()> {
     let frozen =
         transfer::freeze(registry, &entries, policy).map_err(|e| admission_error(e, out))?;
     // The approval covers the exact bytes of each complete entry, including
-    // the slot ID and its claim. Evidence has no position field.
+    // the slot ID and its complete claim. Evidence cannot amend it.
     let positions;
-    let ready = if by_position {
-        positions = inputs
-            .iter()
-            .enumerate()
-            .map(|(i, input)| {
-                out["slot"] = json!(i);
-                let (positions, mask_ranks, raw) =
-                    input.entry.position.ok_or(Reject::Incomplete)?;
-                Ok(transfer::Position {
-                    policy,
-                    slot: input.slot,
-                    binding: Binding {
-                        positions,
-                        mask_ranks,
-                        image: image(raw),
-                    },
+    let lists;
+    let subsets;
+    let ready = match selection {
+        Selection::Masks => Ready::Masks(frozen),
+        Selection::Position => {
+            positions = inputs
+                .iter()
+                .enumerate()
+                .map(|(i, input)| {
+                    out["slot"] = json!(i);
+                    Ok(transfer::Position {
+                        policy,
+                        slot: input.slot,
+                        binding: binding(input.entry.position.ok_or(Reject::Incomplete)?),
+                    })
                 })
-            })
-            .collect::<credit_wire::Result<Box<[_]>>>()?;
-        Ready::Positions(
-            frozen
-                .bind(&positions)
-                .map_err(|e| position_error(e, out))?,
-        )
-    } else {
-        Ready::Masks(frozen)
+                .collect::<credit_wire::Result<Box<[_]>>>()?;
+            Ready::Positions(
+                frozen
+                    .bind(&positions)
+                    .map_err(|e| position_error(e, out))?,
+            )
+        }
+        Selection::Joint => {
+            lists = inputs
+                .iter()
+                .enumerate()
+                .map(|(i, input)| {
+                    out["slot"] = json!(i);
+                    let Object(s) = input.entry.subset.as_ref().ok_or(Reject::Incomplete)?;
+                    let pairs = s
+                        .bindings
+                        .get()?
+                        .iter()
+                        .copied()
+                        .map(binding)
+                        .collect::<Box<[_]>>();
+                    Ok((s.closed, pairs))
+                })
+                .collect::<credit_wire::Result<Box<[_]>>>()?;
+            subsets = inputs
+                .iter()
+                .zip(lists.iter())
+                .map(|(input, (closed, bindings))| transfer::Subset {
+                    slot: input.slot,
+                    policy,
+                    closed: *closed,
+                    bindings,
+                })
+                .collect::<Box<[_]>>();
+            Ready::Joint(
+                frozen
+                    .bind_subsets(&subsets)
+                    .map_err(|e| subset_error(e, out))?,
+            )
+        }
     };
     if let Some(m) = out.as_object_mut() {
         m.remove("slot");
@@ -521,6 +647,12 @@ fn run(args: &[OsString], out: &mut Value) -> Result<()> {
             rows.iter()
                 .zip(paths.iter())
                 .map(|(row, (_, _, p))| describe_position(row, p))
+                .collect()
+        }),
+        Ready::Joint(b) => b.replay_joint(&evidence).map(|rows| {
+            rows.iter()
+                .zip(paths.iter())
+                .map(|(row, (_, _, p))| describe_joint(row, p))
                 .collect()
         }),
     }

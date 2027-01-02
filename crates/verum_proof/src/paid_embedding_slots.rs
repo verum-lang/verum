@@ -96,6 +96,9 @@ pub(crate) fn replay_with<'a, T>(
 pub(crate) struct Admitted<'s, 'p> {
     slots: &'s [Slot<'s>],
     inputs: Box<[path::Input<'p>]>,
+    // Zero for unique roots. Repeated roots share a private replay record.
+    groups: [u8; 128],
+    group_count: usize,
 }
 
 fn count(expected: usize, actual: usize, closed: bool) -> Result<(), Failure> {
@@ -121,6 +124,8 @@ pub(crate) fn admit<'s, 'p, E: From<Failure>>(
     let slots = registry.slots;
     count(slots.len(), items.len(), registry.closed)?;
     let mut bytes = MAX_BYTES;
+    let mut groups = [0u8; 128];
+    let mut group_count = 0usize;
     let inputs = slots
         .iter()
         .zip(items)
@@ -130,7 +135,7 @@ pub(crate) fn admit<'s, 'p, E: From<Failure>>(
                 return Err(Limit.into());
             }
             // All earlier submitted IDs have already matched their slots.
-            for prev in &slots[..i] {
+            for (j, prev) in slots[..i].iter().enumerate() {
                 if prev.id == s.id || prev.id == x.id {
                     return Err(Duplicate(i).into());
                 }
@@ -139,12 +144,25 @@ pub(crate) fn admit<'s, 'p, E: From<Failure>>(
                 {
                     return Err(Conflict(i).into());
                 }
+                if groups[i] == 0 && prev.root == s.root {
+                    if groups[j] == 0 {
+                        // At most 64 disjoint groups within a 128-slot roster.
+                        group_count += 1;
+                        groups[j] = group_count as u8;
+                    }
+                    groups[i] = groups[j];
+                }
             }
             check_files(i, s, &x, &mut bytes)?;
             check(i, *s, x)
         })
         .collect::<Result<Box<[_]>, E>>()?;
-    Ok(Admitted { slots, inputs })
+    Ok(Admitted {
+        slots,
+        inputs,
+        groups,
+        group_count,
+    })
 }
 
 impl<'s,'p> Admitted<'s, 'p> {
@@ -158,18 +176,42 @@ impl<'s,'p> Admitted<'s, 'p> {
         mut finish: impl FnMut(Checked<'s>, &path::Input<'_>, path::Evidence<'e>) -> Result<T, path::Failure>,
     ) -> Result<Box<[T]>, Failure> {
         count(self.slots.len(), evidence.len(), true)?;
+        // A local memo only for repeated admitted roots. Every ID, file,
+        // scope and matrix was independently checked before any path here.
+        type Record<'a> = (usize, path::Evidence<'a>, path::Checked);
+        let mut verified = std::iter::repeat_n(None, self.group_count)
+            .collect::<Box<[Option<Record<'e>>]>>();
         self.slots
             .iter()
-            .zip(self.inputs)
+            .zip(&self.inputs)
             .zip(evidence)
             .enumerate()
             .map(|(i, ((&slot, input), (id, proof)))| {
                 if id != slot.id {
                     return Err(Failure::Order(i));
                 }
-                let result = path::replay(&input, slot.root, proof, slot.budget)
-                    .map_err(|e| Failure::Replay(i, e))?;
-                finish(Checked { slot, result }, &input, proof).map_err(|e| Failure::Replay(i, e))
+                let group = usize::from(self.groups[i]).checked_sub(1);
+                let result = match group.and_then(|g| verified[g]) {
+                    Some((j, prior, checked))
+                        if slot.budget >= checked.steps
+                            && prior == proof
+                            && input.same_problem(&self.inputs[j]) =>
+                    {
+                        checked
+                    }
+                    _ => {
+                        // Replaying on any difference (including a smaller cap)
+                        // preserves the first error, even on malformed evidence.
+                        let checked = path::replay(input, slot.root, proof, slot.budget)
+                            .map_err(|e| Failure::Replay(i, e))?;
+                        if let Some(g) = group {
+                            verified[g] = Some((i, proof, checked));
+                        }
+                        checked
+                    }
+                };
+                // Pass the original logical cost, not a discounted cache hit.
+                finish(Checked { slot, result }, input, proof).map_err(|e| Failure::Replay(i, e))
             })
             .collect()
     }

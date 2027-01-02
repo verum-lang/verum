@@ -4,6 +4,7 @@
 use crate::paid_suffix::Span;
 
 const WIDTH: usize = 128;
+const _: () = assert!(WIDTH == u128::BITS as usize);
 const AXIS_BYTES: usize = 4096;
 const _: () = assert!(AXIS_BYTES <= u16::MAX as usize);
 
@@ -41,7 +42,7 @@ pub struct Image {
     pub right: Span,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Witness<'a> {
     Missing,
     Full(&'a [Image]),
@@ -54,7 +55,7 @@ pub enum Witness<'a> {
     },
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Evidence<'a> {
     pub pin: [u8; 32],
     pub earliest: Witness<'a>,
@@ -195,7 +196,8 @@ impl<'a> Axis<'a> {
 
 pub(crate) struct Input<'a> {
     axes: [Axis<'a>; 2],
-    relation: &'a [Cell],
+    // One bit per physical column, built while validating the raw cells.
+    rows: Box<[u128]>,
     pin: [u8; 32],
 }
 
@@ -203,23 +205,24 @@ impl<'a> Plan<'a> {
     /// For the independent registrar. No witness or execution budget enters
     /// this identifier. Open, partial or unsupported plans cannot be approved.
     pub fn pin(self) -> Result<[u8; 32], Failure> {
-        Ok(self.input()?.pin)
+        plan_pin(&self.axes()?, self.relation, self.closed)
     }
 
-    pub(crate) fn input(self) -> Result<Input<'a>, Failure> {
+    fn axes(self) -> Result<[Axis<'a>; 2], Failure> {
         if self.relation.len() > WIDTH * WIDTH {
             return Err(Failure::Limit);
         }
-        let axes = [
+        Ok([
             Axis::scan(self.left).checked?,
             Axis::scan(self.right).checked?,
-        ];
-        let pin = plan_pin(&axes, self.relation, self.closed)?;
-        Ok(Input {
-            axes,
-            relation: self.relation,
-            pin,
-        })
+        ])
+    }
+
+    pub(crate) fn input(self) -> Result<Input<'a>, Failure> {
+        let axes = self.axes()?;
+        let mut rows = std::iter::repeat_n(0u128, axes[0].words.len()).collect::<Box<[_]>>();
+        let pin = commit(&axes, self.relation, self.closed, |i, bits| rows[i] = bits)?;
+        Ok(Input { axes, rows, pin })
     }
 }
 
@@ -227,6 +230,15 @@ pub(crate) fn plan_pin(
     axes: &[Axis<'_>; 2],
     relation: &[Cell],
     closed: bool,
+) -> Result<[u8; 32], Failure> {
+    commit(axes, relation, closed, |_, _| {})
+}
+
+fn commit(
+    axes: &[Axis<'_>; 2],
+    relation: &[Cell],
+    closed: bool,
+    mut index: impl FnMut(usize, u128),
 ) -> Result<[u8; 32], Failure> {
     let size = axes[0].words.len() * axes[1].words.len();
     if !closed || relation.len() < size {
@@ -242,12 +254,22 @@ pub(crate) fn plan_pin(
             h.update(value.as_bytes());
         }
     }
-    for cell in relation {
-        h.update(&[match cell {
-            Cell::Unknown => return Err(Failure::Incomplete),
-            Cell::Forbidden => 0,
-            Cell::Allowed => 1,
-        }]);
+    // Preserve the exact row-major wire bytes, never hash the host bitmap.
+    let width = axes[1].words.len();
+    let mut bytes = [0u8; WIDTH];
+    for (i, row) in relation.chunks_exact(width).enumerate() {
+        let mut bits = 0u128;
+        for (j, cell) in row.iter().enumerate() {
+            let value = match cell {
+                Cell::Unknown => return Err(Failure::Incomplete),
+                Cell::Forbidden => 0u8,
+                Cell::Allowed => 1u8,
+            };
+            bytes[j] = value;
+            bits |= u128::from(value) << j;
+        }
+        h.update(&bytes[..width]);
+        index(i, bits);
     }
     Ok(h.finalize().into())
 }
@@ -259,6 +281,90 @@ impl<'a> Input<'a> {
     pub(crate) fn pin(&self) -> [u8; 32] {
         self.pin
     }
+    // Only the already replayed bounds may be shared. A pin match is a
+    // lookup hint. Check both raw axes and every cell independently as well.
+    pub(crate) fn same_problem(&self, other: &Self) -> bool {
+        self.pin == other.pin
+            && self.rows == other.rows
+            && self.axes.iter().zip(&other.axes).all(|(a, b)| {
+                a.sequence.owner == b.sequence.owner && a.sequence.text == b.sequence.text
+            })
+    }
+
+    // Select the first eligible column by rank from the relevant end.
+    // Debit exactly the logical probes, including forbidden and skipped
+    // columns. An unsuccessful query must pay for the entire remainder.
+    fn next_column(
+        &self,
+        side: Direction,
+        row: usize,
+        fixed: Option<usize>,
+        cursor: &mut usize,
+        remaining: &mut usize,
+    ) -> Result<Option<usize>, Failure> {
+        let n = self.axes[1].words.len();
+        if *cursor == n {
+            return Ok(None);
+        }
+        let mut eligible = self.rows[row];
+        if let Some(j) = fixed {
+            eligible &= if j < n { 1u128 << j } else { 0 };
+        }
+        // 0 <= cursor < n <= 128. Both shifts are strictly below 128.
+        let skip = match side {
+            Direction::Earliest => (eligible >> *cursor).trailing_zeros(),
+            Direction::Latest => (eligible << (WIDTH - n + *cursor)).leading_zeros(),
+        } as usize;
+        let available = n - *cursor;
+        let cost = available.min(skip + 1);
+        *remaining = remaining.checked_sub(cost).ok_or(Failure::Budget)?;
+        *cursor += cost;
+        if skip >= available {
+            return Ok(None);
+        }
+        Ok(Some(match side {
+            Direction::Earliest => *cursor - 1,
+            Direction::Latest => n - *cursor,
+        }))
+    }
+
+    // Restrict the selected rows before matching. Greedy dominance holds
+    // unchanged: if f is any solution, the chosen column at i is <= f(i).
+    // Thus *exhausting the axis* proves impossibility even when every pair
+    // occurs in some unrelated embedding. A budget error proves nothing.
+    pub(crate) fn constrained_earliest(
+        &self,
+        pairs: impl Iterator<Item = [usize; 2]>,
+        remaining: &mut usize,
+    ) -> Result<(Box<[Image]>, Option<Span>), Failure> {
+        let [a, b] = &self.axes;
+        // bind_subsets admitted strictly ordered, in-range absolute ordinals.
+        let mut pairs = pairs.peekable();
+        let mut cursor = 0;
+        let mut columns = [0u8; WIDTH];
+        let mut len = 0;
+        for (i, col) in columns.iter_mut().take(a.words.len()).enumerate() {
+            let fixed = pairs.next_if(|p| p[0] == i).map(|p| p[1]);
+            let Some(j) =
+                self.next_column(Direction::Earliest, i, fixed, &mut cursor, remaining)?
+            else {
+                break;
+            };
+            *col = j as u8; // j < WIDTH == 128
+            len += 1;
+        }
+        let path = columns[..len]
+            .iter()
+            .enumerate()
+            .map(|(i, &j)| Image {
+                left: a.words[i].span(),
+                right: b.words[usize::from(j)].span(),
+            })
+            .collect();
+        let blocked = a.words.get(len).map(|w| w.span());
+        Ok((path, blocked))
+    }
+
     // By induction the earliest greedy image of i is <= f(i) for any
     // feasible map f: all later positions remain available to the next row.
     // Reverse both orders for the upper bound. Exhaustion proves impossibility.
@@ -285,24 +391,16 @@ impl<'a> Input<'a> {
             Direction::Latest => len - 1 - i,
         };
         let mut cursor = 0;
-        let n = b.words.len();
         for step in 0..a.words.len() {
             let i = index(a.words.len(), step);
             let left = a.words[i].span();
-            let right = loop {
-                if cursor == n {
-                    if path.len() == step && blocked == Some(left) {
-                        return Ok((path, Some(left)));
-                    }
-                    return Err(Failure::Mismatch(side));
+            let Some(j) = self.next_column(side, i, None, &mut cursor, remaining)? else {
+                if path.len() == step && blocked == Some(left) {
+                    return Ok((path, Some(left)));
                 }
-                *remaining = remaining.checked_sub(1).ok_or(Failure::Budget)?;
-                let j = index(n, cursor);
-                cursor += 1;
-                if self.relation[i * n + j] == Cell::Allowed {
-                    break b.words[j].span();
-                }
+                return Err(Failure::Mismatch(side));
             };
+            let right = b.words[j].span();
             if path.len() <= step {
                 return Err(Failure::Mismatch(side));
             }
