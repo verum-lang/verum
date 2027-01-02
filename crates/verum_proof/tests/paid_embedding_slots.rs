@@ -242,3 +242,45 @@ fn require_the_full_registry_and_both_existing_checks() {
     );
     assert_eq!(verify(r, &[bad, a]), Err(Failure::Duplicate(1)));
 }
+
+#[test]
+fn admission_is_per_slot_even_when_file_pins_and_extrema_match() {
+    let slots = registered();
+    let r = Registry {
+        closed: true,
+        slots: &slots,
+    };
+    let [mut a, mut b] = submissions();
+    // Neither greedy scan visits (0, 2). Enabling it changes the approved
+    // matrix without changing a single image or either mask.
+    let changed = Plan {
+        relation: &[A, F, A, F, A, A],
+        ..b.plan
+    };
+    let other = changed.pin().unwrap();
+    assert_ne!(other, slots[1].root);
+    let checked = verum_proof::paid_embedding::verify(
+        changed,
+        other,
+        Evidence { pin: other, ..b.evidence },
+        slots[1].budget,
+    )
+    .unwrap();
+    assert_eq!(checked.outcome, verify(r, &[a, b]).unwrap()[1].result.outcome);
+
+    // The same PPIN cannot stand in for the second typed plan. Its
+    // admission must fail before examining a missing path in slot zero.
+    a.evidence.latest = Missing;
+    b.plan = changed;
+    assert_eq!(
+        verify(r, &[a, b]),
+        Err(Failure::Scope(1, ScopeError::Plan(PathError::Approval)))
+    );
+    // Conversely the original input cannot authenticate a fresh witness pin.
+    let [a, mut b] = submissions();
+    b.evidence.pin = other;
+    assert_eq!(
+        verify(r, &[a, b]),
+        Err(Failure::Replay(1, PathError::Approval))
+    );
+}

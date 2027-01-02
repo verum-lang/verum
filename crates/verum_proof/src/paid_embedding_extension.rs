@@ -147,7 +147,8 @@ fn replay(
     let path::Witness::Full(images) = item.evidence.earliest else {
         return Err(Error::Open);
     };
-    let [left, right] = input.axes().each_ref().map(|axis| axis.words());
+    let [left_axis, right_axis] = input.axes();
+    let [left, right] = [left_axis.words(), right_axis.words()];
     let e = prior.embedding;
     let small = prior.slot.masks[0];
     if e.len() != left.len()
@@ -164,7 +165,7 @@ fn replay(
     let mut first_right = [u8::MAX; WIDTH];
     for (i, &j) in e.iter().enumerate() {
         let word = right.get(j).ok_or(Error::Address(i))?;
-        if images[i].right != word.span {
+        if images[i].right != word.span() {
             return Err(Error::Address(i));
         }
         let (a, b) = (groups.left_group(i), groups.right_group(j));
@@ -188,7 +189,7 @@ fn replay(
                 retained: e[usize::from(first)],
             });
         }
-        if !same(prior.expanded[j], Atom::Literal(right[j].text)) {
+        if !same(prior.expanded[j], Atom::Literal(right_axis.spelling(j))) {
             return Err(Error::Expanded(j));
         }
     }
@@ -203,8 +204,9 @@ fn replay(
                 second: i,
             });
         }
-        let (a, b) = if left[i].text == right[j].text {
-            (Atom::Literal(left[i].text), Atom::Literal(right[j].text))
+        let (x, y) = (left_axis.spelling(i), right_axis.spelling(j));
+        let (a, b) = if x == y {
+            (Atom::Literal(x), Atom::Literal(y))
         } else {
             (Atom::Variable(first), Atom::Variable(e[first]))
         };

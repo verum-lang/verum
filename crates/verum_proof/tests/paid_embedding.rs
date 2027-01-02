@@ -109,6 +109,44 @@ fn same_word_at_two_sites_is_ambiguous_unless_the_relation_excludes_one() {
 }
 
 #[test]
+fn raw_axis_end_can_equal_4096_for_both_extrema() {
+    use verum_proof::paid_embedding_scope::{Count, Scope, check};
+
+    // No question mark or trailing whitespace. End is exactly the byte cap.
+    let text = format!("{}red", " ".repeat(4093));
+    let p = plan("red", &text, &[A]);
+    let scope = Scope {
+        mask: &[0],
+        counts: &[Count {
+            word: "red",
+            total: 1,
+            selected: 1,
+        }],
+        closed: true,
+    };
+    check(p, p.pin().unwrap(), [scope; 2]).unwrap();
+    let mut claim = [Image {
+        left: site(0),
+        right: Span {
+            start: 4093,
+            end: 4096,
+        },
+    }];
+    assert_eq!(
+        replay(p, Full(&claim), Full(&claim)).unwrap().outcome,
+        Outcome::Unique
+    );
+    let correct = claim;
+    claim[0].right.end -= 1;
+    assert_eq!(
+        replay(p, Full(&correct), Full(&claim)),
+        Err(Failure::Mismatch(Direction::Latest))
+    );
+    let extra = format!("{text}?");
+    assert_eq!(plan("red", &extra, &[A]).pin(), Err(Failure::Limit));
+}
+
+#[test]
 fn a_single_occurrence_cannot_discharge_both_contacts() {
     let p = plan("red red", "red", &[A, A]);
     let first = [image(0, 0)];

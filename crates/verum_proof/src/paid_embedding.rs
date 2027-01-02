@@ -4,6 +4,8 @@
 use crate::paid_suffix::Span;
 
 const WIDTH: usize = 128;
+const AXIS_BYTES: usize = 4096;
+const _: () = assert!(AXIS_BYTES <= u16::MAX as usize);
 
 pub const PROFILE: &str = "verum-ascii-monotone-embedding/1";
 /// Each direction inspects each destination position at most once.
@@ -98,15 +100,24 @@ pub struct Checked {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct Word<'a> {
-    pub text: &'a str,
-    pub span: Span,
+pub(crate) struct Word {
+    start: u16,
+    end: u16,
+}
+
+impl Word {
+    pub(crate) fn span(self) -> Span {
+        Span {
+            start: usize::from(self.start),
+            end: usize::from(self.end),
+        }
+    }
 }
 
 /// Private construction keeps every word paired with its original raw axis.
 pub(crate) struct Axis<'a> {
     sequence: Sequence<'a>,
-    words: Box<[Word<'a>]>,
+    words: Box<[Word]>,
 }
 
 // Only the capped width is available on a rejected axis. This preserves
@@ -117,12 +128,17 @@ struct Scan<'a> {
 }
 
 impl<'a> Axis<'a> {
-    pub(crate) fn words(&self) -> &[Word<'a>] {
+    pub(crate) fn words(&self) -> &[Word] {
         &self.words
     }
 
+    pub(crate) fn spelling(&self, index: usize) -> &'a str {
+        let word = self.words[index].span();
+        &self.sequence.text[word.start..word.end]
+    }
+
     fn scan(sequence: Sequence<'a>) -> Scan<'a> {
-        if sequence.text.len() > 4096 {
+        if sequence.text.len() > AXIS_BYTES {
             return Scan {
                 width: 0,
                 checked: Err(Failure::Limit),
@@ -136,13 +152,12 @@ impl<'a> Axis<'a> {
             .split_ascii_whitespace()
             .take(WIDTH + 1)
             .map(|word| {
+                // split_ascii_whitespace returns subslices of the raw axis.
+                // Both UTF-8 boundaries are <= AXIS_BYTES, including the end.
                 let start = word.as_ptr().addr() - sequence.text.as_ptr().addr();
                 Word {
-                    text: word,
-                    span: Span {
-                        start,
-                        end: start + word.len(),
-                    },
+                    start: start as u16,
+                    end: (start + word.len()) as u16,
                 }
             })
             .collect();
@@ -273,7 +288,7 @@ impl<'a> Input<'a> {
         let n = b.words.len();
         for step in 0..a.words.len() {
             let i = index(a.words.len(), step);
-            let left = a.words[i].span;
+            let left = a.words[i].span();
             let right = loop {
                 if cursor == n {
                     if path.len() == step && blocked == Some(left) {
@@ -285,7 +300,7 @@ impl<'a> Input<'a> {
                 let j = index(n, cursor);
                 cursor += 1;
                 if self.relation[i * n + j] == Cell::Allowed {
-                    break b.words[j].span;
+                    break b.words[j].span();
                 }
             };
             if path.len() <= step {

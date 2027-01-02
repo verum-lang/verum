@@ -35,23 +35,16 @@ pub fn verify<'a>(
     registry: slots::Registry<'a>,
     items: &[slots::Submission<'_>],
 ) -> Result<Box<[Checked<'a>]>, slots::Failure> {
-    slots::verify(registry, items)?
-        .into_iter()
-        .zip(items)
-        .enumerate()
-        .map(|(i, (embedding, item))| {
-            let transfer = classify(&embedding, item).map_err(|e| slots::Failure::Replay(i, e))?;
-            Ok(Checked {
-                embedding,
-                transfer,
-            })
-        })
-        .collect()
+    slots::replay_with(registry, items, |embedding, input, evidence| {
+        let transfer = classify(&embedding, input, evidence)?;
+        Ok(Checked { embedding, transfer })
+    })
 }
 
 fn classify(
     checked: &slots::Checked<'_>,
-    item: &slots::Submission<'_>,
+    input: &path::Input<'_>,
+    evidence: path::Evidence<'_>,
 ) -> Result<Outcome, path::Failure> {
     if matches!(checked.result.outcome, path::Outcome::Impossible { .. }) {
         return Ok(Outcome::NoEmbedding);
@@ -69,31 +62,21 @@ fn classify(
     // means equality at every selected rank. Either failing bound is itself
     // a counterexample, including when only the latest path fails.
     let [path::Witness::Full(lo), path::Witness::Full(hi)] =
-        [item.evidence.earliest, item.evidence.latest]
+        [evidence.earliest, evidence.latest]
     else {
         return Err(path::Failure::Incomplete);
     };
+    // Both masks were checked against these exact axes before replay.
+    // Compare the physical site directly. Only the first counterexample
+    // needs the reverse lookup of an ordinal, even on a long raw axis.
+    let words = input.axes()[1].words();
     for (direction, images) in [(path::Direction::Earliest, lo), (path::Direction::Latest, hi)] {
-        let mut cursor = 0;
-        let mut actual = 0;
         for (rank, (&source, &required)) in left.iter().zip(right).enumerate() {
             let image = images[source];
-            if direction == path::Direction::Latest {
-                // The lower bound passed every rank. Equal physical sites
-                // already have the required ordinal. At the first difference
-                // count only the gap from that known site to the upper bound.
-                if image == lo[source] {
-                    continue;
-                }
-                cursor = lo[source].right.start;
-                actual = required;
-            }
-            let start = image.right.start;
-            actual += item.plan.right.text[cursor..start]
-                .split_ascii_whitespace()
-                .count();
-            cursor = start;
-            if actual != required {
+            if words[required].span() != image.right {
+                let actual = words
+                    .binary_search_by_key(&image.right.start, |w| w.span().start)
+                    .map_err(|_| path::Failure::Mismatch(direction))?;
                 return Ok(Outcome::Counterexample {
                     direction,
                     rank,

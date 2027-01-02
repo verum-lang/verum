@@ -111,9 +111,10 @@ pub fn verify<'a>(
         }
         let offset = [left, right][side];
         for (position, (word, image)) in axis.words().iter().zip(proof.words).enumerate() {
+            let span = word.span();
             let expected = Span {
-                start: offset + word.span.start,
-                end: offset + word.span.end,
+                start: offset + span.start,
+                end: offset + span.end,
             };
             if [image.left, image.right][side] != expected {
                 return Err(Error::Word { side, position });

@@ -57,6 +57,16 @@ pub fn verify<'a>(
     registry: Registry<'a>,
     items: &[Submission<'_>],
 ) -> Result<Box<[Checked<'a>]>, Failure> {
+    replay_with(registry, items, |entry, _, _| Ok(entry))
+}
+
+/// Derive the result directly from the admitted axis and the exact paths
+/// replayed for that slot. No intermediate roster of unchecked results.
+pub(crate) fn replay_with<'a, T>(
+    registry: Registry<'a>,
+    items: &[Submission<'_>],
+    finish: impl Fn(Checked<'a>, &path::Input<'_>, path::Evidence<'_>) -> Result<T, path::Failure>,
+) -> Result<Box<[T]>, Failure> {
     use Failure::*;
     let slots = registry.slots;
     if slots.len() > 128 || items.len() > 128 {
@@ -69,31 +79,39 @@ pub fn verify<'a>(
         return Err(Extra);
     }
     let mut bytes = MAX_BYTES;
-    for (i, (s, x)) in slots.iter().zip(items).enumerate() {
-        if s.masks.iter().any(|m| m.len() > 128) {
-            return Err(Limit);
-        }
-        for (prev, submitted) in slots[..i].iter().zip(&items[..i]) {
-            if prev.id == s.id || submitted.id == x.id {
-                return Err(Duplicate(i));
-            }
-            if (prev.ppin == s.ppin && (prev.root != s.root || prev.budget != s.budget))
-                || (prev.spin == s.spin && (prev.ppin != s.ppin || prev.masks != s.masks))
-            {
-                return Err(Conflict(i));
-            }
-        }
-        check_files(i, s, x, &mut bytes)?;
-        scope::check(x.plan, s.root, x.scopes).map_err(|e| Scope(i, e))?;
-    }
-    slots
+    // One input per slot, even when file pins coincide. Borrow the matrices,
+    // retain at most 128 * 2 * 128 words, and admit the entire roster first.
+    let inputs = slots
         .iter()
         .zip(items)
         .enumerate()
-        .map(|(i, (&slot, x))| {
-            let result = path::verify(x.plan, slot.root, x.evidence, slot.budget)
+        .map(|(i, (s, x))| {
+            if s.masks.iter().any(|m| m.len() > 128) {
+                return Err(Limit);
+            }
+            for (prev, submitted) in slots[..i].iter().zip(&items[..i]) {
+                if prev.id == s.id || submitted.id == x.id {
+                    return Err(Duplicate(i));
+                }
+                if (prev.ppin == s.ppin && (prev.root != s.root || prev.budget != s.budget))
+                    || (prev.spin == s.spin && (prev.ppin != s.ppin || prev.masks != s.masks))
+                {
+                    return Err(Conflict(i));
+                }
+            }
+            check_files(i, s, x, &mut bytes)?;
+            scope::checked_input(x.plan, s.root, x.scopes).map_err(|e| Scope(i, e))
+        })
+        .collect::<Result<Box<[_]>, _>>()?;
+    slots
+        .iter()
+        .zip(items)
+        .zip(inputs)
+        .enumerate()
+        .map(|(i, ((&slot, x), input))| {
+            let result = path::replay(&input, slot.root, x.evidence, slot.budget)
                 .map_err(|e| Replay(i, e))?;
-            Ok(Checked { slot, result })
+            finish(Checked { slot, result }, &input, x.evidence).map_err(|e| Replay(i, e))
         })
         .collect()
 }
