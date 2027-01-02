@@ -1504,3 +1504,89 @@ fn osr_preheader_uses_the_current_slot_and_preserves_a_mistagged_frame() {
     s.call_stack.pop_frame().unwrap();
     s.registers.pop_frame(base);
 }
+
+#[test]
+fn cold_children_can_spend_the_last_box_before_the_parent_resumes() {
+    use crate::interpreter::dispatch_loop_table_with_entry_depth;
+    use crate::value::{MAX_SMALL_INT, boxed_words_fit};
+
+    // Enter the actual Tier-0 suffix of a verified Text -> Text callee at
+    // its fuel exit. One last iteration boxes r1 before returning the Text.
+    let mut m = VbcModule::new("nested_boxes".into());
+    let mut f = FunctionDescriptor::new(m.intern_string("child"));
+    f.id = FunctionId(0);
+    f.register_count = 4;
+    f.params.push(ParamDescriptor {
+        type_ref: TypeRef::Concrete(TypeId::TEXT),
+        ..Default::default()
+    });
+    f.return_type = TypeRef::Concrete(TypeId::TEXT);
+    let code = [
+        I::LoadI { dst: Reg(1), value: MAX_SMALL_INT - NATIVE_FUEL as i64 - 1 },
+        I::LoadI { dst: Reg(2), value: 1 },
+        I::LoadI { dst: Reg(3), value: MAX_SMALL_INT },
+        I::BinaryI { op: BinaryIntOp::Add, dst: Reg(1), a: Reg(1), b: Reg(2) },
+        I::JmpCmp { op: CompareOp::Le, a: Reg(1), b: Reg(3), offset: -1 },
+        I::Ret { value: Reg(0) },
+    ];
+    f.bytecode_length = encode_instructions_with_fixup(&code, &mut m.bytecode) as u32;
+    let id = m.add_function(f);
+    m.header.function_table_count = 1;
+    m.typed_facts = TypedExecutionFacts::derive_for_module(&m);
+    let child = verify_scalar_region_with_callees(&m, id, &m.typed_facts, false, &mut |_| {
+        CalleeResolution::Unavailable
+    }).unwrap();
+    assert!(child.returns_tagged_value && child.has_backedge);
+    let head = &child.instructions[3];
+    assert_eq!(head.in_slot_kinds.as_slice(), &[K::TaggedValue, K::Int, K::Int, K::Int]);
+
+    // The parent row and suspended register snapshots are synthetic. The parent may need
+    // one new Int word before restoring a tagged write.
+    let mut osr = verified();
+    let pc = osr.entry_pc;
+    osr.written_regs = List::from_iter([1, 2]);
+    osr.region.instructions[0].in_slot_kinds[1] = K::Int;
+    osr.region.instructions[0].in_slot_kinds[2] = K::TaggedValue;
+    let map = OsrResumes::compile(&mut osr, &[pc]).unwrap();
+    let mut s = InterpreterState::new(Arc::new(m));
+    s.config.jit_policy = JitPolicy::Disabled;
+    let base = s.call_stack.push_frame(id, 4, 0, Reg(0)).unwrap();
+    assert_eq!(s.registers.try_push_frame(4).unwrap(), base);
+    let text = Value::from_small_string("ok").unwrap();
+    let bits = text.to_bits() as i64;
+    s.registers.set(base, Reg(0), text);
+    let before = ValueTableUsage::current_thread();
+    let n = before.boxed_i64.entries as u64;
+    let m128 = before.boxed_i128.entries as u64;
+    let _limit = BoxedIntegerCapacityGuard::with_max_entries(n + 8, m128);
+    assert!(boxed_words_fit(4 + 4));
+    for i in 0..8 {
+        if i == 7 {
+            // Taking the parent's upper bound out of circulation would
+            // reject the last valid addition, even for an inline parent.
+            let _reserve = BoxedIntegerCapacityGuard::with_max_entries(n + 7, m128);
+            assert!(Value::try_from_i64(MAX_SMALL_INT + 1).is_err());
+        }
+        let b = s.call_stack.push_frame(id, 4, 0, Reg(0)).unwrap();
+        assert_eq!(s.registers.try_push_frame(4).unwrap(), b);
+        s.call_stack.current_mut().unwrap().parameter_convention_checked = true;
+        materialize_live_regs(
+            &mut s, b, 4, &[bits, MAX_SMALL_INT, 1, MAX_SMALL_INT],
+            head.in_slot_kinds.as_slice(), &[],
+        ).unwrap();
+        s.set_pc(head.pc);
+        assert_eq!(dispatch_loop_table_with_entry_depth(&mut s, 1).unwrap().to_bits(), text.to_bits());
+        assert_eq!(s.call_stack.depth(), 1);
+        assert_eq!(ValueTableUsage::current_thread().boxed_i64.entries as u64, n + i + 1);
+    }
+    assert!(!boxed_words_fit(1));
+    let wide = [0, MAX_SMALL_INT + 1, bits, 0];
+    assert!(matches!(
+        map.restore(pc, None, &mut s, base, &wide, &[]),
+        Err(InterpreterError::OutOfMemory { requested: 8, available: 0 })
+    ));
+    map.restore(pc, None, &mut s, base, &[0, MAX_SMALL_INT, bits, 0], &[]).unwrap();
+    assert_eq!(s.registers.get(base, Reg(2)).to_bits(), text.to_bits());
+    s.call_stack.pop_frame().unwrap();
+    s.registers.pop_frame(base);
+}
