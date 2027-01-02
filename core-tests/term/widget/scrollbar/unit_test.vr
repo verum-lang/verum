@@ -2,8 +2,9 @@
 // core-tests/term/widget/scrollbar/unit_test.vr
 // =============================================================================
 // Conformance tests for `core.term.widget.scrollbar`:
-//   * ScrollbarState navigation (new, position, next, previous, first, last)
-//   * Scrollbar.vertical() & horizontal() StatefulWidget.render into Buffer
+//   * ScrollbarState navigation & boundary clamping (first/last/next/previous/position)
+//   * Vertical/horizontal rendering, arrows vs no_arrows, and custom symbols
+//   * Auto-hide when content <= viewport and zero-area safety
 // =============================================================================
 
 mount core.prelude.*;
@@ -12,25 +13,78 @@ mount core.term.render.buffer.Buffer;
 mount core.term.widget.protocol.StatefulWidget;
 mount core.term.widget.scrollbar.{Scrollbar, ScrollbarOrientation, ScrollbarState};
 
+fn join_rows(buf: &Buffer) -> Text {
+    let rows = buf.to_lines();
+    let mut out = "";
+    for r in rows.iter() {
+        out = out + r + "\n";
+    }
+    out
+}
+
 @test
-fn test_scrollbar_state_navigation_and_render() {
+fn test_scrollbar_state_navigation_and_thumb_movement() {
     let mut st = ScrollbarState.new(100, 20);
-    st.next();
-    st.position(15);
-    st.previous();
-    st.last();
+    st.previous(); // Clamps at 0.
+    let mut buf_top = Buffer.new(1, 10);
+    Scrollbar.vertical().render(Rect.new(0, 0, 1, 10), &mut buf_top, &mut st);
+    let top_rows = buf_top.to_lines();
+    assert_eq(top_rows[0], "▲");
+    assert_eq(top_rows[1], "█");
+    assert_eq(top_rows[9], "▼");
+
+    st.position(999); // Clamps at max_pos (80).
+    st.next();        // Remains clamped at 80.
+    let mut buf_bot = Buffer.new(1, 10);
+    Scrollbar.vertical().render(Rect.new(0, 0, 1, 10), &mut buf_bot, &mut st);
+    let bot_rows = buf_bot.to_lines();
+    assert_eq(bot_rows[1], "░");
+    assert_eq(bot_rows[8], "█");
+
     st.first();
-
-    let vbar = Scrollbar.vertical();
-    let mut buf_v = Buffer.new(2, 10);
-    vbar.render(Rect.new(0, 0, 2, 10), &mut buf_v, &mut st);
-    assert_eq(buf_v.to_lines().len(), 10);
-
-    let hbar = Scrollbar.horizontal();
-    let mut buf_h = Buffer.new(12, 1);
-    hbar.render(Rect.new(0, 0, 12, 1), &mut buf_h, &mut st);
-    assert_eq(buf_h.to_lines().len(), 1);
-
+    st.last();
     assert(ScrollbarOrientation.Vertical is ScrollbarOrientation.Vertical);
     assert(ScrollbarOrientation.Horizontal is ScrollbarOrientation.Horizontal);
+}
+
+@test
+fn test_scrollbar_horizontal_no_arrows_and_custom_symbols() {
+    let mut st = ScrollbarState.new(80, 20);
+    st.position(30);
+
+    let mut buf_h = Buffer.new(12, 1);
+    Scrollbar.horizontal().render(Rect.new(0, 0, 12, 1), &mut buf_h, &mut st);
+    let row_h = buf_h.to_lines()[0];
+    assert(row_h.starts_with("◄"));
+    assert(row_h.ends_with("►"));
+    assert(row_h.contains("█"));
+    assert(row_h.contains("░"));
+
+    let custom = Scrollbar.horizontal()
+        .no_arrows()
+        .thumb_symbol("#".to_text())
+        .track_symbol("-".to_text());
+    let mut buf_c = Buffer.new(10, 1);
+    custom.render(Rect.new(0, 0, 10, 1), &mut buf_c, &mut st);
+    let row_c = buf_c.to_lines()[0];
+    assert(!row_c.contains("◄"));
+    assert(!row_c.contains("►"));
+    assert(row_c.contains("#"));
+    assert(row_c.contains("-"));
+}
+
+@test
+fn test_scrollbar_auto_hide_and_zero_area() {
+    // Hidden automatically when content fits in viewport.
+    let mut fits = ScrollbarState.new(10, 20);
+    let mut buf_hidden = Buffer.new(1, 8);
+    Scrollbar.vertical().render(Rect.new(0, 0, 1, 8), &mut buf_hidden, &mut fits);
+    let hidden_text = join_rows(&buf_hidden);
+    assert(!hidden_text.contains("█"));
+    assert(!hidden_text.contains("▲"));
+
+    let mut st = ScrollbarState.new(100, 20);
+    let mut buf_zero = Buffer.new(2, 8);
+    Scrollbar.vertical().render(Rect.new(0, 0, 0, 8), &mut buf_zero, &mut st);
+    assert(!join_rows(&buf_zero).contains("█"));
 }

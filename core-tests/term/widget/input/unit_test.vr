@@ -2,31 +2,96 @@
 // core-tests/term/widget/input/unit_test.vr
 // =============================================================================
 // Conformance tests for `core.term.widget.input`:
-//   * TextInput.new / placeholder / mask
-//   * TextInputState.new / with_value / history_cap / has_selection / render
+//   * TextInput placeholder, mask, and zero-area Buffer rendering
+//   * TextInputState selection, copy/cut/paste, kill, and undo/redo history
+//   * TextInputState.handle_key Emacs/word keybindings and unhandled bubbling
 // =============================================================================
 
 mount core.prelude.*;
+mount core.term.event.{KeyEvent, KeyCode, Modifiers};
 mount core.term.layout.rect.Rect;
 mount core.term.render.buffer.Buffer;
 mount core.term.widget.protocol.StatefulWidget;
 mount core.term.widget.input.{TextInput, TextInputState};
 
 @test
-fn test_text_input_state_and_render() {
+fn test_text_input_render_placeholder_and_mask() {
     let input = TextInput.new()
         .placeholder("Type here...".to_text());
+    let mut empty_st = TextInputState.new();
+    let mut buf_ph = Buffer.new(20, 1);
+    input.render(Rect.new(0, 0, 20, 1), &mut buf_ph, &mut empty_st);
+    assert(buf_ph.to_lines()[0].contains("Type here..."));
+
     let mut st = TextInputState.with_value("verum".to_text()).history_cap(16);
     assert(!st.has_selection());
-
     let mut buf = Buffer.new(20, 1);
-    input.render(Rect.new(0, 0, 20, 1), &mut buf, &mut st);
-    let rows = buf.to_lines();
-    assert(rows[0].contains("verum"));
+    TextInput.new().render(Rect.new(0, 0, 20, 1), &mut buf, &mut st);
+    assert(buf.to_lines()[0].contains("verum"));
 
     let masked = TextInput.new().mask('*');
     let mut st2 = TextInputState.with_value("abc".to_text());
     let mut buf2 = Buffer.new(10, 1);
     masked.render(Rect.new(0, 0, 10, 1), &mut buf2, &mut st2);
     assert(buf2.to_lines()[0].contains("***"));
+
+    let mut buf_zero = Buffer.new(10, 1);
+    TextInput.new().render(Rect.new(0, 0, 0, 1), &mut buf_zero, &mut st);
+    assert(!buf_zero.to_lines()[0].contains("verum"));
+}
+
+@test
+fn test_text_input_selection_clipboard_and_undo_redo() {
+    let mut st = TextInputState.with_value("hello world".to_text()).history_cap(8);
+    assert(!st.has_selection());
+    assert_eq(st.selected_text(), "");
+
+    st.select_all();
+    assert(st.has_selection());
+    assert_eq(st.selection_range(), (0, 11));
+    assert_eq(st.copy(), "hello world");
+
+    let removed = st.cut();
+    assert_eq(removed, "hello world");
+    assert(!st.has_selection());
+
+    assert(st.undo());
+    st.select_all();
+    assert_eq(st.selected_text(), "hello world");
+
+    assert(st.redo());
+    st.paste(&"verum lang".to_text());
+    st.move_word_left(false);
+    let tail = st.kill_to_end();
+    assert_eq(tail, "lang");
+
+    let mut buf = Buffer.new(16, 1);
+    TextInput.new().render(Rect.new(0, 0, 16, 1), &mut buf, &mut st);
+    assert(buf.to_lines()[0].contains("verum"));
+}
+
+@test
+fn test_text_input_handle_key_emacs_and_unhandled() {
+    let mut st = TextInputState.new();
+    assert(st.handle_key(KeyEvent.press(KeyCode.Char('a'))));
+    assert(st.handle_key(KeyEvent.press(KeyCode.Char('b'))));
+    assert(st.handle_key(KeyEvent.press(KeyCode.Char('c'))));
+    assert(st.handle_key(KeyEvent.press(KeyCode.Backspace)));
+
+    // Ctrl+A moves to home, inserting 'x' produces "xab".
+    assert(st.handle_key(KeyEvent.with_mods(KeyCode.Char('a'), Modifiers.CTRL)));
+    assert(st.handle_key(KeyEvent.press(KeyCode.Char('x'))));
+    // Unhandled key bubbles out as false.
+    assert(!st.handle_key(KeyEvent.press(KeyCode.Escape)));
+
+    let mut buf = Buffer.new(12, 1);
+    TextInput.new().render(Rect.new(0, 0, 12, 1), &mut buf, &mut st);
+    assert(buf.to_lines()[0].contains("xab"));
+
+    // Ctrl+Z undoes last char insertion ('x'), leaving "ab".
+    assert(st.handle_key(KeyEvent.with_mods(KeyCode.Char('z'), Modifiers.CTRL)));
+    let mut buf2 = Buffer.new(12, 1);
+    TextInput.new().render(Rect.new(0, 0, 12, 1), &mut buf2, &mut st);
+    assert(buf2.to_lines()[0].contains("ab"));
+    assert(!buf2.to_lines()[0].contains("xab"));
 }

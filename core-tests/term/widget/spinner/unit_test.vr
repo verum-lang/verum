@@ -2,37 +2,87 @@
 // core-tests/term/widget/spinner/unit_test.vr
 // =============================================================================
 // Conformance tests for `core.term.widget.spinner`:
-//   * SpinnerFrames presets (dots, line, dots_pulse, moon, earth, arrows, blocks)
-//   * SpinnerState lifecycle and StatefulWidget.render into Buffer
+//   * All 7 SpinnerFrames presets (dots, line, dots_pulse, moon, earth, arrows, blocks)
+//   * Spinner rendering with plain/styled labels and SpinnerState.reset
+//   * Shorthand Spinner constructors, builder methods, and zero-area safety
 // =============================================================================
 
 mount core.prelude.*;
 mount core.term.layout.rect.Rect;
 mount core.term.render.buffer.Buffer;
+mount core.term.style.{Color, Style};
+mount core.term.widget.paragraph.TextSpan;
 mount core.term.widget.protocol.StatefulWidget;
 mount core.term.widget.spinner.{Spinner, SpinnerFrames, SpinnerState};
 
 @test
-fn test_spinner_frames_presets_and_render() {
-    let (dots_frames, dots_ms) = SpinnerFrames.dots().into_parts();
-    assert(dots_frames.len() > 0);
-    assert(dots_ms > 0);
+fn test_spinner_frames_all_presets() {
+    let (dots_f, dots_ms) = SpinnerFrames.dots().into_parts();
+    assert_eq(dots_f.len(), 10);
+    assert_eq(dots_ms, 80);
 
-    let (line_frames, _) = SpinnerFrames.line().into_parts();
-    assert_eq(line_frames.len(), 4);
+    let (line_f, line_ms) = SpinnerFrames.line().into_parts();
+    assert_eq(line_f.len(), 4);
+    assert_eq(line_ms, 130);
 
-    let _ = (
-        SpinnerFrames.dots_pulse(),
-        SpinnerFrames.moon(),
-        SpinnerFrames.earth(),
-        SpinnerFrames.arrows(),
-        SpinnerFrames.blocks(),
-    );
+    let (pulse_f, pulse_ms) = SpinnerFrames.dots_pulse().into_parts();
+    assert_eq(pulse_f.len(), 8);
+    assert_eq(pulse_ms, 100);
 
-    let spinner = Spinner.new(SpinnerFrames.line());
+    let (moon_f, moon_ms) = SpinnerFrames.moon().into_parts();
+    assert_eq(moon_f.len(), 8);
+    assert_eq(moon_ms, 120);
+
+    let (earth_f, earth_ms) = SpinnerFrames.earth().into_parts();
+    assert_eq(earth_f.len(), 3);
+    assert_eq(earth_ms, 180);
+
+    let (arrows_f, arrows_ms) = SpinnerFrames.arrows().into_parts();
+    assert_eq(arrows_f.len(), 8);
+    assert_eq(arrows_ms, 100);
+
+    let (blocks_f, blocks_ms) = SpinnerFrames.blocks().into_parts();
+    assert_eq(blocks_f.len(), 4);
+    assert_eq(blocks_ms, 100);
+}
+
+@test
+fn test_spinner_render_labels_and_reset() {
     let mut state = SpinnerState.new();
-    let mut buf = Buffer.new(10, 1);
-    spinner.render(Rect.new(0, 0, 10, 1), &mut buf, &mut state);
+    let mut buf = Buffer.new(16, 1);
+    Spinner.line()
+        .label_text("Loading...".to_text())
+        .style(Style.new().fg(Color.Cyan))
+        .render(Rect.new(0, 0, 16, 1), &mut buf, &mut state);
+    let row = buf.to_lines()[0];
+    assert(row.contains("-"));
+    assert(row.contains("Loading..."));
+
     state.reset();
-    assert_eq(buf.to_lines().len(), 1);
+    let mut buf2 = Buffer.new(12, 1);
+    Spinner.dots()
+        .label(TextSpan.styled("Build".to_text(), Style.new().bold()))
+        .render(Rect.new(0, 0, 12, 1), &mut buf2, &mut state);
+    let row2 = buf2.to_lines()[0];
+    assert(row2.contains("⠋"));
+    assert(row2.contains("Build"));
+}
+
+@test
+fn test_spinner_shorthand_constructors_and_zero_area() {
+    let mut st = SpinnerState.new();
+    let mut buf_a = Buffer.new(6, 1);
+    Spinner.arrows().render(Rect.new(0, 0, 6, 1), &mut buf_a, &mut st);
+    assert(buf_a.to_lines()[0].contains("←"));
+
+    st.reset();
+    let mut buf_b = Buffer.new(6, 1);
+    Spinner.blocks().frames(SpinnerFrames.line()).render(Rect.new(0, 0, 6, 1), &mut buf_b, &mut st);
+    assert(buf_b.to_lines()[0].contains("-"));
+
+    // Verify moon and earth constructors render cleanly in zero-area without panicking.
+    let mut buf_zero = Buffer.new(6, 1);
+    Spinner.moon().render(Rect.new(0, 0, 0, 1), &mut buf_zero, &mut st);
+    Spinner.earth().render(Rect.new(0, 0, 6, 0), &mut buf_zero, &mut st);
+    assert_eq(buf_zero.to_lines()[0].trim(), "");
 }

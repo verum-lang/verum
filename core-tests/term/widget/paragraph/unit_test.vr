@@ -2,15 +2,16 @@
 // core-tests/term/widget/paragraph/unit_test.vr
 // =============================================================================
 // Conformance tests for `core.term.widget.paragraph`:
-//   * TextSpan.raw / styled / width / then
-//   * Line.raw / from / spans / width
-//   * Paragraph rendering into off-screen Buffer
+//   * TextSpan.raw / styled / content / style / width / then
+//   * Line.raw / styled / from / spans / width
+//   * Paragraph scrolling, alignment, Block framing, clipping, and zero-area safety
 // =============================================================================
 
 mount core.prelude.*;
 mount core.term.layout.rect.Rect;
 mount core.term.render.buffer.Buffer;
 mount core.term.style.{Color, Style};
+mount core.term.widget.block.{Alignment, Block, Borders};
 mount core.term.widget.protocol.Widget;
 mount core.term.widget.paragraph.{TextSpan, Line, Paragraph, Wrap};
 
@@ -18,20 +19,71 @@ mount core.term.widget.paragraph.{TextSpan, Line, Paragraph, Wrap};
 fn test_text_span_line_and_paragraph_render() {
     let s1 = TextSpan.raw("Hello ".to_text());
     let s2 = TextSpan.styled("Verum".to_text(), Style.new().fg(Color.Cyan));
+    assert_eq(*s1.content(), "Hello ");
     assert_eq(s1.width(), 6);
     assert_eq(s2.width(), 5);
+    assert(s2.style().has_fg());
 
     let line = s1.then(s2);
     assert_eq(line.spans().len(), 2);
     assert_eq(line.width(), 11);
 
+    let styled_line = Line.styled("Second".to_text(), Style.new().bold());
+    assert_eq(styled_line.width(), 6);
+
     let para = Paragraph.new()
-        .text(List.from([line, Line.raw("Second".to_text())]));
+        .text(List.from([line, styled_line]));
     let mut buf = Buffer.new(12, 2);
     para.render(Rect.new(0, 0, 12, 2), &mut buf);
     let rows = buf.to_lines();
     assert(rows[0].contains("Hello Verum"));
     assert(rows[1].contains("Second"));
+}
 
-    let _w = Wrap.WordWrap;
+@test
+fn test_paragraph_scroll_alignment_and_block() {
+    let lines = List.from([
+        Line.raw("First".to_text()),
+        Line.raw("Mid".to_text()),
+        Line.raw("End".to_text()),
+    ]);
+
+    // Vertical scroll skips "First", centered "Mid" has leading whitespace.
+    let para_center = Paragraph.new()
+        .text(lines)
+        .scroll((0, 1))
+        .alignment(Alignment.Center)
+        .wrap(Wrap.WordWrap);
+    let mut buf_c = Buffer.new(11, 2);
+    para_center.render(Rect.new(0, 0, 11, 2), &mut buf_c);
+    let rows_c = buf_c.to_lines();
+    assert(rows_c[0].contains("Mid"));
+    assert(!rows_c[0].starts_with("Mid"));
+    assert(rows_c[1].contains("End"));
+
+    // Right alignment inside bordered Block.
+    let para_right = Paragraph.new()
+        .text(List.from([Line.raw("OK".to_text())]))
+        .alignment(Alignment.Right)
+        .wrap(Wrap.CharWrap)
+        .block(Block.new().borders(Borders.ALL));
+    let mut buf_r = Buffer.new(10, 3);
+    para_right.render(Rect.new(0, 0, 10, 3), &mut buf_r);
+    assert(buf_r.to_lines()[1].contains("OK"));
+}
+
+@test
+fn test_paragraph_clipping_and_zero_area() {
+    let para = Paragraph.new()
+        .text(List.from([Line.raw("ABCDEFGHIJ".to_text())]))
+        .wrap(Wrap.NoWrap);
+    let mut buf_narrow = Buffer.new(5, 1);
+    para.render(Rect.new(0, 0, 5, 1), &mut buf_narrow);
+    let row = buf_narrow.to_lines()[0];
+    assert(row.contains("ABCDE"));
+    assert(!row.contains("F"));
+
+    let mut buf_zero = Buffer.new(8, 2);
+    para.render(Rect.new(0, 0, 0, 2), &mut buf_zero);
+    assert(!buf_zero.to_lines()[0].contains("A"));
 }

@@ -2,12 +2,26 @@
 // core-tests/term/widget/menu/unit_test.vr
 // =============================================================================
 // Conformance tests for `core.term.widget.menu`:
-//   * MenuItem.new / shortcut / disabled / separator / submenu / is_selectable / has_children
+//   * MenuItem.new / shortcut / disabled / separator / submenu predicates
 //   * MenuState.new / open_submenu / close_submenu / is_submenu_open
+//   * Menu.render with items, shortcuts, separators, styles, and zero-area safety
 // =============================================================================
 
 mount core.prelude.*;
-mount core.term.widget.menu.{MenuItem, MenuState};
+mount core.term.layout.rect.Rect;
+mount core.term.render.buffer.Buffer;
+mount core.term.style.{Color, Style};
+mount core.term.widget.protocol.StatefulWidget;
+mount core.term.widget.menu.{Menu, MenuItem, MenuState};
+
+fn join_lines(buf: &Buffer) -> Text {
+    let rows = buf.to_lines();
+    let mut out = "";
+    for r in rows.iter() {
+        out = out + r + "\n";
+    }
+    out
+}
 
 @test
 fn test_menu_item_predicates_and_menu_state() {
@@ -17,12 +31,14 @@ fn test_menu_item_predicates_and_menu_state() {
 
     let sep = MenuItem.separator();
     assert(!sep.is_selectable());
+    assert(!sep.has_children());
 
     let dis = MenuItem.new("Archive".to_text()).disabled();
     assert(!dis.is_selectable());
 
     let sub = MenuItem.new("Export".to_text())
         .submenu(List.from([MenuItem.new("JSON".to_text())]));
+    assert(sub.is_selectable());
     assert(sub.has_children());
 
     let mut st = MenuState.new();
@@ -31,4 +47,43 @@ fn test_menu_item_predicates_and_menu_state() {
     assert(st.is_submenu_open());
     st.close_submenu();
     assert(!st.is_submenu_open());
+}
+
+@test
+fn test_menu_render_items_shortcuts_and_separators() {
+    let items = List.from([
+        MenuItem.new("Open".to_text()).shortcut("Ctrl+O".to_text()),
+        MenuItem.separator(),
+        MenuItem.new("Archive".to_text()).disabled(),
+        MenuItem.new("Export".to_text()).submenu(List.from([MenuItem.new("JSON".to_text())])),
+    ]);
+    let menu = Menu.new(items)
+        .highlight_style(Style.new().bg(Color.Cyan).fg(Color.Black))
+        .disabled_style(Style.new().fg(Color.DarkGrey))
+        .separator_style(Style.new().fg(Color.DarkGrey))
+        .shortcut_style(Style.new().dim());
+
+    let mut state = MenuState.new();
+    let mut buf = Buffer.new(28, 7);
+    menu.render(Rect.new(0, 0, 28, 7), &mut buf, &mut state);
+    let rendered = join_lines(&buf);
+    assert(rendered.contains("Open"));
+    assert(rendered.contains("Ctrl+O"));
+    assert(rendered.contains("─"));
+    assert(rendered.contains("Archive"));
+    assert(rendered.contains("Export"));
+}
+
+@test
+fn test_menu_empty_and_zero_area_render() {
+    let empty_menu = Menu.new(List.new());
+    let mut state = MenuState.new();
+    let mut buf = Buffer.new(12, 4);
+    empty_menu.render(Rect.new(0, 0, 12, 4), &mut buf, &mut state);
+    assert_eq(buf.to_lines().len(), 4);
+
+    let zero_menu = Menu.new(List.from([MenuItem.new("Quit".to_text())]));
+    let mut buf_zero = Buffer.new(12, 4);
+    zero_menu.render(Rect.new(0, 0, 0, 4), &mut buf_zero, &mut state);
+    assert(!join_lines(&buf_zero).contains("Quit"));
 }

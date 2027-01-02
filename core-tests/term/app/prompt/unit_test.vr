@@ -1,16 +1,36 @@
+// =============================================================================
+// core-tests/term/app/prompt/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.term.app.prompt`:
+//   * select & multi_select empty-choices short-circuit without TTY I/O
+//   * Stateless idempotency across empty, ASCII, and Unicode prompts
+// =============================================================================
+
 mount core.term.app.prompt.{multi_select, select};
 
 @test
-fn test_empty_choices_complete_without_terminal_input() {
+fn test_select_empty_choices_completes_without_tty() {
     let options: List<Text> = [];
     match select("Choose a color", &options) {
         Result.Ok(Maybe.None) => {},
         _ => panic("expected no selected index"),
     }
+}
+
+@test
+fn test_multi_select_empty_choices_returns_empty_list() {
+    let options: List<Text> = [];
     match multi_select("Choose colors", &options) {
         Result.Ok(indices) => assert(indices.is_empty()),
         Result.Err(_) => panic("expected an empty selection"),
     }
 }
 
-fn main() {}
+@test
+fn test_empty_prompts_idempotent_across_messages() {
+    let options: List<Text> = [];
+    assert(select("", &options).unwrap().is_none());
+    assert(select("Выберите вариант / 選択", &options).unwrap().is_none());
+    assert(multi_select("", &options).unwrap().is_empty());
+    assert(multi_select("Выберите варианты / 選択", &options).unwrap().is_empty());
+}
