@@ -382,3 +382,262 @@ fn scalar_consumption_distinguishes_tagged_quiet_nan_from_a_live_pointer() {
         }
     }
 }
+
+#[test]
+fn clone_bridge_requires_a_concrete_text_declaration() {
+    use crate::{
+        instruction::Instruction,
+        jit::backend::runtime_text_args,
+        types::{TypeParamId, TypeRef},
+    };
+    let op = |type_ref| Instruction::CloneTyped {
+        dst: Reg(1),
+        src: Reg(0),
+        type_ref,
+    };
+    assert_eq!(
+        runtime_text_args(&op(TypeRef::Concrete(TypeId::TEXT))),
+        Some((TEXT_OP_CLONE, Reg(1), Reg(0), None))
+    );
+    for other in [
+        TypeRef::Generic(TypeParamId(0)),
+        TypeRef::Concrete(TypeId::INT),
+    ] {
+        assert_eq!(runtime_text_args(&op(other)), None);
+    }
+}
+
+// Use a real, checked store to an independent register. The fixture cannot
+// classify its own writes as disjoint or renew the Text owner's epoch.
+fn mutation_frame() -> InterpreterState {
+    use crate::{
+        bytecode::encode_instruction, instruction::Instruction, module::FunctionDescriptor,
+    };
+    let mut image = VbcModule::new("clone.mutation".into());
+    let mut entry = FunctionDescriptor::new(image.intern_string("tick"));
+    entry.id = FunctionId(0);
+    entry.register_count = 5;
+    encode_instruction(
+        &Instruction::DerefMut {
+            ref_reg: Reg(2),
+            value: Reg(3),
+        },
+        &mut image.bytecode,
+    );
+    encode_instruction(&Instruction::Ret { value: Reg(4) }, &mut image.bytecode);
+    entry.bytecode_length = image.bytecode.len() as u32;
+    image.functions.push(entry);
+    let mut state = InterpreterState::new(Arc::new(image));
+    state
+        .call_stack
+        .push_frame(FunctionId(0), 5, 0, Reg(0))
+        .unwrap();
+    state.registers.push_frame(5);
+    state.config.cbgr_enabled = true;
+    state.set_reg(Reg(1), Value::unit());
+    state
+}
+
+fn register_store(state: &mut InterpreterState) {
+    use crate::interpreter::dispatch_table::DISPATCH_TABLE;
+    let epoch = state.heap.epoch();
+    let generation = state.registers.get_generation(4);
+    state.set_reg(Reg(2), Value::cbgr_regref(4, generation, true));
+    state.set_reg(Reg(3), Value::from_i64(epoch as i64));
+    state.set_pc(1);
+    DISPATCH_TABLE[Opcode::DerefMut as usize](state).unwrap();
+    assert_eq!(state.get_reg(Reg(4)).try_as_i64(), Some(epoch as i64));
+    assert_eq!(state.heap.epoch(), epoch + 1);
+}
+
+fn refuse_clone(state: &mut InterpreterState, value: Value) {
+    let pc = state.pc();
+    let bytes = state.heap.allocated();
+    let allocs = state.heap.stats().total_allocs;
+    let regs = [0, 1].map(|i| {
+        (
+            state.get_reg(Reg(i)).to_bits(),
+            state.registers.get_generation(u32::from(i)),
+        )
+    });
+    let (code, ctx) = call(state, value, 1);
+    assert_eq!(code, BRIDGE_DEOPT_AT_PC);
+    assert_eq!(ctx.out_value, SENTINEL);
+    assert!(ctx.pending_error.is_none());
+    assert_eq!(
+        ctx.stats,
+        RuntimeBridgeStats {
+            reentries: 1,
+            ..Default::default()
+        }
+    );
+    assert_eq!(state.pc(), pc);
+    assert_eq!(state.heap.allocated(), bytes);
+    assert_eq!(state.heap.stats().total_allocs, allocs);
+    assert_eq!(
+        regs,
+        [0, 1].map(|i| (
+            state.get_reg(Reg(i)).to_bits(),
+            state.registers.get_generation(u32::from(i))
+        ))
+    );
+}
+
+#[test]
+fn disjoint_store_preserves_only_a_complete_immutable_inline_clone_source() {
+    let mut state = mutation_frame();
+    let input = b"source\0bytes";
+    let bytes = size_of::<[Value; 3]>() + input.len() + 1;
+    let start = state.heap.allocated();
+    for first in [Reg(0), Reg(1)] {
+        let source = state.heap.alloc_text(input).unwrap();
+        let value = Value::from_ptr(source.as_ptr());
+        state.set_reg(Reg(0), value);
+        let issued = (source.generation(), source.epoch());
+        register_store(&mut state);
+        register_store(&mut state);
+        assert_ne!(source.epoch(), state.heap.current_epoch());
+        let before = state.heap.allocated();
+        for (work, limit, reason) in [
+            (0, bytes, CopyFailure::WorkLimit),
+            (1, bytes - 1, CopyFailure::AllocationLimit),
+        ] {
+            state.config.typed_copy_limits.max_work = work;
+            state.config.typed_copy_limits.max_allocation_bytes = limit;
+            let (code, ctx) = call(&mut state, value, 1);
+            assert_eq!(code, BRIDGE_ERROR);
+            assert_eq!(ctx.pending_error_pc, PC);
+            assert_eq!(ctx.pending_error_opcode, Opcode::Extended as u8);
+            assert!(
+                matches!(ctx.pending_error, Some(InterpreterError::InvalidOperand { message }) if message == reason.message())
+            );
+            assert_eq!(ctx.out_value, SENTINEL);
+            assert_eq!(
+                ctx.stats,
+                RuntimeBridgeStats {
+                    runtime_calls: 1,
+                    errors: 1,
+                    ..Default::default()
+                }
+            );
+            assert_eq!(state.heap.allocated(), before);
+            assert_eq!(state.get_reg(Reg(0)).to_bits(), value.to_bits());
+            assert!(state.get_reg(Reg(1)).is_unit());
+        }
+        state.config.typed_copy_limits.max_allocation_bytes = bytes;
+        let (code, ctx) = call(&mut state, value, 1);
+        assert_eq!(code, BRIDGE_OK);
+        assert_eq!(
+            ctx.stats,
+            RuntimeBridgeStats {
+                runtime_calls: 1,
+                native_continuations: 1,
+                allocated_bytes: bytes as u64,
+                ..Default::default()
+            }
+        );
+        assert_eq!((source.generation(), source.epoch()), issued);
+        let result = Value::from_bits(ctx.out_value as u64);
+        assert_ne!(value.to_bits(), result.to_bits());
+        assert!(text_storage::eq_checked(&state, value, result).unwrap());
+        state.set_reg(Reg(1), result);
+        register_store(&mut state);
+        // The fresh clone has writable reservation, unlike the input.
+        assert_eq!(
+            text_storage::TextStorage::checked(&state, result)
+                .unwrap()
+                .capacity,
+            input.len()
+        );
+        refuse_clone(&mut state, result);
+        let second = if first == Reg(0) { Reg(1) } else { Reg(0) };
+        cbgr::drop_typed_text(&mut state, first).unwrap();
+        let retained = text_storage::TextStorage::checked(&state, state.get_reg(second)).unwrap();
+        assert_eq!(retained.read_extent(&state).unwrap(), input.len());
+        cbgr::drop_typed_text(&mut state, second).unwrap();
+        assert_eq!(state.heap.allocated(), start);
+    }
+}
+
+#[test]
+fn disjoint_store_cannot_restore_mutable_revoked_or_partial_clone_authority() {
+    use crate::value::Capabilities;
+    let mut state = mutation_frame();
+    let source = state.heap.alloc_text(b"source bytes").unwrap();
+    let owner = source.as_ptr().addr();
+    let value = Value::from_ptr(source.as_ptr());
+    state.set_reg(Reg(0), value);
+    register_store(&mut state);
+    let storage = text_storage::TextStorage::checked(&state, value).unwrap();
+    for address in [owner, storage.data.addr(), owner + 8, storage.data.addr() + 1] {
+        assert!(state.cbgr_mutable_ptrs.insert(address));
+        refuse_clone(&mut state, value);
+        assert!(state.cbgr_mutable_ptrs.remove(&address));
+    }
+    let rights = source.header().capabilities;
+    // SAFETY: the fixture restricts its own live allocation before the call.
+    unsafe { (*source.as_ptr()).capabilities = Capabilities::WRITE };
+    refuse_clone(&mut state, value);
+    // SAFETY: a refused clone has left the same allocation live.
+    unsafe { (*source.as_ptr()).capabilities = rights };
+    // A shorter prefix remains a readable Text. It no longer covers the
+    // complete allocation, so there is no cross-epoch certificate.
+    let fields = source.data_ptr().cast::<Value>();
+    // SAFETY: the owned Text header contains a checked three-word record.
+    let length = unsafe { fields.add(1).replace(Value::from_i64(2)) };
+    assert_eq!(
+        text_storage::TextStorage::checked(&state, value)
+            .unwrap()
+            .len,
+        2
+    );
+    refuse_clone(&mut state, value);
+    // SAFETY: the rejected operation left the original field live.
+    unsafe { fields.add(1).write(length) };
+    cbgr::drop_typed_text(&mut state, Reg(0)).unwrap();
+}
+
+#[test]
+fn raw_text_address_export_outlives_ticket_revocation_for_clone_admission() {
+    use crate::value::Capabilities;
+    for direct in [false, true] {
+        let mut state = mutation_frame();
+        let source = state.heap.alloc_text(b"exported text").unwrap();
+        let owner = source.as_ptr().addr();
+        let value = Value::from_ptr(source.as_ptr());
+        state.set_reg(Reg(0), value);
+        register_store(&mut state);
+        if direct {
+            state.heap.expose_object_field(owner, 0).unwrap();
+        } else {
+            let ticket = state
+                .heap
+                .project_object_field(owner, 0, Capabilities::READ_ONLY)
+                .unwrap();
+            refuse_clone(&mut state, value);
+            assert!(state.heap.projection_address(ticket).unwrap().is_some());
+        }
+        state.heap.revoke_projections(owner);
+        assert!(!state.heap.has_projections(owner));
+        register_store(&mut state);
+        refuse_clone(&mut state, value);
+        cbgr::drop_typed_text(&mut state, Reg(0)).unwrap();
+    }
+}
+
+#[test]
+fn later_disjoint_store_cannot_erase_an_unknown_write_or_clock_wrap() {
+    let mut state = mutation_frame();
+    let source = state.heap.alloc_text(b"old bytes").unwrap();
+    let value = Value::from_ptr(source.as_ptr());
+    state.set_reg(Reg(0), value);
+    state.heap.advance_epoch();
+    register_store(&mut state);
+    refuse_clone(&mut state, value);
+    while state.heap.epoch() < u64::from(source.epoch()) + (1 << 16) {
+        state.heap.advance_epoch();
+    }
+    assert_eq!(source.epoch(), state.heap.current_epoch());
+    refuse_clone(&mut state, value);
+    cbgr::drop_typed_text(&mut state, Reg(0)).unwrap();
+}

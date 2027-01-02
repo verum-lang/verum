@@ -1309,7 +1309,7 @@ pub(crate) fn try_runtime_clone_text(
             return None;
         }
         let storage = super::text_storage::TextStorage::checked(state, source).ok()?;
-        if !storage.private_read(state) {
+        if !storage.clone_source(state) {
             return None;
         }
         Some(storage)

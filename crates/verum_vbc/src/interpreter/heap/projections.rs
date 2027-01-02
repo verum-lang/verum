@@ -14,6 +14,10 @@ pub(super) struct ProjectionTable {
     // tickets. A private buffer reader must observe the same unsaturated
     // counter before and after its call, even if individual tickets expired.
     address_exports: std::sync::atomic::AtomicU64,
+    // A raw field address can outlive its ticket. Even after revocation
+    // only allocations newer than every projected backing can use the
+    // cross-epoch Text copy proof. A high mark is conservative on rollover.
+    pub(super) max_projected_generation: u32,
     owners: AddrTable<usize, OwnerProjections>,
     slots: AddrTable<u64, HeapSlotRef>,
     /// Physical addresses exported to unsafe code remain usable by the native
@@ -698,6 +702,10 @@ impl Heap {
     fn cache_projection(&mut self, target: HeapSlotRef) -> InterpreterResult<Value> {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT_TICKET: AtomicU64 = AtomicU64::new(1);
+        if let SlotStorage::Object { generation, .. } = target.storage {
+            let high = &mut self.projections.max_projected_generation;
+            *high = (*high).max(generation);
+        }
         let owner_slots = self
             .projections
             .owners

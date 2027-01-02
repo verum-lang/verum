@@ -1191,6 +1191,29 @@ impl TextStorage {
         Ok(Self { object, data, len, capacity, inline })
     }
 
+    /// A typed clone copies the current initialized bytes immediately. A
+    /// prior epoch is eligible only for the producer's complete immutable
+    /// record, through disjoint writes and without a projected address.
+    /// This grants neither a reference nor authority to destroy the input.
+    pub(super) fn clone_source(&self, state: &InterpreterState) -> bool {
+        if self.private_read(state) {
+            return true;
+        }
+        let owner = self.object.as_ptr().addr();
+        self.inline
+            && self.capacity == 0
+            && self.object.epoch() != state.heap.current_epoch()
+            && self.object.uninterrupted_inline_text(&state.heap)
+            && self.len.checked_add(heap::TEXT_RECORD_SIZE) == Some(self.object.header().size as usize)
+            && self.data == self.object.data_ptr().wrapping_add(heap::TEXT_RECORD_SIZE).cast_const()
+            && !state.heap.has_projections(owner)
+            // A raw mutable address may name an interior byte or field.
+            && state.cbgr_mutable_ptrs.is_empty()
+            && !state.source_heap_slots.contains_key(&owner)
+            && super::cbgr::bridge_extent_room(state, self.data.addr()).is_none()
+            && self.read_extent(state).is_ok()
+    }
+
     /// The Text record and a separately allocated byte buffer can have
     /// different epochs. Only an exact owned-buffer receipt can admit a
     /// bridge allocation. append_extent rechecks its full capacity, rights,

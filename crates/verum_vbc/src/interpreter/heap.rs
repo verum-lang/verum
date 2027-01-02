@@ -688,7 +688,7 @@ bitflags! {
 /// pointer-aligned.  Without `align(8)` the struct's natural
 /// alignment is 4 (max of u32 fields), and every per-object
 /// field-access GEP silently bypasses an 8-byte alignment
-/// invariant assumed by Tier-1 codegen.  The `list_link: u32`
+/// invariant assumed by Tier-1 codegen.  The `storage_link: u32`
 /// field below already brings the size to 24 (a multiple of 8),
 /// so adding `align(8)` does not grow the struct.
 #[repr(C, align(8))]
@@ -717,10 +717,10 @@ pub struct ObjectHeader {
     pub capabilities: u16,
 
     /// For a paired List, the descriptor holds the projection export
-    /// stamp and the backing holds its descriptor generation. A backing
-    /// without a producer has generation zero here. New allocations clear
-    /// this word, which occupies the previous padding in the 24-byte ABI.
-    list_link: u32,
+    /// stamp and the backing holds its descriptor generation. For a complete
+    /// immutable inline Text the producer records its own generation. A fresh
+    /// allocation always clears this word in the existing 24-byte header.
+    storage_link: u32,
 }
 
 /// Default capabilities for new objects (READ + WRITE).
@@ -753,7 +753,7 @@ impl ObjectHeader {
             size,
             epoch,
             capabilities: DEFAULT_CAPS,
-            list_link: 0,
+            storage_link: 0,
         }
     }
 
@@ -1001,7 +1001,7 @@ impl ObjectHeader {
             size: 0,
             epoch: 0,
             capabilities: 0,
-            list_link: 0,
+            storage_link: 0,
         };
         &STUB
     }
@@ -1045,20 +1045,30 @@ impl Object {
         {
             // SAFETY: both headers are exclusively held by the producer.
             unsafe {
-                self.header_mut().list_link = owner.generation();
-                owner.header_mut().list_link = stamp;
+                self.header_mut().storage_link = owner.generation();
+                owner.header_mut().storage_link = stamp;
             }
         }
     }
 
     pub(in crate::interpreter) fn issued_to_list(&self, owner: &ObjectHeader, heap: &Heap) -> bool {
         let h = self.header();
-        h.list_link != 0
-            && h.list_link == owner.generation
+        h.storage_link != 0
+            && h.storage_link == owner.generation
             && h.epoch == owner.epoch
-            && (heap.list_epoch_floor..=heap.epoch()).contains(&u64::from(h.epoch))
+            && (heap.managed_epoch_floor..=heap.epoch()).contains(&u64::from(h.epoch))
             // A raw element address survives revocation of its ticket.
-            && heap.projection_export_stamp() == Some(u64::from(owner.list_link))
+            && heap.projection_export_stamp() == Some(u64::from(owner.storage_link))
+    }
+
+    /// Called on a live Text obtained by exact allocator lookup. A copy of
+    /// its descriptor alone cannot carry this allocation's generation.
+    pub(in crate::interpreter) fn uninterrupted_inline_text(&self, heap: &Heap) -> bool {
+        let h = self.header();
+        h.flags == ObjectFlags::TEXT_INLINE
+            && h.storage_link == h.generation
+            && h.generation > heap.projections.max_projected_generation
+            && (heap.managed_epoch_floor..=heap.epoch()).contains(&u64::from(h.epoch))
     }
 
     /// Returns a pointer to the header.
@@ -1198,9 +1208,9 @@ pub struct Heap {
     /// Clock shared by allocations and reference operations in this interpreter.
     epoch: u64,
 
-    /// Oldest epoch with an uninterrupted List ownership proof. The
-    /// guest clock can advance on writes to separate storage.
-    list_epoch_floor: u64,
+    /// Oldest epoch separated from the current clock solely by writes
+    /// proved disjoint from managed storage. A normal tick ends this interval.
+    managed_epoch_floor: u64,
 
     /// Current generation counter.
     generation: u32,
@@ -1281,7 +1291,7 @@ impl Heap {
             #[cfg(feature = "heap_census")]
             census_origin: None,
             epoch: 1,
-            list_epoch_floor: 1,
+            managed_epoch_floor: 1,
             generation: 1,
             objects: pages::Objects::default(),
             callables: Default::default(),
@@ -1887,7 +1897,9 @@ impl Heap {
             })?
         };
         // SAFETY: this is still the sole owner of the fully written record.
-        unsafe { obj.header_mut() }.flags.insert(ObjectFlags::TEXT_INLINE);
+        let header = unsafe { obj.header_mut() };
+        header.flags.insert(ObjectFlags::TEXT_INLINE);
+        header.storage_link = header.generation;
         Ok(obj)
     }
 
@@ -2223,15 +2235,15 @@ impl Heap {
         self.advance_mutation_clock(false)
     }
 
-    /// The caller must prove the entire write is disjoint from managed
-    /// List descriptors and their slot arrays. Unclassified operations,
+    /// True requires a write to separate storage, such as a register cell
+    /// or an independently allocated live CBGR block. Unclassified writes,
     /// explicit changes and generation rollover always end earlier proofs.
     pub(super) fn advance_mutation_clock(&mut self, disjoint_storage: bool) -> u64 {
         self.epoch = self.epoch.wrapping_add(1);
         // Once the full clock no longer fits, a header cannot distinguish
         // incarnations. No later tick can restore authority before reset.
         if self.epoch > u64::from(u16::MAX) || !disjoint_storage {
-            self.list_epoch_floor = self.list_epoch_floor.max(self.epoch);
+            self.managed_epoch_floor = self.managed_epoch_floor.max(self.epoch);
         }
         self.epoch
     }
@@ -2260,7 +2272,7 @@ impl Heap {
         self.allocated = 0;
         self.generation = 1;
         self.epoch = 1;
-        self.list_epoch_floor = 1;
+        self.managed_epoch_floor = 1;
     }
 
     /// A view can start inside the bytes of its live source. Neither the
