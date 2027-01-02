@@ -281,17 +281,25 @@ fn object(state: &InterpreterState, value: Value, owner: TypeId) -> InterpreterR
 }
 
 fn live_object(state: &InterpreterState, value: Value) -> InterpreterResult<ObjectCopy> {
-    if !value.is_regular_ptr() || value.is_nil() || !state.heap.contains(value.as_ptr()) {
+    if !value.is_regular_ptr() || value.is_nil() {
         return Err(invalid("typed copy requires a live owned object"));
     }
-    let pointer = value.as_ptr::<heap::ObjectHeader>();
-    // SAFETY: exact allocation membership proves this header remains live.
-    let header = unsafe { &*pointer };
-    if !header.is_valid() { return Err(invalid("typed copy requires a live owned object")); }
+    // One directory lookup supplies both the live header and the payload
+    // bound. A declared extent cannot borrow space from the next page slot.
+    let Some(heap::BackingView { owner: Some(source), payload_size: Some(bytes), .. }) =
+        state.heap.exact_backing(value.as_ptr())
+    else {
+        return Err(invalid("typed copy requires a live owned object"));
+    };
+    // SAFETY: exact_backing returned the allocator's original live header.
+    let header = unsafe { &*source.cast::<heap::ObjectHeader>() };
+    if !header.is_valid() || bytes != header.size as usize {
+        return Err(invalid("typed copy requires a live owned object"));
+    }
     Ok(ObjectCopy {
-        source: pointer.cast(),
+        source,
         owner: header.type_id,
-        bytes: header.size as usize,
+        bytes,
         flags: header.flags,
         field_offset: 0,
     })
@@ -345,14 +353,11 @@ fn text_storage_operation(
     ))
 }
 fn fields<'a>(
-    state: &InterpreterState,
-    source: Value,
-    owner: TypeId,
+    mut copy: ObjectCopy,
     fields: &'a [NodeId],
     offset: usize,
     budget: &mut Budget,
 ) -> InterpreterResult<(Operation, Children<'a>, usize)> {
-    let mut copy = object(state, source, owner)?;
     let slots = if offset == 0 {
         fields.len().max(1)
     } else {
@@ -498,7 +503,7 @@ fn inspect<'a>(
                 fields: declared,
             } => {
                 let (operation, children, allocations) =
-                    fields(state, source, *owner, declared, 0, budget)?;
+                    fields(object(state, source, *owner)?, declared, 0, budget)?;
                 return Ok((operation, children, allocations, true));
             }
             CopyNode::Sum { owner, variants } => {
@@ -513,8 +518,7 @@ fn inspect<'a>(
                     .find(|(selected, _)| *selected == tag)
                     .map(|(_, fields)| fields.as_slice())
                     .ok_or_else(|| invalid("typed copy sum tag is not declared"))?;
-                let (operation, children, allocations) =
-                    fields(state, source, *owner, declared, 8, budget)?;
+                let (operation, children, allocations) = fields(copy, declared, 8, budget)?;
                 return Ok((operation, children, allocations, true));
             }
             CopyNode::List { element, .. } | CopyNode::Array { element, .. } => {
@@ -964,9 +968,18 @@ impl Transaction {
         state: &mut InterpreterState,
         copy: ObjectCopy,
     ) -> InterpreterResult<Output> {
-        let mut output = self.managed(state, copy.owner, copy.bytes)?;
-        // SAFETY: preflight proved the live source extent, and the newly
-        // journaled allocation has exactly the same extent. No callback ran.
+        // SAFETY: preflight established the exact initialized payload. Live
+        // sources do not move or retire while the transaction allocates.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(copy.source.add(heap::OBJECT_HEADER_SIZE), copy.bytes)
+        };
+        // Initialize once, including tag and identity slots. Later child
+        // steps overwrite only the slots requiring a distinct owner.
+        let mut output = self.managed_with(state, |heap| {
+            heap.alloc_sequence(copy.owner, copy.bytes, heap::SequenceInit::Prefix(bytes))
+        })?;
+        // SAFETY: only the journal owns this fresh object. The field offset
+        // lies within its payload, or at the end for an empty variant.
         unsafe {
             let layout = if copy.owner == TypeId::BYTE_LIST {
                 heap::ObjectFlags::VARIANT | heap::ObjectFlags::HAS_REFS
@@ -974,11 +987,6 @@ impl Transaction {
                 heap::ObjectFlags::VARIANT
             };
             (*output.value.as_ptr::<heap::ObjectHeader>()).flags |= copy.flags & layout;
-            std::ptr::copy_nonoverlapping(
-                copy.source.add(heap::OBJECT_HEADER_SIZE),
-                output.fields.cast(),
-                copy.bytes,
-            );
             output.fields = output.fields.cast::<u8>().add(copy.field_offset).cast();
         }
         Ok(output)

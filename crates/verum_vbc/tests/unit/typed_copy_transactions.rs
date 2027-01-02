@@ -1243,3 +1243,81 @@ fn raw_map_and_managed_child_rollback_a_bad_parent_then_publish_without_retains(
     }
     assert_eq!(census(&vm), (0, 0, 0, 0));
 }
+
+#[test]
+fn object_copy_requires_a_complete_allocator_extent() {
+    let mut vm = Interpreter::new(VbcModule::new("copy_extent".into()).into());
+    for size in [24usize, 520] {
+        let obj = vm.state.heap.alloc(TypeId(TypeId::FIRST_USER), size).unwrap();
+        let ptr = obj.as_ptr();
+        let source = Value::from_ptr(ptr.cast::<u8>());
+        assert_eq!(live_object(&vm.state, source).unwrap().bytes, size);
+        // SAFETY: only this fixture owns the object. Exercise header validation
+        // without touching payload bytes, then restore the size before release.
+        unsafe { (*ptr).size += 8 };
+        let rejected = live_object(&vm.state, source).is_err();
+        // SAFETY: validation does not retire or mutate the exclusive fixture.
+        unsafe { (*ptr).size = size as u32 };
+        assert!(rejected);
+        free(&mut vm, source);
+    }
+}
+
+#[test]
+fn sum_copy_initializes_the_tag_and_identity_slots_before_copying_owned_children() {
+    use super::super::text_storage::TextStorage;
+    let mut vm = Interpreter::new(VbcModule::new("copy_sum".into()).into());
+    let owner = TypeId(TypeId::FIRST_USER);
+    let tag = 17;
+    let plan = CopyPlan {
+        nodes: List::from_iter([
+            CopyNode::Sum {
+                owner,
+                variants: List::from_iter([(tag, List::from_iter([NodeId(1), NodeId(2)]))]),
+            },
+            CopyNode::Identity,
+            CopyNode::Text,
+        ]),
+    };
+    let label = "payload α";
+    let child = vm.state.heap.alloc_text(label.as_bytes()).unwrap();
+    let text = Value::from_ptr(child.as_ptr().cast::<u8>());
+    let bits = Value::from_f64(-0.0);
+    let sum = vm.state.heap.alloc_variant(owner, tag, 2).unwrap();
+    let ptr = sum.as_ptr().cast::<u8>();
+    // SAFETY: both slots belong exclusively to this freshly allocated variant.
+    unsafe {
+        heap::variant_payload_ptr_mut(ptr, 0).write(bits);
+        heap::variant_payload_ptr_mut(ptr, 1).write(text);
+    }
+    let source = Value::from_ptr(ptr);
+    let bytes = 24 + heap::TEXT_RECORD_SIZE + label.len() + 1;
+    let exact = CopyLimits { max_work: 3, max_allocation_bytes: bytes };
+    let before = vm.state.heap.stats().total_allocs;
+    for (limits, failure) in [
+        (CopyLimits { max_work: 2, ..exact }, CopyFailure::WorkLimit),
+        (CopyLimits { max_allocation_bytes: bytes - 1, ..exact }, CopyFailure::AllocationLimit),
+    ] {
+        let err = execute(&mut vm.state, source, &plan, limits).unwrap_err();
+        assert!(err.to_string().contains(failure.message()));
+        assert_eq!(vm.state.heap.stats().total_allocs, before);
+    }
+    let copy = execute(&mut vm.state, source, &plan, exact).unwrap();
+    assert_eq!(vm.state.heap.stats().total_allocs - before, 2);
+    assert_ne!(copy, source);
+    let dst = copy.as_ptr::<u8>();
+    // SAFETY: the copied variant is still live and has the same two-slot extent.
+    let copied_text = unsafe {
+        assert!((*dst.cast::<heap::ObjectHeader>()).flags.contains(heap::ObjectFlags::VARIANT));
+        assert_eq!(heap::variant_header_pair(dst), (tag, 2));
+        assert_eq!(heap::variant_payload(dst, 0).bits(), bits.bits());
+        heap::variant_payload(dst, 1)
+    };
+    assert_ne!(copied_text, text);
+    TextStorage::checked(&vm.state, text).unwrap().destroy(&mut vm.state).unwrap();
+    free(&mut vm, source);
+    assert_eq!(vm.read_text(copied_text).as_deref(), Some(label));
+    TextStorage::checked(&vm.state, copied_text).unwrap().destroy(&mut vm.state).unwrap();
+    free(&mut vm, copy);
+    assert_eq!(vm.state.heap.object_count(), 0);
+}
