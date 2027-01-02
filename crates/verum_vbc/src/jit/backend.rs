@@ -211,6 +211,9 @@ pub(crate) fn is_runtime_bridge_item(item: &VerifiedInstruction) -> bool {
     if item.deopt_to_tier0 {
         return false;
     }
+    if item.fused_method_noop {
+        return true;
+    }
     match &item.instr {
         Instruction::MemExtended { sub_op, operands } => {
             decode_list_fill(*sub_op, operands).is_some()
@@ -703,6 +706,7 @@ impl RegionLiveness {
 
 pub(crate) fn instr_uses_defs(
     item: &VerifiedInstruction,
+    direct_methods: &[super::runtime_bridge::DirectMethodEntry],
     reg_count: u16,
     mut on_use: impl FnMut(u16),
     mut on_def: impl FnMut(u16),
@@ -711,6 +715,9 @@ pub(crate) fn instr_uses_defs(
         for r in 0..reg_count {
             on_use(r);
         }
+        return;
+    }
+    if item.fused_method_noop {
         return;
     }
     match &item.instr {
@@ -722,6 +729,7 @@ pub(crate) fn instr_uses_defs(
         Instruction::DropTyped { src, type_ref } => {
             if matches!(type_ref, TypeRef::Concrete(id) if *id == TypeId::TEXT)
                 || runtime_list_text_drop_base(type_ref).is_some()
+                || runtime_maybe_scalar_drop_base(type_ref).is_some()
             {
                 on_use(src.0);
                 on_def(src.0);
@@ -884,11 +892,39 @@ pub(crate) fn instr_uses_defs(
             args,
             ..
         } if item.direct_method_idx.is_some() => {
-            on_use(item.direct_method_recv.unwrap_or(*receiver).0);
-            for k in 0..u16::from(args.count) {
-                on_use(args.start.0 + k);
+            let dm_idx = usize::from(item.direct_method_idx.expect("direct_method_idx"));
+            if let Some(spec) = direct_methods.get(dm_idx) {
+                match spec.fusion {
+                    super::runtime_bridge::DirectMethodFusion::MapGetUnwrapOr {
+                        default_const,
+                        default_reg,
+                        maybe_reg,
+                    } => {
+                        on_use(spec.recv_reg);
+                        on_use(spec.arg0_reg);
+                        if default_const.is_none() {
+                            on_use(default_reg);
+                        }
+                        // Ensure `osr_window_words` covers the retired intermediate
+                        // `maybe_reg` slot while keeping at most one `on_def`.
+                        on_use(maybe_reg);
+                        on_def(dst.0);
+                    }
+                    _ => {
+                        on_use(item.direct_method_recv.unwrap_or(*receiver).0);
+                        for k in 0..u16::from(args.count) {
+                            on_use(args.start.0 + k);
+                        }
+                        on_def(dst.0);
+                    }
+                }
+            } else {
+                on_use(item.direct_method_recv.unwrap_or(*receiver).0);
+                for k in 0..u16::from(args.count) {
+                    on_use(args.start.0 + k);
+                }
+                on_def(dst.0);
             }
-            on_def(dst.0);
         }
         Instruction::Ret { value } => {
             on_use(value.0);
@@ -925,6 +961,7 @@ pub(crate) fn compute_region_liveness(region: &VerifiedScalarRegion) -> RegionLi
         let mut definition = None;
         instr_uses_defs(
             item,
+            region.direct_methods.as_slice(),
             reg_count,
             |r| {
                 let w = usize::from(r) / 64;
@@ -1158,7 +1195,7 @@ fn compute_loop_reg_plan(
             }
         }
 
-        if item.deopt_to_tier0 {
+        if item.deopt_to_tier0 || item.fused_method_noop {
             continue;
         }
 
@@ -1281,13 +1318,29 @@ fn compute_loop_reg_plan(
                 args,
                 ..
             } if item.direct_method_idx.is_some() => {
-                disq!(item.direct_method_recv.unwrap_or(*receiver).0);
-                for k in 0..u16::from(args.count) {
-                    let ar = args.start.0 + k;
-                    match kind_of(ar) {
-                        ScalarSlotKind::Int | ScalarSlotKind::Bool => use_int!(ar),
-                        ScalarSlotKind::Float => use_float!(ar),
-                        _ => disq!(ar),
+                let dm_idx = usize::from(item.direct_method_idx.expect("direct_method_idx"));
+                if let Some(spec) = region.direct_methods.get(dm_idx)
+                    && let super::runtime_bridge::DirectMethodFusion::MapGetUnwrapOr {
+                        default_const,
+                        default_reg,
+                        maybe_reg,
+                    } = spec.fusion
+                {
+                    disq!(spec.recv_reg);
+                    disq!(spec.arg0_reg);
+                    disq!(maybe_reg);
+                    if default_const.is_none() {
+                        disq!(default_reg);
+                    }
+                } else {
+                    disq!(item.direct_method_recv.unwrap_or(*receiver).0);
+                    for k in 0..u16::from(args.count) {
+                        let ar = args.start.0 + k;
+                        match kind_of(ar) {
+                            ScalarSlotKind::Int | ScalarSlotKind::Bool => use_int!(ar),
+                            ScalarSlotKind::Float => use_float!(ar),
+                            _ => disq!(ar),
+                        }
                     }
                 }
                 match next_kind_of(dst.0) {
@@ -1733,7 +1786,7 @@ fn instr_is_cache_barrier(item: &VerifiedInstruction, cvt_fi_clears_cache: bool)
 /// Returns `Some(dst)` when executing `item` unconditionally overwrites `dst`.
 #[inline]
 pub(crate) fn instr_unconditional_def(item: &VerifiedInstruction) -> Option<u16> {
-    if item.deopt_to_tier0 {
+    if item.deopt_to_tier0 || item.fused_method_noop {
         return None;
     }
     match &item.instr {
@@ -2737,6 +2790,7 @@ pub(crate) fn try_match_diamond(
         let mut too_many = false;
         instr_uses_defs(
             &region.instructions[k],
+            region.direct_methods.as_slice(),
             region.register_count,
             |_| {},
             |d| {

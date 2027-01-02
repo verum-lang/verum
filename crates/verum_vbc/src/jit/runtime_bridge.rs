@@ -170,6 +170,23 @@ impl Default for CachedListSlice {
     }
 }
 
+/// Fusion mode for a verified [`DirectMethodEntry`] (T6999).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DirectMethodFusion {
+    /// Single unfused `MapGet`, `MapInsert`, `MaybeUnwrapOr`, or `MaybeUnwrap`.
+    Single,
+    /// Fused `RefLocal + SetCallWitness + CallM(Map.insert) + DropTyped(Maybe<Scalar>)`.
+    /// Retires `dst_reg` to `Unit` directly; the trailing `DropTyped` is a no-op.
+    MapInsertDiscard { dst_reg: u16 },
+    /// Fused `SetCallWitness + CallM(Map.get) + [0..=2 scalar default ops] + SetCallWitness + CallM(Maybe.unwrap_or)`.
+    /// Retires the dead intermediate `maybe_reg` to `Unit` and returns the unboxed scalar directly.
+    MapGetUnwrapOr {
+        default_const: Option<i64>,
+        default_reg: u16,
+        maybe_reg: u16,
+    },
+}
+
 /// Verified direct stdlib method descriptor attached to a compiled OSR region
 /// (T6999). Indexed by `spec_idx` in `jit_rt_direct_method` so all 4 method
 /// shapes (`Map.get`, `Map.insert`, `Maybe.unwrap_or`, `Maybe.unwrap`) share
@@ -177,19 +194,20 @@ impl Default for CachedListSlice {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct DirectMethodEntry {
     pub kind: map_probe::DirectMethodKind,
+    pub fusion: DirectMethodFusion,
     pub val_kind: ScalarSlotKind,
-    /// For `MapInsert`, this is the owning `Map` register (`RefLocal.src`),
-    /// NOT the ephemeral `RefLocal.dst`; for other kinds, it is `CallM.receiver`.
+    /// Owning receiver register (`RefLocal.src` for `MapInsert`, `Map.get`
+    /// receiver for `MapGet`/`MapGetUnwrapOr`, `CallM.receiver` for others).
     pub recv_reg: u16,
-    /// First argument register (`key_reg` for `MapGet`/`MapInsert`, `default_reg`
-    /// for `MaybeUnwrapOr`, unused `0` for `MaybeUnwrap`).
+    /// First argument register (`key_reg` for `MapGet`/`MapGetUnwrapOr`/`MapInsert`,
+    /// `default_reg` for `MaybeUnwrapOr`, unused `0` for `MaybeUnwrap`).
     pub arg0_reg: u16,
     /// Exact pre-sequence VBC PC (`RefLocal` for `MapInsert`, `SetCallWitness`
     /// for `MapGet`/`MaybeUnwrapOr`/`MaybeUnwrap`) to resume on pre-effect deopt.
     pub resume_pc: u32,
     /// Exact `CallM` VBC PC reported on runtime error.
     pub call_pc: u32,
-    /// Number of VBC instructions covered by the atomic sequence (2 or 3).
+    /// Number of VBC instructions from `resume_idx` through `call_idx` inclusive.
     pub step_count: u8,
 }
 
@@ -728,7 +746,17 @@ pub(crate) unsafe extern "C" fn jit_rt_text_op(
             return BRIDGE_DEOPT_AT_PC;
         };
         return match result {
-            Ok((value, bytes)) => {
+            Ok((value, bytes, inline_slice)) => {
+                if let Some((data, len)) = inline_slice {
+                    ctx.text_cache[0] = CachedTextSlice {
+                        bits: value.to_bits(),
+                        data,
+                        len,
+                        const_id: u32::MAX,
+                        is_module_literal: 0,
+                        _pad: [0; 3],
+                    };
+                }
                 ctx.out_value = value.to_bits() as i64;
                 ctx.stats.allocated_bytes = ctx.stats.allocated_bytes.saturating_add(bytes);
                 ctx.stats.runtime_calls = ctx.stats.runtime_calls.saturating_add(1);
@@ -798,15 +826,29 @@ pub(crate) unsafe extern "C" fn jit_rt_text_op(
         }
         TEXT_OP_SPLIT => {
             let b = Value::from_bits(arg_b as u64);
+            let cached_a = if a.is_regular_ptr() && !a.is_nil() {
+                let bits = a.to_bits();
+                if bits != 0 && ctx.text_cache[0].bits == bits {
+                    Some((ctx.text_cache[0].data, ctx.text_cache[0].len))
+                } else if bits != 0 && ctx.text_cache[1].bits == bits {
+                    Some((ctx.text_cache[1].data, ctx.text_cache[1].len))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             ctx.text_cache[0] = CachedTextSlice::default();
-            text_storage::split_checked_with_view(state, a, b).map(|(list_val, (data, len))| {
-                ctx.list_cache = CachedListSlice {
-                    bits: list_val.to_bits(),
-                    data,
-                    len,
-                };
-                list_val.to_bits() as i64
-            })
+            text_storage::split_checked_with_cached_view(state, a, cached_a, b).map(
+                |(list_val, (data, len))| {
+                    ctx.list_cache = CachedListSlice {
+                        bits: list_val.to_bits(),
+                        data,
+                        len,
+                    };
+                    list_val.to_bits() as i64
+                },
+            )
         }
         _ => {
             ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
@@ -1217,7 +1259,101 @@ pub(crate) unsafe extern "C" fn jit_rt_direct_method(
     match spec.kind {
         map_probe::DirectMethodKind::MapGet { map_tid, maybe_tid }
         | map_probe::DirectMethodKind::MapInsert { map_tid, maybe_tid } => {
-            use map_probe::{DirectMethodKind, MapAccess, try_direct_map_text_scalar};
+            use map_probe::{
+                DirectMethodKind, MapAccess, try_direct_map_text_scalar,
+                try_direct_map_text_scalar_get_unwrap_or,
+                try_direct_map_text_scalar_insert_discard,
+            };
+            let retire_reg = |ctx: &mut JitRuntimeContext, state: &mut InterpreterState, r: u16| {
+                cbgr::retire_register(&mut state.registers, ctx.reg_base, Reg(r));
+                if !ctx.regs_ptr.is_null() && usize::from(r) < ctx.regs_len {
+                    // SAFETY: `r < ctx.regs_len` inside the live native register window.
+                    unsafe {
+                        *ctx.regs_ptr.add(usize::from(r)) = Value::unit().to_bits() as i64;
+                    }
+                }
+            };
+            match spec.fusion {
+                DirectMethodFusion::MapInsertDiscard { dst_reg } => {
+                    if ctx.regs_ptr.is_null() || usize::from(spec.recv_reg) >= ctx.regs_len {
+                        ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+                        return BRIDGE_DEOPT_AT_PC;
+                    }
+                    let Some(value) = box_small_scalar(arg1_raw, spec.val_kind) else {
+                        ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+                        return BRIDGE_DEOPT_AT_PC;
+                    };
+                    // SAFETY: the live register window covers the owner of the mutable receiver.
+                    let map_bits = unsafe { *ctx.regs_ptr.add(usize::from(spec.recv_reg)) };
+                    let key_freed = match try_direct_map_text_scalar_insert_discard(
+                        state,
+                        Value::from_bits(map_bits as u64),
+                        Value::from_bits(arg0_raw as u64),
+                        value,
+                        map_tid,
+                    ) {
+                        Ok(Some(freed)) => freed,
+                        Ok(None) => {
+                            ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+                            return BRIDGE_DEOPT_AT_PC;
+                        }
+                        Err(err) => return bridge_err(ctx, spec.call_pc, Opcode::CallM, err),
+                    };
+                    if key_freed {
+                        retire_reg(ctx, state, spec.arg0_reg);
+                        ctx.text_cache[0] = CachedTextSlice::default();
+                    }
+                    cbgr::retire_register(&mut state.registers, ctx.reg_base, Reg(dst_reg));
+                    ctx.out_value = Value::unit().to_bits() as i64;
+                    ctx.stats.runtime_calls = ctx.stats.runtime_calls.saturating_add(1);
+                    ctx.stats.native_continuations =
+                        ctx.stats.native_continuations.saturating_add(1);
+                    return BRIDGE_OK;
+                }
+                DirectMethodFusion::MapGetUnwrapOr {
+                    default_const,
+                    default_reg,
+                    maybe_reg,
+                } => {
+                    let default_raw = if let Some(c) = default_const {
+                        c
+                    } else if !ctx.regs_ptr.is_null()
+                        && usize::from(default_reg) < ctx.regs_len
+                    {
+                        // SAFETY: `default_reg` was verified live and flushed to `regs_ptr`.
+                        unsafe { *ctx.regs_ptr.add(usize::from(default_reg)) }
+                    } else {
+                        ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+                        return BRIDGE_DEOPT_AT_PC;
+                    };
+                    let (unboxed_raw, key_freed) = match try_direct_map_text_scalar_get_unwrap_or(
+                        state,
+                        Value::from_bits(arg0_raw as u64),
+                        Value::from_bits(arg1_raw as u64),
+                        default_raw,
+                        map_tid,
+                        |payload| super::unbox_slot_kind(payload, spec.val_kind),
+                    ) {
+                        Ok(Some(res)) => res,
+                        Ok(None) => {
+                            ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+                            return BRIDGE_DEOPT_AT_PC;
+                        }
+                        Err(err) => return bridge_err(ctx, spec.call_pc, Opcode::CallM, err),
+                    };
+                    if key_freed {
+                        retire_reg(ctx, state, spec.arg0_reg);
+                        ctx.text_cache[0] = CachedTextSlice::default();
+                    }
+                    retire_reg(ctx, state, maybe_reg);
+                    ctx.out_value = unboxed_raw;
+                    ctx.stats.runtime_calls = ctx.stats.runtime_calls.saturating_add(1);
+                    ctx.stats.native_continuations =
+                        ctx.stats.native_continuations.saturating_add(1);
+                    return BRIDGE_OK;
+                }
+                DirectMethodFusion::Single => {}
+            }
             let (map, key, access) = if matches!(spec.kind, DirectMethodKind::MapInsert { .. }) {
                 if ctx.regs_ptr.is_null() || usize::from(spec.recv_reg) >= ctx.regs_len {
                     ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
@@ -1250,14 +1386,7 @@ pub(crate) unsafe extern "C" fn jit_rt_direct_method(
                 Err(err) => return bridge_err(ctx, spec.call_pc, Opcode::CallM, err),
             };
             if done.key_freed {
-                cbgr::retire_register(&mut state.registers, ctx.reg_base, Reg(spec.arg0_reg));
-                if !ctx.regs_ptr.is_null() && usize::from(spec.arg0_reg) < ctx.regs_len {
-                    // SAFETY: the live register window covers the key.
-                    unsafe {
-                        *ctx.regs_ptr.add(usize::from(spec.arg0_reg)) =
-                            Value::unit().to_bits() as i64;
-                    }
-                }
+                retire_reg(ctx, state, spec.arg0_reg);
                 ctx.text_cache[0] = CachedTextSlice::default();
             }
             ctx.out_value = done.result.to_bits() as i64;
@@ -1424,13 +1553,28 @@ pub(crate) unsafe extern "C" fn jit_rt_call_native_tagged(
         ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
         return BRIDGE_DEOPT_AT_PC;
     }
+    let mut arg0_cached_slice: Option<CachedTextSlice> = None;
     if !arg0.is_small_string() {
         let bits = arg0.to_bits();
-        let cached = bits != 0
-            && (ctx.text_cache[0].bits == bits || ctx.text_cache[1].bits == bits);
-        if !cached && text_storage::TextStorage::checked(state, arg0).is_err() {
-            ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
-            return BRIDGE_DEOPT_AT_PC;
+        if bits != 0 && ctx.text_cache[0].bits == bits {
+            arg0_cached_slice = Some(ctx.text_cache[0]);
+        } else if bits != 0 && ctx.text_cache[1].bits == bits {
+            arg0_cached_slice = Some(ctx.text_cache[1]);
+        } else {
+            let Ok(storage) = text_storage::TextStorage::checked(state, arg0) else {
+                ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+                return BRIDGE_DEOPT_AT_PC;
+            };
+            if storage.read_extent(state).is_ok() {
+                arg0_cached_slice = Some(CachedTextSlice {
+                    bits,
+                    data: storage.data,
+                    len: storage.len,
+                    const_id: u32::MAX,
+                    is_module_literal: 0,
+                    _pad: [0; 3],
+                });
+            }
         }
     }
 
@@ -1458,8 +1602,16 @@ pub(crate) unsafe extern "C" fn jit_rt_call_native_tagged(
     }
 
     let reg_count = usize::from(entry.register_count());
-    let mut storage = [0i64; super::verify::MAX_JIT_REGISTERS as usize];
-    let child_regs = &mut storage[..reg_count];
+    let mut storage =
+        [std::mem::MaybeUninit::<i64>::uninit(); super::verify::MAX_JIT_REGISTERS as usize];
+    for slot in &mut storage[..reg_count] {
+        slot.write(0);
+    }
+    // SAFETY: `0..reg_count` were initialized immediately above and
+    // `reg_count <= MAX_JIT_REGISTERS` is enforced at verification time.
+    let child_regs = unsafe {
+        std::slice::from_raw_parts_mut(storage.as_mut_ptr().cast::<i64>(), reg_count)
+    };
     child_regs[0] = arg0_bits;
     let fuel: u64 = if state.config.cancel_flag.is_some() || ctx.timeout_deadline.is_some() {
         65_536
@@ -1478,6 +1630,13 @@ pub(crate) unsafe extern "C" fn jit_rt_call_native_tagged(
         false,
         ctx.timeout_deadline,
     );
+    // Forward verified read-only slices into the child window so immediate
+    // `Text.split` / `HasPrefix` calls on `arg0` skip redundant heap lookups.
+    if let Some(slice) = arg0_cached_slice
+        && slice.is_module_literal == 0
+    {
+        child_ctx.text_cache[0] = slice;
+    }
     // Preserve verified immutable MODULE_LITERAL slot across the call.
     child_ctx.text_cache[1] = ctx.text_cache[1];
 

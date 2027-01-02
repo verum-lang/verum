@@ -12,12 +12,23 @@ pub(super) enum Step {
     Deref(Reg),
     Receiver(u16),
     Witness(u16),
+    /// Interior setup instruction of a fused direct-method sequence (emits no code).
+    FusedSetup(u16),
     Call(u16),
+    /// Trailing elided instruction absorbed into a fused direct-method call (emits no code).
+    FusedTail(u16),
 }
 
 impl Step {
     pub(super) fn is_method(self) -> bool {
-        matches!(self, Self::Receiver(_) | Self::Witness(_) | Self::Call(_))
+        matches!(
+            self,
+            Self::Receiver(_)
+                | Self::Witness(_)
+                | Self::FusedSetup(_)
+                | Self::Call(_)
+                | Self::FusedTail(_)
+        )
     }
 }
 
@@ -56,11 +67,26 @@ impl Sites {
     pub(super) fn record_method(&mut self, site: OsrDirectMethodSite) {
         debug_assert!(self.methods.len() < self.len && self.len <= MAX_JIT_INSTRUCTIONS);
         let id = self.methods.len() as u16;
-        let steps = &mut self.steps_mut()[site.resume_idx..=site.call_idx];
+        let is_insert = matches!(
+            site.entry.kind,
+            crate::interpreter::dispatch_table::handlers::map_probe::DirectMethodKind::MapInsert { .. }
+        );
+        let steps = &mut self.steps_mut()[site.resume_idx..=site.end_idx];
         debug_assert!(steps.iter().all(|s| *s == Step::Plain));
-        debug_assert_eq!(steps.len(), usize::from(site.entry.step_count));
-        let sequence = [Step::Receiver(id), Step::Witness(id), Step::Call(id)];
-        steps.copy_from_slice(&sequence[sequence.len() - steps.len()..]);
+        for (offset, slot) in steps.iter_mut().enumerate() {
+            let full_idx = site.resume_idx + offset;
+            *slot = if full_idx == site.call_idx {
+                Step::Call(id)
+            } else if full_idx > site.call_idx {
+                Step::FusedTail(id)
+            } else if offset == 0 && is_insert {
+                Step::Receiver(id)
+            } else if full_idx + 1 == site.call_idx {
+                Step::Witness(id)
+            } else {
+                Step::FusedSetup(id)
+            };
+        }
         self.methods.push(site);
     }
 
@@ -69,17 +95,19 @@ impl Sites {
         self.steps.get(index).copied().unwrap_or(Step::Plain)
     }
 
-    /// Includes the setup instructions, for interval admission only.
+    /// Includes the setup and fused tail instructions, for interval admission only.
     pub(super) fn method(&self, index: usize) -> Option<&OsrDirectMethodSite> {
         match self.at(index) {
-            Step::Receiver(id) | Step::Witness(id) | Step::Call(id) => {
-                Some(&self.methods[usize::from(id)])
-            }
+            Step::Receiver(id)
+            | Step::Witness(id)
+            | Step::FusedSetup(id)
+            | Step::Call(id)
+            | Step::FusedTail(id) => Some(&self.methods[usize::from(id)]),
             _ => None,
         }
     }
 
-    /// Only the terminal instruction may publish the call.
+    /// Only the terminal call instruction may publish the call.
     pub(super) fn call(&self, index: usize) -> Option<&OsrDirectMethodSite> {
         let Step::Call(id) = self.at(index) else {
             return None;
@@ -102,7 +130,10 @@ impl Sites {
                     let Some(begin) = site.resume_idx.checked_sub(start) else {
                         continue;
                     };
-                    (begin, i + 1)
+                    let Some(end) = site.end_idx.checked_sub(start).map(|e| e + 1) else {
+                        continue;
+                    };
+                    (begin, end)
                 }
                 _ => continue,
             };

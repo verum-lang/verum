@@ -526,8 +526,10 @@ fn atomic_sites_share_one_recovery_record_and_demote_only_complete_spans() {
         sites.record_method(OsrDirectMethodSite {
             resume_idx: first,
             call_idx: last,
+            end_idx: last,
             entry: DirectMethodEntry {
                 kind,
+                fusion: crate::jit::runtime_bridge::DirectMethodFusion::Single,
                 val_kind: K::Int,
                 recv_reg: 1,
                 arg0_reg: 2,

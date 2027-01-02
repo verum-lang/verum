@@ -701,7 +701,22 @@ pub(crate) fn split_checked_with_view(
     text_val: Value,
     sep_val: Value,
 ) -> InterpreterResult<(Value, (*const u64, usize))> {
-    let source = CheckedTextBytes::resolve(state, text_val)?;
+    split_checked_with_cached_view(state, text_val, None, sep_val)
+}
+
+/// Variant of [`split_checked_with_view`] that reuses a pre-verified
+/// `(data_ptr, len)` read-only slice for `text_val` when the caller already
+/// validated `TextStorage::checked` + `read_extent` in the same native window.
+pub(crate) fn split_checked_with_cached_view(
+    state: &mut InterpreterState,
+    text_val: Value,
+    cached_text: Option<(*const u8, usize)>,
+    sep_val: Value,
+) -> InterpreterResult<(Value, (*const u64, usize))> {
+    let source = match cached_text {
+        Some((ptr, len)) => CheckedTextBytes::Heap { ptr, len },
+        None => CheckedTextBytes::resolve(state, text_val)?,
+    };
     let sep = CheckedTextBytes::resolve(state, sep_val)?;
     let haystack = source.as_slice();
     let needle = sep.as_slice();
@@ -782,7 +797,8 @@ impl<'a> SplitOutput<'a> {
         if bytes != count * size_of::<Value>() {
             return Err(invalid("Text split requires an exact slot array"));
         }
-        out.list = Some(out.state.heap.alloc(TypeId::LIST, 3 * size_of::<Value>())?);
+        let backing_val = Value::from_ptr(out.backing.as_ref().expect("unpublished split").as_ptr());
+        out.list = Some(out.state.heap.alloc_list_header(count, count, backing_val)?);
         out.state.record_allocation();
         Ok(out)
     }
@@ -822,16 +838,8 @@ impl<'a> SplitOutput<'a> {
         }
         let len = self.initialized;
         let data_ptr = backing.data_ptr().cast::<u64>();
-        let count = Value::from_i64(len as i64);
-        // SAFETY: all slots are initialized and this fresh descriptor
-        // has exactly three fields. No guest code runs before transfer.
-        unsafe {
-            let fields = list.data_ptr().cast::<Value>();
-            fields.write(count);
-            fields.add(1).write(count);
-            fields.add(2).write(Value::from_ptr(backing.as_ptr()));
-        }
-        // SAFETY: the two distinct allocations have not escaped SplitOutput.
+        // SAFETY: `alloc_list_header` already wrote `[count, count, backing]`
+        // and the two distinct allocations have not escaped SplitOutput.
         unsafe { backing.bind_list_owner(list, &self.state.heap) };
         let value = Value::from_ptr(list.as_ptr());
         self.backing = None;
@@ -1195,6 +1203,7 @@ impl TextStorage {
     /// prior epoch is eligible only for the producer's complete immutable
     /// record, through disjoint writes and without a projected address.
     /// This grants neither a reference nor authority to destroy the input.
+    #[inline]
     pub(super) fn clone_source(&self, state: &InterpreterState) -> bool {
         if self.private_read(state) {
             return true;
@@ -1209,8 +1218,10 @@ impl TextStorage {
             && !state.heap.has_projections(owner)
             // A raw mutable address may name an interior byte or field.
             && state.cbgr_mutable_ptrs.is_empty()
-            && !state.source_heap_slots.contains_key(&owner)
-            && super::cbgr::bridge_extent_room(state, self.data.addr()).is_none()
+            && (state.source_heap_slots.is_empty()
+                || !state.source_heap_slots.contains_key(&owner))
+            && (state.cbgr_bridge_extents.is_empty()
+                || super::cbgr::bridge_extent_room(state, self.data.addr()).is_none())
             && self.read_extent(state).is_ok()
     }
 
@@ -1275,6 +1286,7 @@ impl TextStorage {
     /// Validate both the descriptor and its backing allocation for shared reads.
     /// Allows concurrent read projections on the same buffer while enforcing
     /// producer receipts, generation/epoch checks, and `Capabilities::READ`.
+    #[inline]
     pub(crate) fn read_extent(&self, state: &InterpreterState) -> InterpreterResult<usize> {
         self.validate_release(state)?;
         self.readable_prefix(state)
@@ -1283,16 +1295,32 @@ impl TextStorage {
     /// Typed copying can read an initialized raw record without acquiring
     /// permission to destroy it. Its descriptor and byte source must both
     /// grant READ, just as for a checked Text operation.
+    #[inline]
     pub(super) fn readable_prefix(&self, state: &InterpreterState) -> InterpreterResult<usize> {
-        use super::byte_span::{check_bridge_access, require};
+        use super::byte_span::require;
 
         let header = self.object.header();
         require(header.capabilities, Capabilities::READ)?;
+        if self.inline {
+            return Ok(self.len);
+        }
+        self.readable_prefix_out_of_line(state, header)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn readable_prefix_out_of_line(
+        &self,
+        state: &InterpreterState,
+        header: &heap::ObjectHeader,
+    ) -> InterpreterResult<usize> {
+        use super::byte_span::{check_bridge_access, require};
+
         // An owned allocation still contains its terminator when len and
         // capacity are both zero. Its release receipt survives revocation.
         let has_owner = !self.data.is_null()
             && header.flags.contains(heap::ObjectFlags::TEXT_OWNED_BUFFER);
-        if !self.inline && (self.len != 0 || has_owner) {
+        if self.len != 0 || has_owner {
             if let Some((base, _)) = super::cbgr::bridge_extent(state, self.data.addr()) {
                 check_bridge_access(state, base, Capabilities::READ)?;
             } else {
@@ -1336,6 +1364,7 @@ impl TextStorage {
 
     /// Only a storage producer can set these flags. In particular neither a
     /// nominal TEXT tag nor a positive capacity is a destruction receipt.
+    #[inline]
     pub fn validate_release(&self, state: &InterpreterState) -> InterpreterResult<()> {
         let flags = self.object.header().flags;
         let receipt = flags & heap::ObjectFlags::TEXT_STORAGE;

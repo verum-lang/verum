@@ -1104,13 +1104,21 @@ impl Object {
 
     /// Drops the kernel-issued storage exactly once, including empty tensors.
     /// SAFETY: the caller must own this live heap allocation exclusively.
+    #[inline]
     pub(crate) unsafe fn retire_tensor(&self) {
         if self.header().has_tensor_payload() {
             // SAFETY: only alloc_tensor issues this receipt after initializing the payload.
-            unsafe {
-                (*self.as_ptr()).flags.remove(ObjectFlags::TENSOR_PAYLOAD);
-                super::tensor::take_and_drop_payload(self.data_ptr().cast());
-            }
+            unsafe { self.retire_tensor_slow() };
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    unsafe fn retire_tensor_slow(&self) {
+        // SAFETY: caller verified `has_tensor_payload()` on an exclusively owned live object.
+        unsafe {
+            (*self.as_ptr()).flags.remove(ObjectFlags::TENSOR_PAYLOAD);
+            super::tensor::take_and_drop_payload(self.data_ptr().cast());
         }
     }
 
@@ -1354,6 +1362,24 @@ impl Heap {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn err_oom(requested: usize, available: usize) -> InterpreterError {
+        InterpreterError::OutOfMemory {
+            requested,
+            available,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn err_alloc_too_large(requested: usize) -> InterpreterError {
+        InterpreterError::AllocationTooLarge {
+            requested,
+            max_allowed: MAX_ALLOCATION_SIZE,
+        }
+    }
+
     /// Reserve a slot and publish it only after the writer returns normally.
     /// An unwind leaves a paged slot vacant or drops its standalone storage.
     ///
@@ -1361,6 +1387,7 @@ impl Heap {
     /// The writer receives a fresh, Value-aligned payload of exactly `size`
     /// bytes. It must initialize all bytes before returning, without reading
     /// unwritten bytes, exposing the slot or reentering this heap.
+    #[inline]
     #[cfg_attr(feature = "heap_census", track_caller)]
     unsafe fn alloc_initialized(
         &mut self,
@@ -1369,35 +1396,21 @@ impl Heap {
         fragment: bool,
         write: impl FnOnce(*mut u8),
     ) -> InterpreterResult<Object> {
-        // Guard against unbounded allocation (DoS prevention)
-        if size > MAX_ALLOCATION_SIZE {
-            return Err(InterpreterError::OutOfMemory {
-                requested: size,
-                available: self.threshold.saturating_sub(self.allocated),
-            });
-        }
-
-        // Guard against u32 truncation: ObjectHeader stores size as u32
-        if size > u32::MAX as usize {
-            return Err(InterpreterError::OutOfMemory {
-                requested: size,
-                available: self.threshold.saturating_sub(self.allocated),
-            });
+        // Guard against unbounded allocation (DoS prevention) and u32 truncation.
+        if size > MAX_ALLOCATION_SIZE || size > u32::MAX as usize {
+            return Err(Self::err_oom(size, self.threshold.saturating_sub(self.allocated)));
         }
 
         let total_size = OBJECT_HEADER_SIZE + size;
-        let layout = Layout::from_size_align(total_size, MIN_ALIGNMENT).map_err(|_| {
-            InterpreterError::OutOfMemory {
-                requested: total_size,
-                available: self.threshold.saturating_sub(self.allocated),
-            }
-        })?;
+        let layout = Layout::from_size_align(total_size, MIN_ALIGNMENT)
+            .map_err(|_| Self::err_oom(total_size, self.threshold.saturating_sub(self.allocated)))?;
 
         // Only explicit ownership transfers can retire storage. Do not
         // inspect other objects or invalidate references during allocation.
-        let required = self.allocated.checked_add(total_size).ok_or(
-            InterpreterError::OutOfMemory { requested: total_size, available: 0 },
-        )?;
+        let required = self
+            .allocated
+            .checked_add(total_size)
+            .ok_or_else(|| Self::err_oom(total_size, 0))?;
         if required > self.threshold {
             self.threshold = self.threshold.saturating_mul(2).max(required);
         }
@@ -1407,10 +1420,7 @@ impl Heap {
         } else {
             self.objects.reserve(layout)
         }
-        .ok_or(InterpreterError::OutOfMemory {
-            requested: total_size,
-            available: 0,
-        })?;
+        .ok_or_else(|| Self::err_oom(total_size, 0))?;
         let nn_ptr = vacancy.ptr;
 
         // Get next generation
@@ -1522,7 +1532,7 @@ impl Heap {
     /// The returned bits identify the ordinary vacancy in retiring slots.
     /// No object is constructed, published or available for dereference.
     #[inline]
-    pub(super) fn transient_variant(
+    pub(in crate::interpreter) fn transient_variant(
         &mut self,
         arity: u32,
         allow: impl FnOnce(usize) -> bool,
@@ -1640,8 +1650,9 @@ impl Heap {
             BucketInit::Vacant(count) => count,
             BucketInit::Copy(entries) => entries.len(),
         };
-        let bytes = capacity.checked_mul(std::mem::size_of::<[Value; 2]>())
-            .ok_or(InterpreterError::AllocationTooLarge { requested: usize::MAX, max_allowed: MAX_ALLOCATION_SIZE })?;
+        let bytes = capacity
+            .checked_mul(std::mem::size_of::<[Value; 2]>())
+            .ok_or_else(|| Self::err_alloc_too_large(usize::MAX))?;
         // SAFETY: the fresh payload is Value-aligned and holds exactly
         // capacity pairs. Both paths initialize every word before publication.
         // Allocation cannot move or retire a live source, even on the same page.
@@ -1759,12 +1770,9 @@ impl Heap {
                 message: "array prefix exceeds capacity".into(),
             });
         }
-        let size = length.checked_mul(std::mem::size_of::<Value>()).ok_or(
-            InterpreterError::AllocationTooLarge {
-                requested: usize::MAX,
-                max_allowed: MAX_ALLOCATION_SIZE,
-            },
-        )?;
+        let size = length
+            .checked_mul(std::mem::size_of::<Value>())
+            .ok_or_else(|| Self::err_alloc_too_large(usize::MAX))?;
         // Only +0.0 has an all-zero representation. Preserve -0.0 and
         // tagged integers bit for bit, including when the prefix is full.
         let filled = if value.to_bits() == 0 { 0 } else { prefix };
@@ -1787,6 +1795,29 @@ impl Heap {
             unsafe { object.header_mut() }.flags.insert(ObjectFlags::HAS_REFS);
         }
         Ok(object)
+    }
+
+    /// Allocates a canonical 3-word `TypeId::LIST` descriptor `{ len, cap, backing }`
+    /// without an intermediate zero-fill pass.
+    #[inline]
+    #[cfg_attr(feature = "heap_census", track_caller)]
+    pub(crate) fn alloc_list_header(
+        &mut self,
+        len: usize,
+        cap: usize,
+        backing: Value,
+    ) -> InterpreterResult<Object> {
+        const _: () = assert!(3 * size_of::<Value>() == size_of::<[Value; 3]>());
+        let len_val = Value::try_from_i64(i64::try_from(len).map_err(|_| Self::err_alloc_too_large(len))?)
+            .map_err(|_| Self::err_alloc_too_large(len))?;
+        let cap_val = Value::try_from_i64(i64::try_from(cap).map_err(|_| Self::err_alloc_too_large(cap))?)
+            .map_err(|_| Self::err_alloc_too_large(cap))?;
+        // SAFETY: the three Value words cover the entire 24-byte LIST payload.
+        unsafe {
+            self.alloc_initialized(TypeId::LIST, size_of::<[Value; 3]>(), false, |data| {
+                data.cast::<[Value; 3]>().write([len_val, cap_val, backing]);
+            })
+        }
     }
 
     /// A field producer, unlike a byte buffer, may create the packed List
@@ -1873,10 +1904,10 @@ impl Heap {
     #[inline]
     #[cfg_attr(feature = "heap_census", track_caller)]
     fn alloc_text_bytes(&mut self, a: &[u8], b: &[u8], fragment: bool) -> InterpreterResult<Object> {
-        let size = TEXT_RECORD_SIZE.checked_add(a.len()).and_then(|n| n.checked_add(b.len()))
-            .ok_or(InterpreterError::AllocationTooLarge {
-                requested: usize::MAX, max_allowed: MAX_ALLOCATION_SIZE,
-            })?;
+        let size = TEXT_RECORD_SIZE
+            .checked_add(a.len())
+            .and_then(|n| n.checked_add(b.len()))
+            .ok_or_else(|| Self::err_alloc_too_large(usize::MAX))?;
         const _: () = assert!(TEXT_RECORD_SIZE == size_of::<[Value; 3]>());
         let len = size - TEXT_RECORD_SIZE;
         // SAFETY: the three Value words and both copies cover exactly
@@ -1920,10 +1951,7 @@ impl Heap {
             TEXT_RECORD_SIZE
                 .checked_add(len)
                 .and_then(|n| n.checked_add(1))
-                .ok_or(InterpreterError::AllocationTooLarge {
-                    requested: usize::MAX,
-                    max_allowed: MAX_ALLOCATION_SIZE,
-                })?
+                .ok_or_else(|| Self::err_alloc_too_large(usize::MAX))?
         };
         const _: () = assert!(TEXT_RECORD_SIZE == size_of::<[Value; 3]>());
         // SAFETY: for `len == 0`, the three Value words cover `TEXT_RECORD_SIZE`
@@ -2001,6 +2029,7 @@ impl Heap {
     ///
     /// The object must have been allocated by this heap and must not be
     /// accessed after freeing.
+    #[inline]
     pub unsafe fn free(&mut self, obj: Object) {
         let address = obj.ptr.as_ptr() as usize;
         #[cfg(feature = "heap_census")]
@@ -2026,13 +2055,21 @@ impl Heap {
     fn retire_receipts(&mut self, address: usize) {
         // Empty removal still computes a key hash. Check each independent
         // receipt table, regardless of the retiring object's reported type.
+        if !self.callables.is_empty() || !self.owned_packets.is_empty() {
+            self.retire_aux_receipts_slow(address);
+        }
+        self.revoke_projections(address);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn retire_aux_receipts_slow(&mut self, address: usize) {
         if !self.callables.is_empty() {
             self.callables.remove(&address);
         }
         if !self.owned_packets.is_empty() {
             self.owned_packets.remove(&address);
         }
-        self.revoke_projections(address);
     }
 
     /// Returns the next generation number.
@@ -2040,21 +2077,28 @@ impl Heap {
     /// When generation reaches GEN_MAX, advances the issuing heap epoch and
     /// resets to GEN_INITIAL to prevent generation counter reuse within
     /// the same epoch (ABA prevention).
+    #[inline]
     pub fn next_generation(&mut self) -> u32 {
         let result = self.generation;
-        if self.generation >= verum_common::cbgr::GEN_MAX {
-            // SAFETY: Force epoch advance before allowing generation reuse.
-            // This invalidates all references from the current epoch, preventing
-            // ABA attacks where a new allocation gets the same generation as a
-            // freed object.
-            self.advance_epoch();
-            self.generation = verum_common::cbgr::GEN_INITIAL;
+        if result >= verum_common::cbgr::GEN_MAX {
+            self.rollover_generation();
         } else {
             // SAFETY: checked addition - if wrapping_add would exceed GEN_MAX,
             // the >= check above catches it on the next call.
-            self.generation = self.generation.wrapping_add(1);
+            self.generation = result.wrapping_add(1);
         }
         result
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn rollover_generation(&mut self) {
+        // Force epoch advance before allowing generation reuse.
+        // This invalidates all references from the current epoch, preventing
+        // ABA attacks where a new allocation gets the same generation as a
+        // freed object.
+        self.advance_epoch();
+        self.generation = verum_common::cbgr::GEN_INITIAL;
     }
 
     /// Returns current statistics.

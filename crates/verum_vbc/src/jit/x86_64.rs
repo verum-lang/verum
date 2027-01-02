@@ -2368,6 +2368,12 @@ fn emit_x86_64_fast_leaf(region: &VerifiedScalarRegion, abi: X86CallingConv) -> 
             native_offset: asm.byte_pos(),
         });
 
+        if item.fused_method_noop {
+            fused_branch = None;
+            idx += 1;
+            continue;
+        }
+
         if let Some((f_idx, cc)) = fused_branch
             && f_idx == idx
         {
@@ -2978,7 +2984,13 @@ fn emit_x86_64_float_fast_leaf(region: &VerifiedScalarRegion, abi: X86CallingCon
                 native_offset: asm.byte_pos(),
             });
 
-            if let Some((f_idx, cc)) = fused_branch
+            if item.fused_method_noop {
+            fused_branch = None;
+            idx += 1;
+            continue;
+        }
+
+        if let Some((f_idx, cc)) = fused_branch
                 && f_idx == idx
             {
                 fused_branch = None;
@@ -3256,6 +3268,12 @@ fn emit_x86_64_float_fast_leaf(region: &VerifiedScalarRegion, abi: X86CallingCon
             vbc_pc: item.pc,
             native_offset: asm.byte_pos(),
         });
+
+        if item.fused_method_noop {
+            fused_branch = None;
+            idx += 1;
+            continue;
+        }
 
         if let Some((f_idx, cc)) = fused_branch
             && f_idx == idx
@@ -3797,6 +3815,12 @@ pub fn emit_region_for_abi(
                 segment = idx + 1;
             }
             cache.clear();
+            fused_branch = None;
+            idx += 1;
+            continue;
+        }
+
+        if item.fused_method_noop {
             fused_branch = None;
             idx += 1;
             continue;
@@ -6291,11 +6315,11 @@ pub fn emit_region_for_abi(
                 let spec = region.direct_methods[usize::from(dm_idx)];
                 match spec.kind {
                     DMK::MapGet { .. } => {
-                        let r0 = cache.read_int(&mut asm, RBX, receiver.0, R10);
+                        let r0 = cache.read_int(&mut asm, RBX, spec.recv_reg, R10);
                         if r0 != R10 {
                             asm.emit_mov_rr(R10, r0);
                         }
-                        let r1 = cache.read_int(&mut asm, RBX, args.start.0, R11);
+                        let r1 = cache.read_int(&mut asm, RBX, spec.arg0_reg, R11);
                         if r1 != R11 {
                             asm.emit_mov_rr(R11, r1);
                         }
@@ -6385,10 +6409,13 @@ pub fn emit_region_for_abi(
                 asm.patch_rel32(ok_patch, ok_pos);
                 asm.emit_load_i64(R11, RBP, ctx_disp);
                 asm.emit_load_i64(R10, R11, 0);
-                let returns_float = matches!(
+                let returns_float = (matches!(
                     spec.kind,
                     DMK::MaybeUnwrapOr { .. } | DMK::MaybeUnwrap { .. }
-                ) && spec.val_kind == ScalarSlotKind::Float;
+                ) || matches!(
+                    spec.fusion,
+                    super::runtime_bridge::DirectMethodFusion::MapGetUnwrapOr { .. }
+                )) && spec.val_kind == ScalarSlotKind::Float;
                 if returns_float {
                     if let Some(pfp) = cache.find_promoted_fp(dst.0) {
                         asm.emit_movq_xmm_gpr(pfp, R10);

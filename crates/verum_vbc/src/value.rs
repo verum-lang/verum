@@ -1868,6 +1868,22 @@ impl Value {
         }
     }
 
+    /// Table index of a boxed 64-bit integer (`self.is_boxed_int()` must hold).
+    #[inline(always)]
+    pub(crate) fn boxed_int_index(self) -> usize {
+        debug_assert!(self.is_boxed_int());
+        (self.0 & BOXED_INT_INDEX_MASK) as usize
+    }
+
+    /// Borrow the current thread's boxed-i64 slice once across a read-only scan
+    /// (e.g. `Map` linear probing over 63-bit hashes), avoiding per-bucket TLS
+    /// and `RefCell::borrow()` overhead. Callers must not invoke any function
+    /// that allocates new boxed integers inside `f`.
+    #[inline]
+    pub(crate) fn with_boxed_ints<R>(f: impl FnOnce(&[i64]) -> R) -> R {
+        BOXED_INTS.with(|t| f(t.borrow().as_slice()))
+    }
+
     /// Exact UInt64 register bits for fixed-width reinterpretation. A high
     /// sign bit belongs to the word. Reject boxed 128-bit values and absent
     /// entries instead of narrowing them or inventing a zero word.

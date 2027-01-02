@@ -1268,7 +1268,7 @@ fn copy_text(state: &mut InterpreterState, source: Value, limits: CopyLimits)
     -> InterpreterResult<Value>
 {
     copy_text_root(state, limits, |state, budget| text(state, source, budget))
-        .map(|(value, _)| value)
+        .map(|(value, _, _)| value)
 }
 
 // Both entrants charge exactly one root and use the same allocation journal.
@@ -1278,16 +1278,52 @@ fn copy_text_root(
     state: &mut InterpreterState,
     limits: CopyLimits,
     prepare: impl FnOnce(&InterpreterState, &mut Budget) -> InterpreterResult<(Operation, usize)>,
-) -> InterpreterResult<(Value, u64)> {
+) -> InterpreterResult<(Value, u64, Option<(*const u8, usize)>)> {
     let mut budget = Budget::new(limits);
     budget.step()?;
     let (operation, allocations) = prepare(state, &mut budget)?;
     if let Operation::Identity(value) = operation {
-        return Ok((value, 0));
+        return Ok((value, 0, None));
     }
     let bytes = (limits.max_allocation_bytes - budget.bytes) as u64;
+    // A single-allocation inline Text copy cannot partially allocate or fail
+    // during retain/commit, so it needs no multi-entry rollback journal.
+    if let Operation::Text {
+        source,
+        len,
+        inline: true,
+        ..
+    } = operation
+    {
+        let slice = if len == 0 {
+            &[][..]
+        } else {
+            // SAFETY: `prepare` proved the live initialized source prefix of
+            // `len` bytes, and no callback can retire it before copy.
+            unsafe { std::slice::from_raw_parts(source, len) }
+        };
+        let object = state.heap.alloc_text_copy(slice).map_err(allocation_error)?;
+        state.record_allocation();
+        // SAFETY: `alloc_text_copy` places `len` copied bytes immediately at
+        // `data_ptr() + TEXT_RECORD_SIZE` inside the fresh `TEXT_INLINE` object.
+        let inline_slice = if len == 0 {
+            (std::ptr::null(), 0)
+        } else {
+            (
+                unsafe { object.data_ptr().add(heap::TEXT_RECORD_SIZE) as *const u8 },
+                len,
+            )
+        };
+        return Ok((
+            Value::from_ptr(object.as_ptr().cast::<u8>()),
+            bytes,
+            Some(inline_slice),
+        ));
+    }
     transact(state, allocations, |transaction, state| {
-        transaction.prepare(state, &operation).map(|output| (output.value, bytes))
+        transaction
+            .prepare(state, &operation)
+            .map(|output| (output.value, bytes, None))
     })
 }
 
@@ -1298,7 +1334,7 @@ pub(crate) fn try_runtime_clone_text(
     state: &mut InterpreterState,
     source: Value,
     pc: u32,
-) -> Option<InterpreterResult<(Value, u64)>> {
+) -> Option<InterpreterResult<(Value, u64, Option<(*const u8, usize)>)>> {
     if state.grad_recording || state.cbgr_diagnostics.is_some() {
         return None;
     }

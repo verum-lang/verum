@@ -393,6 +393,7 @@ fn direct_map_result_allocation_precedes_key_retirement_and_replacement() {
                     maybe_tid: TypeId::MAYBE,
                 }
             },
+            fusion: crate::jit::runtime_bridge::DirectMethodFusion::Single,
             val_kind: ScalarSlotKind::Int,
             recv_reg: 0,
             arg0_reg: 1,

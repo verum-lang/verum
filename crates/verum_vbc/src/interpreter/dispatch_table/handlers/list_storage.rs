@@ -917,9 +917,9 @@ pub(super) fn try_fast_drop_canonical_list_root(
         ) else {
             return Ok(None);
         };
-        let mut staged = smallvec::SmallVec::<[super::text_storage::TextStorage; 8]>::new();
+        let mut staged = smallvec::SmallVec::<[super::text_storage::TextStorage; 16]>::new();
         if matches!(cleanup, crate::drop_plan::CanonicalListCleanup::Text) {
-            if list.len > 8 {
+            if list.len > 16 {
                 let _ = staged.try_reserve(list.len.min(1024));
             }
             let mut seen_large: Option<heap::AddrSet> = None;

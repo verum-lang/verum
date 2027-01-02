@@ -11,7 +11,7 @@ use std::ptr::NonNull;
 use verum_common::{List, OrderedMap};
 
 const PAGE_BYTES: usize = 16 * 1024;
-const HINTS: usize = 32;
+const HINTS: usize = 256;
 const _: () = assert!(HINTS.is_power_of_two());
 // Pack small and medium objects into dense rounded size classes while storing
 // each slot's exact logical extent in allocator-owned `Page::slack` so a guest
@@ -227,7 +227,10 @@ impl Page {
 
     #[inline]
     fn slot_bytes(&self, slot: usize) -> usize {
-        self.class.bytes() - usize::from(self.slack[slot])
+        debug_assert!(slot < self.slack.len());
+        // SAFETY: `slack` is sized to `self.capacity()` at page creation and
+        // every caller supplies a verified `slot < self.capacity()`.
+        self.class.bytes() - usize::from(unsafe { *self.slack.as_ptr().add(slot) })
     }
 
     // A non-full page always has a free bit below its capacity, even if
@@ -340,7 +343,6 @@ impl std::ops::IndexMut<usize> for Available {
     }
 }
 
-#[derive(Default)]
 pub(super) struct Objects {
     pages: List<Page>,
     #[cfg(test)]
@@ -365,6 +367,30 @@ pub(super) struct Objects {
     // last address. Queries still verify the owner and the logical extent.
     byte_ends: OrderedMap<usize, usize>,
     count: usize,
+}
+
+impl Default for Objects {
+    fn default() -> Self {
+        Self {
+            pages: List::default(),
+            #[cfg(test)]
+            deny_next_page: false,
+            index: AddrTable::default(),
+            hints: [0u32; HINTS],
+            available: Available::default(),
+            fragment_pages: 0,
+            warmup: [0u8; MEDIUM_CLASSES],
+            fragment_warmup: [0u16; MEDIUM_CLASSES],
+            medium_pages: [0u8; MEDIUM_CLASSES],
+            standalone: AddrTable::default(),
+            #[cfg(feature = "heap_census")]
+            standalone_issues: indexmap::IndexMap::default(),
+            #[cfg(feature = "heap_census")]
+            issue_slots: 0,
+            byte_ends: OrderedMap::default(),
+            count: 0,
+        }
+    }
 }
 
 fn byte_offset(ty: TypeId) -> Option<usize> {
@@ -446,7 +472,11 @@ impl Objects {
     #[inline]
     fn remember(&mut self, number: usize, index: usize) {
         // Entries outside this compact range keep using the full directory.
-        self.hints[Self::line(number)] = u32::try_from(index + 1).unwrap_or(0);
+        let slot = &mut self.hints[Self::line(number)];
+        let encoded = u32::try_from(index + 1).unwrap_or(0);
+        if *slot != encoded {
+            *slot = encoded;
+        }
     }
 
     #[inline]
@@ -463,6 +493,11 @@ impl Objects {
                 return Some(index);
             }
         }
+        self.page_index_slow(number)
+    }
+
+    #[inline(never)]
+    fn page_index_slow(&self, number: usize) -> Option<usize> {
         self.index.get(&number).copied()
     }
 
@@ -513,6 +548,8 @@ impl Objects {
         Some(index)
     }
 
+    #[cold]
+    #[inline(never)]
     fn reserve_standalone(layout: Layout) -> Option<Vacancy> {
         let storage = Storage::new(layout)?;
         Some(Vacancy {
@@ -521,6 +558,7 @@ impl Objects {
         })
     }
 
+    #[inline]
     pub(super) fn reserve(&mut self, layout: Layout) -> Option<Vacancy> {
         // Never publish an under-aligned standalone allocation or reserve
         // a slot with alignment requirements stronger than its stride.
@@ -572,6 +610,7 @@ impl Objects {
         self.reserve_class(layout, class, size, true)
     }
 
+    #[inline]
     fn reserve_class(
         &mut self,
         layout: Layout,
@@ -692,12 +731,18 @@ impl Objects {
 
     /// SAFETY: the caller has exclusively initialized the reserved header and
     /// payload, with no intervening reserve, retirement or heap replacement.
+    #[inline]
     pub(super) unsafe fn publish(&mut self, vacancy: Vacancy) {
         match vacancy.location {
             Location::Paged { index, slot, size } => {
                 let page = &mut self.pages[index];
-                page.slack[slot] = (page.class.bytes() - usize::from(size)) as u8;
-                page.live[slot / 64] |= 1 << (slot % 64);
+                debug_assert!(slot < page.slack.len());
+                // SAFETY: `slot < page.capacity() == page.slack.len()`.
+                unsafe {
+                    *page.slack.as_mut_ptr().add(slot) =
+                        (page.class.bytes() - usize::from(size)) as u8;
+                }
+                page.live[slot >> 6] |= 1u64 << (slot & 63);
                 page.count += 1;
                 if page.count == page.capacity() {
                     self.available[page.class.index()].pop();
@@ -706,16 +751,23 @@ impl Objects {
                 self.remember(number, index);
             }
             Location::Standalone(storage) => {
-                let address = vacancy.ptr.as_ptr().addr();
-                // SAFETY: publish requires a fully initialized object.
-                if byte_offset(unsafe { vacancy.ptr.as_ref() }.type_id).is_some() {
-                    self.byte_ends
-                        .insert(address + storage.layout.size() - 1, address);
-                }
-                self.standalone.insert(address, storage);
+                // SAFETY: publish requires a fully initialized standalone object.
+                unsafe { self.publish_standalone(vacancy.ptr, storage) };
             }
         }
         self.count += 1;
+    }
+
+    #[cold]
+    #[inline(never)]
+    unsafe fn publish_standalone(&mut self, ptr: NonNull<ObjectHeader>, storage: Storage) {
+        let address = ptr.as_ptr().addr();
+        // SAFETY: publish requires a fully initialized object.
+        if byte_offset(unsafe { ptr.as_ref() }.type_id).is_some() {
+            self.byte_ends
+                .insert(address + storage.layout.size() - 1, address);
+        }
+        self.standalone.insert(address, storage);
     }
 
     pub(super) fn len(&self) -> usize {
@@ -743,15 +795,24 @@ impl Objects {
         self.exact_header(ptr.addr())
     }
 
-    // Keep the full directory probe, including hashers and register saves,
-    // off the common rejection path for interior byte addresses.
-    #[inline(never)]
+    // Keep the hash directory probes off the hot paged hint-hit and unaligned
+    // rejection paths.
+    #[inline]
     fn exact_header(&self, address: usize) -> Option<(NonNull<ObjectHeader>, usize)> {
         if let Some(index) = self.page_index(address) {
             let page = &self.pages[index];
             let slot = page.locate(address)?;
             return Some((page.pointer(slot), page.slot_bytes(slot)));
         }
+        if self.standalone.is_empty() {
+            return None;
+        }
+        self.standalone_exact_header(address)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn standalone_exact_header(&self, address: usize) -> Option<(NonNull<ObjectHeader>, usize)> {
         let storage = self.standalone.get(&address)?;
         Some((
             storage.base.cast(),
@@ -876,6 +937,7 @@ impl Objects {
     }
 
     /// SAFETY: the caller has exclusive ownership of the retiring object.
+    #[inline]
     pub(super) unsafe fn retire(&mut self, ptr: NonNull<ObjectHeader>) -> Option<usize> {
         let address = ptr.as_ptr().addr();
         if let Some(index) = self.page_index(address) {
@@ -894,8 +956,8 @@ impl Objects {
                 page.position = self.available[page.class.index()].len();
                 self.available[page.class.index()].push(index);
             }
-            page.live[slot / 64] &= !(1 << (slot % 64));
-            page.first_free_word = page.first_free_word.min(slot / 64);
+            page.live[slot >> 6] &= !(1u64 << (slot & 63));
+            page.first_free_word = page.first_free_word.min(slot >> 6);
             page.count -= 1;
             if page.count == 0
                 && (page.fragment || self.available[page.class.index()].len() > 1)
@@ -905,33 +967,42 @@ impl Objects {
             self.count -= 1;
             Some(size)
         } else {
-            let storage = self.standalone.remove(&address)?;
-            #[cfg(feature = "heap_census")]
-            self.standalone_issues.swap_remove(&address);
-            if !self.byte_ends.is_empty()
-                // SAFETY: exact standalone owner, still held by storage.
-                && byte_offset(unsafe { storage.base.cast::<ObjectHeader>().as_ref() }.type_id)
-                    .is_some()
-            {
-                self.byte_ends
-                    .remove(&(address + storage.layout.size() - 1));
-            }
-            let object = Object {
-                ptr: storage.base.cast(),
-            };
-            // SAFETY: exact standalone owner, still held by storage.
-            unsafe {
-                object.retire_tensor();
-                (*object.as_ptr()).flags |= ObjectFlags::FREED;
-            }
-            self.count -= 1;
-            Some(storage.layout.size())
+            // SAFETY: caller transferred exclusive ownership of this standalone object.
+            unsafe { self.retire_standalone(address) }
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    unsafe fn retire_standalone(&mut self, address: usize) -> Option<usize> {
+        let storage = self.standalone.remove(&address)?;
+        #[cfg(feature = "heap_census")]
+        self.standalone_issues.swap_remove(&address);
+        if !self.byte_ends.is_empty()
+            // SAFETY: exact standalone owner, still held by storage.
+            && byte_offset(unsafe { storage.base.cast::<ObjectHeader>().as_ref() }.type_id)
+                .is_some()
+        {
+            self.byte_ends
+                .remove(&(address + storage.layout.size() - 1));
+        }
+        let object = Object {
+            ptr: storage.base.cast(),
+        };
+        // SAFETY: exact standalone owner, still held by storage.
+        unsafe {
+            object.retire_tensor();
+            (*object.as_ptr()).flags |= ObjectFlags::FREED;
+        }
+        self.count -= 1;
+        Some(storage.layout.size())
     }
 
     // Retain no empty fragment pages after normal retirement, and at most one
     // empty page per dense class. Moving metadata does not move
     // the allocations. Repair the two dense indices after their swap-removes.
+    #[cold]
+    #[inline(never)]
     fn remove_empty(&mut self, index: usize) {
         let page = &self.pages[index];
         #[cfg(feature = "heap_census")]

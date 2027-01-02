@@ -477,17 +477,25 @@ fn bridge_scalar_slot(
 /// "provenance from the allocation index" answer, and the ONE fact that
 /// distinguishes the two physical layouts a `&unsafe T` can front
 /// (T0108, T0705).
+#[inline]
 pub(super) fn bridge_extent_room(
     state: &InterpreterState,
     addr: usize,
 ) -> Option<usize> {
+    if state.cbgr_bridge_extents.is_empty() {
+        return None;
+    }
     let (user, len) = bridge_extent(state, addr)?;
     Some(len - (addr - user))
 }
 
 /// Physical bounds only. A retired allocation remains present until guards
 /// have drained and the allocator can release it.
+#[inline]
 pub(super) fn bridge_extent(state: &InterpreterState, addr: usize) -> Option<(usize, usize)> {
+    if state.cbgr_bridge_extents.is_empty() {
+        return None;
+    }
     state.cbgr_bridge_extents.containing(addr)
 }
 

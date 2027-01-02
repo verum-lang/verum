@@ -2410,6 +2410,12 @@ fn emit_aarch64_fast_leaf(
             native_offset: asm.byte_pos()?,
         });
 
+        if item.fused_method_noop {
+            fused_branch = None;
+            idx += 1;
+            continue;
+        }
+
         if let Some((f_idx, b_cond)) = fused_branch
             && f_idx == idx
         {
@@ -2753,6 +2759,12 @@ fn emit_aarch64_float_fast_leaf(
             vbc_pc: item.pc,
             native_offset: asm.byte_pos()?,
         });
+
+        if item.fused_method_noop {
+            fused_branch = None;
+            idx += 1;
+            continue;
+        }
 
         if let Some((f_idx, b_cond)) = fused_branch
             && f_idx == idx
@@ -3251,6 +3263,12 @@ pub(super) fn emit_region(
                 segment = idx + 1;
             }
             cache.clear();
+            idx += 1;
+            continue;
+        }
+
+        if item.fused_method_noop {
+            fused_branch = None;
             idx += 1;
             continue;
         }
@@ -5776,11 +5794,11 @@ pub(super) fn emit_region(
                 let spec = region.direct_methods[usize::from(dm_idx)];
                 match spec.kind {
                     DMK::MapGet { .. } => {
-                        let r0 = cache.read_int(&mut asm, regs_reg, receiver.0, X10);
+                        let r0 = cache.read_int(&mut asm, regs_reg, spec.recv_reg, X10);
                         if r0 != X10 {
                             asm.emit_mov_reg(X10, r0);
                         }
-                        let r1 = cache.read_int(&mut asm, regs_reg, args.start.0, X11);
+                        let r1 = cache.read_int(&mut asm, regs_reg, spec.arg0_reg, X11);
                         if r1 != X11 {
                             asm.emit_mov_reg(X11, r1);
                         }
@@ -5865,10 +5883,13 @@ pub(super) fn emit_region(
                 asm.patch_branch(ok_br, ok_pos, &PatchKind::BCond(COND_EQ))?;
                 asm.emit_ldr_x(X11, SP, (ctx_off / 8) as u16);
                 asm.emit_ldr_x(X10, X11, 0);
-                let returns_float = matches!(
+                let returns_float = (matches!(
                     spec.kind,
                     DMK::MaybeUnwrapOr { .. } | DMK::MaybeUnwrap { .. }
-                ) && spec.val_kind == ScalarSlotKind::Float;
+                ) || matches!(
+                    spec.fusion,
+                    super::runtime_bridge::DirectMethodFusion::MapGetUnwrapOr { .. }
+                )) && spec.val_kind == ScalarSlotKind::Float;
                 if returns_float {
                     if let Some(dfw) = cache.find_promoted_float(dst.0) {
                         asm.emit_fmov_dx(dfw, X10);

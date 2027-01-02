@@ -773,12 +773,24 @@ impl Heap {
 
     /// Includes managed slots, raw field grants and exported Value arrays.
     /// The key is the owning allocation, independent of the element offset.
+    #[inline]
     pub(crate) fn has_projections(&self, owner: usize) -> bool {
-        self.projections.owners.contains_key(&owner)
-            || self.projections.exposed_value_arrays.contains_key(&owner)
+        (!self.projections.owners.is_empty() && self.projections.owners.contains_key(&owner))
+            || (!self.projections.exposed_value_arrays.is_empty()
+                && self.projections.exposed_value_arrays.contains_key(&owner))
     }
 
+    #[inline]
     pub(crate) fn revoke_projections(&mut self, owner: usize) {
+        if self.projections.owners.is_empty() && self.projections.exposed_value_arrays.is_empty() {
+            return;
+        }
+        self.revoke_projections_slow(owner);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn revoke_projections_slow(&mut self, owner: usize) {
         if !self.projections.exposed_value_arrays.is_empty() {
             self.projections.exposed_value_arrays.remove(&owner);
         }

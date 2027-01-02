@@ -84,6 +84,9 @@ fn is_int(item: &VerifiedInstruction, reg: Reg) -> bool {
 
 fn transfer(region: &VerifiedScalarRegion, item: &VerifiedInstruction, regs: &mut [Range]) {
     let read = |r: Reg| regs[usize::from(r.0)];
+    if item.fused_method_noop {
+        return;
+    }
     let (dst, fact) = match item.instr {
         I::LoadI { dst, value } => (dst, Range::exact(value)),
         I::LoadSmallI { dst, value } => (dst, Range::exact(i64::from(value))),
@@ -119,6 +122,7 @@ fn transfer(region: &VerifiedScalarRegion, item: &VerifiedInstruction, regs: &mu
             let mut defined = false;
             super::backend::instr_uses_defs(
                 item,
+                region.direct_methods.as_slice(),
                 region.register_count,
                 |_| {},
                 |r| {

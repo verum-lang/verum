@@ -119,9 +119,18 @@ pub(crate) fn validate_map_entries(
 }
 
 #[inline(always)]
-fn decode_slot_hash(word: Value, op_name: &str) -> InterpreterResult<i64> {
+fn decode_slot_hash_with_boxed(
+    word: Value,
+    boxed_ints: &[i64],
+    op_name: &str,
+) -> InterpreterResult<i64> {
     if word.is_inline_int() {
         Ok(arith_helpers::inline_int_i64(word))
+    } else if word.is_boxed_int() {
+        boxed_ints
+            .get(word.boxed_int_index())
+            .copied()
+            .ok_or_else(|| invalid(format!("{op_name} encountered non-Int slot hash word")))
     } else if word.bits() == 0 {
         Ok(0)
     } else if let Some(h) = exact_int(word) {
@@ -213,24 +222,41 @@ impl<'a> Probe<'a> {
     ) -> InterpreterResult<Option<T>> {
         let mask = self.cap - 1;
         let home = (self.target as usize) & mask;
-        for distance in self.start..self.cap {
-            let index = (home + distance) & mask;
-            // SAFETY: both constructors establish a nonzero power-of-two
-            // capacity, live backing for cap * stride, and aligned in-slot
-            // offsets. The VM stays immutably borrowed during the scan.
-            let word = unsafe {
-                self.entries
-                    .add(index * self.stride + self.hash_offset)
-                    .cast::<Value>()
-                    .read()
-            };
-            let hash = decode_slot_hash(word, self.operation)?;
-            if hash == 0 {
+        let mut distance = self.start;
+        while distance < self.cap {
+            // Borrow `BOXED_INTS` once across the read-only hash scan and drop
+            // the borrow BEFORE invoking `accept` so callbacks never contend
+            // with `RefCell` borrows.
+            let next_hit = Value::with_boxed_ints(|boxed| -> InterpreterResult<Option<(usize, usize)>> {
+                while distance < self.cap {
+                    let index = (home + distance) & mask;
+                    // SAFETY: both constructors establish a nonzero power-of-two
+                    // capacity, live backing for cap * stride, and aligned in-slot
+                    // offsets. The VM stays immutably borrowed during the scan.
+                    let word = unsafe {
+                        self.entries
+                            .add(index * self.stride + self.hash_offset)
+                            .cast::<Value>()
+                            .read()
+                    };
+                    let hash = decode_slot_hash_with_boxed(word, boxed, self.operation)?;
+                    if hash == 0 {
+                        return Ok(None);
+                    }
+                    if hash == self.target {
+                        return Ok(Some((distance, index)));
+                    }
+                    distance += 1;
+                }
+                Ok(None)
+            })?;
+            let Some((matched_distance, index)) = next_hit else {
                 break;
-            }
-            if hash == self.target && let Some(hit) = accept(distance, index)? {
+            };
+            if let Some(hit) = accept(matched_distance, index)? {
                 return Ok(Some(hit));
             }
+            distance = matched_distance + 1;
         }
         Ok(None)
     }
@@ -978,17 +1004,45 @@ pub(crate) struct MapOutcome {
     pub key_freed: bool,
 }
 
-/// The interpreter and the native bridge share this commit boundary.
-/// A decline leaves all operands live for the ordinary call. Reserve the
-/// result before invalidating any loan, writing a slot or consuming a key.
-pub(crate) fn try_direct_map_text_scalar(
+struct ResolvedDirectMap {
+    hit: Option<(*mut Value, Option<usize>)>,
+    key_owned: Option<text_storage::TextStorage>,
+}
+
+#[inline]
+fn is_scalar_payload_value(payload: Value) -> bool {
+    payload.is_int()
+        || payload.is_float()
+        || payload.is_nan_float()
+        || payload.is_bool()
+        || payload.is_unit()
+}
+
+#[inline]
+fn charge_transient_maybe(state: &mut InterpreterState, arity: u32) -> bool {
+    let admitted = state.heap.transient_variant(arity, |addr| {
+        (state.cbgr_mutable_ptrs.is_empty() || !state.cbgr_mutable_ptrs.contains(&addr))
+            && (state.cbgr_allocations.is_empty()
+                || !state.cbgr_allocations.contains(
+                    &addr.wrapping_sub(verum_common::layout::ALLOCATION_HEADER_SIZE as usize),
+                ))
+    });
+    if admitted.is_some() {
+        state.record_allocation();
+        true
+    } else {
+        false
+    }
+}
+
+#[inline]
+fn resolve_direct_map_text_scalar(
     state: &mut InterpreterState,
     map_val: Value,
     key_val: Value,
     map_tid: TypeId,
-    maybe_tid: TypeId,
     access: MapAccess,
-) -> InterpreterResult<Option<MapOutcome>> {
+) -> InterpreterResult<Option<ResolvedDirectMap>> {
     if !pre_check_direct_map_state(state) {
         return Ok(None);
     }
@@ -1034,6 +1088,26 @@ pub(crate) fn try_direct_map_text_scalar(
             None => None,
         }
     };
+    Ok(Some(ResolvedDirectMap { hit, key_owned }))
+}
+
+/// The interpreter and the native bridge share this commit boundary.
+/// A decline leaves all operands live for the ordinary call. Reserve the
+/// result before invalidating any loan, writing a slot or consuming a key.
+pub(crate) fn try_direct_map_text_scalar(
+    state: &mut InterpreterState,
+    map_val: Value,
+    key_val: Value,
+    map_tid: TypeId,
+    maybe_tid: TypeId,
+    access: MapAccess,
+) -> InterpreterResult<Option<MapOutcome>> {
+    let writable = matches!(access, MapAccess::Replace(_));
+    let Some(ResolvedDirectMap { hit, key_owned }) =
+        resolve_direct_map_text_scalar(state, map_val, key_val, map_tid, access)?
+    else {
+        return Ok(None);
+    };
 
     let result = match hit {
         Some((slot, owner)) => {
@@ -1067,6 +1141,97 @@ pub(crate) fn try_direct_map_text_scalar(
         storage.destroy_validated(state);
     }
     Ok(Some(MapOutcome { result, key_freed }))
+}
+
+/// Fused `Map.insert` + dead-result `DropTyped(Maybe<Scalar>)` (T6999).
+///
+/// Preserves exact `T7030` (`max_work >= flat_owner_work(1)`), `T7033`
+/// (pre-commit slab/OOM check via `Heap::transient_variant`), logical heap
+/// counters, CBGR projection revocation, and key retirement without
+/// materializing or freeing a throwaway `Maybe.Some` heap object.
+pub(crate) fn try_direct_map_text_scalar_insert_discard(
+    state: &mut InterpreterState,
+    map_val: Value,
+    key_val: Value,
+    new_val: Value,
+    map_tid: TypeId,
+) -> InterpreterResult<Option<bool>> {
+    if state.config.typed_copy_limits.max_work < crate::drop_plan::DropPlan::flat_owner_work(1) {
+        return Ok(None);
+    }
+    let Some(ResolvedDirectMap {
+        hit: Some((slot, owner)),
+        key_owned,
+    }) = resolve_direct_map_text_scalar(state, map_val, key_val, map_tid, MapAccess::Replace(new_val))?
+    else {
+        return Ok(None);
+    };
+    // SAFETY: `resolve_direct_map_text_scalar` verified live writable table bounds.
+    let previous = unsafe { slot.read() };
+    if !is_scalar_payload_value(previous) {
+        return Ok(None);
+    }
+    if !charge_transient_maybe(state, 1) {
+        return Ok(None);
+    }
+    if let Some(owner) = owner {
+        state.heap.revoke_projections(owner);
+    }
+    // SAFETY: writable backing was verified and transient admission never relocates slots.
+    unsafe { slot.write(new_val) };
+    let key_freed = key_owned.is_some();
+    if let Some(storage) = key_owned {
+        storage.destroy_validated(state);
+    }
+    Ok(Some(key_freed))
+}
+
+/// Fused `Map.get` + dead-`Maybe` `Maybe.unwrap_or` (T6999).
+///
+/// Projects a scalar payload (or uses `default_val` on miss) before committing
+/// `T7030` (`max_work >= flat_owner_work(arity)`), `T7033` (`transient_variant`),
+/// logical heap stats, and owned key retirement. Any refusal leaves all
+/// registers, heap state, and owned keys untouched for Tier-0 fallback.
+pub(crate) fn try_direct_map_text_scalar_get_unwrap_or<T>(
+    state: &mut InterpreterState,
+    map_val: Value,
+    key_val: Value,
+    default_val: T,
+    map_tid: TypeId,
+    project: impl FnOnce(Value) -> Option<T>,
+) -> InterpreterResult<Option<(T, bool)>> {
+    let Some(ResolvedDirectMap { hit, key_owned }) =
+        resolve_direct_map_text_scalar(state, map_val, key_val, map_tid, MapAccess::Get)?
+    else {
+        return Ok(None);
+    };
+    let (arity, projected) = match hit {
+        Some((slot, _)) => {
+            // SAFETY: `resolve_direct_map_text_scalar` verified live table bounds.
+            let previous = unsafe { slot.read() };
+            if !is_scalar_payload_value(previous) {
+                return Ok(None);
+            }
+            let Some(out) = project(previous) else {
+                return Ok(None);
+            };
+            (1u32, out)
+        }
+        None => (0u32, default_val),
+    };
+    if state.config.typed_copy_limits.max_work
+        < crate::drop_plan::DropPlan::flat_owner_work(arity as usize)
+    {
+        return Ok(None);
+    }
+    if !charge_transient_maybe(state, arity) {
+        return Ok(None);
+    }
+    let key_freed = key_owned.is_some();
+    if let Some(storage) = key_owned {
+        storage.destroy_validated(state);
+    }
+    Ok(Some((projected, key_freed)))
 }
 
 /// Project a scalar payload into the caller's representation before consuming

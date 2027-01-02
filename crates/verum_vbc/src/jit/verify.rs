@@ -264,9 +264,12 @@ pub struct VerifiedInstruction {
     /// Owning receiver register for a verified `DirectMethodKind` `CallM`
     /// (`RefLocal.src` for `MapInsert`, `CallM.receiver` for others).
     pub direct_method_recv: Option<Reg>,
-    /// Number of instructions in the atomic `DirectMethodKind` sequence (`2`
-    /// for `SetCallWitness + CallM`, `3` for `RefLocal + SetCallWitness + CallM`).
+    /// Number of instructions in the atomic `DirectMethodKind` sequence from
+    /// `resume_idx` through `call_idx` inclusive (`2`, `3`, or up to `6` when fused).
     pub direct_method_steps: u8,
+    /// True iff this instruction is an interior setup or trailing absorbed op
+    /// of a fused direct-method sequence and emits no machine code (T6999).
+    pub fused_method_noop: bool,
     /// Flow-sensitive per-register scalar slot kinds verified on entry to `pc`.
     pub in_slot_kinds: List<ScalarSlotKind>,
 }
@@ -275,6 +278,9 @@ impl VerifiedInstruction {
     /// Guards hand Tier 0 the state before committing the instruction. A fuel
     /// stop retires the branch and resumes before the target instruction.
     pub(super) fn deopt_resume_index(&self, idx: usize) -> Option<usize> {
+        if self.fused_method_noop {
+            return None;
+        }
         if !self.deopt_to_tier0 && self.direct_method_steps >= 2 {
             return Some(idx.saturating_sub(usize::from(self.direct_method_steps - 1)));
         }
@@ -327,8 +333,18 @@ impl VerifiedInstruction {
             on_resume(primary);
         }
         if !self.deopt_to_tier0 && self.direct_method_steps >= 2 {
-            // Runtime errors report at the `CallM` PC itself (`idx`).
-            on_resume(idx);
+            // Runtime errors report at the `CallM` PC itself: `idx` for single
+            // methods (`steps` 2..=3) and `MapInsertDiscard` (`steps == 3`), or
+            // `resume_idx + 1` for fused `MapGetUnwrapOr` (`steps >= 4`, whose
+            // `Map.get` precedes `Maybe.unwrap_or`). Never include `idx` for
+            // `MapGetUnwrapOr` since it never exits at `Maybe.unwrap_or` and
+            // raw `fn_live[idx]` would falsely see the dead `maybe_reg`.
+            if self.direct_method_steps >= 4 {
+                let error_idx = idx.saturating_sub(usize::from(self.direct_method_steps - 1)) + 1;
+                on_resume(error_idx);
+            } else {
+                on_resume(idx);
+            }
         }
         if !self.deopt_to_tier0
             && matches!(&self.instr, Instruction::MemExtended { sub_op, operands }
@@ -1515,6 +1531,7 @@ pub(super) fn expand_inline_leaves(region: &mut VerifiedScalarRegion) -> bool {
                 direct_method_idx: None,
                 direct_method_recv: None,
                 direct_method_steps: 0,
+                fused_method_noop: false,
                 in_slot_kinds: in_kinds,
             });
         }
@@ -1567,6 +1584,7 @@ pub(super) fn expand_inline_leaves(region: &mut VerifiedScalarRegion) -> bool {
                     direct_method_idx: None,
                     direct_method_recv: None,
                     direct_method_steps: 0,
+                    fused_method_noop: false,
                     in_slot_kinds: in_kinds,
                 });
                 if k + 1 < body_n {
@@ -1588,6 +1606,7 @@ pub(super) fn expand_inline_leaves(region: &mut VerifiedScalarRegion) -> bool {
                         direct_method_idx: None,
                         direct_method_recv: None,
                         direct_method_steps: 0,
+                        fused_method_noop: false,
                         in_slot_kinds: post_ret_kinds,
                     });
                 }
@@ -1608,6 +1627,7 @@ pub(super) fn expand_inline_leaves(region: &mut VerifiedScalarRegion) -> bool {
                     direct_method_idx: None,
                     direct_method_recv: None,
                     direct_method_steps: 0,
+                    fused_method_noop: false,
                     in_slot_kinds: in_kinds,
                 });
             }
@@ -2505,6 +2525,7 @@ pub(super) fn verify_bound_region(
             direct_method_idx: None,
             direct_method_recv: None,
             direct_method_steps: 0,
+            fused_method_noop: false,
             in_slot_kinds: List::new(),
         });
     }
@@ -4787,7 +4808,78 @@ use sites::{Sites, Step};
 struct OsrDirectMethodSite {
     resume_idx: usize,
     call_idx: usize,
+    end_idx: usize,
     entry: super::runtime_bridge::DirectMethodEntry,
+}
+
+#[derive(Clone, Copy)]
+enum FusedDefaultSource {
+    Const(i64),
+    Reg(u16),
+}
+
+fn eval_fused_default_setup(
+    decoded: &[(u32, u32, Instruction)],
+    is_cfg_target: &[bool],
+    start: usize,
+    end: usize,
+    val_kind: ScalarSlotKind,
+    map_reg: Reg,
+    key_reg: Reg,
+    maybe_dst: Reg,
+    unwrap_arg: Reg,
+    unwrap_dst: Reg,
+    fn_live_after: Option<&RegisterSet>,
+    reg_limit: u16,
+) -> Option<FusedDefaultSource> {
+    if end < start || end - start > 2 {
+        return None;
+    }
+    let mut tracked: smallvec::SmallVec<[(u16, FusedDefaultSource); 2]> = smallvec::SmallVec::new();
+    let resolve = |tracked: &[(u16, FusedDefaultSource)], r: u16| -> Option<FusedDefaultSource> {
+        if let Some((_, src)) = tracked.iter().rev().find(|&&(dst, _)| dst == r) {
+            return Some(*src);
+        }
+        if r == maybe_dst.0 || r >= reg_limit {
+            return None;
+        }
+        Some(FusedDefaultSource::Reg(r))
+    };
+    for j in start..end {
+        if is_cfg_target[j] {
+            return None;
+        }
+        let (d, src) = match decoded[j].2 {
+            Instruction::LoadI { dst, value } if val_kind == ScalarSlotKind::Int => {
+                (dst, FusedDefaultSource::Const(value))
+            }
+            Instruction::LoadSmallI { dst, value } if val_kind == ScalarSlotKind::Int => {
+                (dst, FusedDefaultSource::Const(i64::from(value)))
+            }
+            Instruction::LoadF { dst, value } if val_kind == ScalarSlotKind::Float => {
+                (dst, FusedDefaultSource::Const(value.to_bits() as i64))
+            }
+            Instruction::LoadTrue { dst } if val_kind == ScalarSlotKind::Bool => {
+                (dst, FusedDefaultSource::Const(1))
+            }
+            Instruction::LoadFalse { dst } if val_kind == ScalarSlotKind::Bool => {
+                (dst, FusedDefaultSource::Const(0))
+            }
+            Instruction::LoadUnit { dst } if val_kind == ScalarSlotKind::Unit => {
+                (dst, FusedDefaultSource::Const(crate::value::Value::unit().to_bits() as i64))
+            }
+            Instruction::Mov { dst, src } => (dst, resolve(&tracked, src.0)?),
+            _ => return None,
+        };
+        if d == map_reg || d == key_reg || d == maybe_dst || d.0 >= reg_limit {
+            return None;
+        }
+        if d != unwrap_dst && fn_live_after.is_none_or(|live| live.contains(usize::from(d.0))) {
+            return None;
+        }
+        tracked.push((d.0, src));
+    }
+    resolve(&tracked, unwrap_arg.0)
 }
 
 fn classify_osr_direct_method(
@@ -4798,6 +4890,7 @@ fn classify_osr_direct_method(
     reg_limit: u16,
     idx: usize,
 ) -> Option<OsrDirectMethodSite> {
+    use super::runtime_bridge::DirectMethodFusion;
     use crate::interpreter::dispatch_table::conventions::Receiver;
     use crate::interpreter::dispatch_table::handlers::map_probe::{
         self, DirectMethodKind,
@@ -4836,7 +4929,7 @@ fn classify_osr_direct_method(
     let kind = map_probe::classify_direct_method(module, target);
     let shape = Receiver::classify(module, func);
     match (kind, shape) {
-        (DirectMethodKind::MapGet { .. }, Receiver::Shared) => {
+        (DirectMethodKind::MapGet { map_tid, maybe_tid }, Receiver::Shared) => {
             if args.count != 1 {
                 return None;
             }
@@ -4846,11 +4939,100 @@ fn classify_osr_direct_method(
                 return None;
             };
             let val_kind = scalar_type_id_to_slot_kind(*val_tid)?;
+            // Fuse straight-line `Map.get + [0..=2 pure scalar default ops] + SetCallWitness + Maybe.unwrap_or`
+            // whenever the intermediate `Maybe` dies immediately after `unwrap_or` and the
+            // selected `Maybe.unwrap_or` body independently passes `T7027`/`T7032`.
+            for gap in 0..=2usize {
+                let witness_idx = idx + 1 + gap;
+                let unwrap_idx = witness_idx + 1;
+                if unwrap_idx >= decoded.len()
+                    || is_cfg_target[witness_idx]
+                    || is_cfg_target[unwrap_idx]
+                {
+                    break;
+                }
+                let Instruction::CallM {
+                    dst: unwrap_dst,
+                    receiver: unwrap_recv,
+                    args: unwrap_args,
+                    ..
+                } = &decoded[unwrap_idx].2
+                else {
+                    continue;
+                };
+                if *unwrap_recv != *dst || unwrap_args.count != 1 {
+                    continue;
+                }
+                let Some(unwrap_site) = classify_osr_direct_method(
+                    module,
+                    decoded,
+                    is_cfg_target,
+                    fn_live,
+                    reg_limit,
+                    unwrap_idx,
+                ) else {
+                    continue;
+                };
+                if unwrap_site.entry.kind
+                    != (DirectMethodKind::MaybeUnwrapOr { maybe_tid })
+                    || unwrap_site.entry.val_kind != val_kind
+                {
+                    continue;
+                }
+                let live_after = fn_live.get(unwrap_idx + 1);
+                if *unwrap_dst != *dst
+                    && live_after.is_none_or(|live| live.contains(usize::from(dst.0)))
+                {
+                    continue;
+                }
+                let Some(default_src) = eval_fused_default_setup(
+                    decoded,
+                    is_cfg_target,
+                    idx + 1,
+                    witness_idx,
+                    val_kind,
+                    *receiver,
+                    args.start,
+                    *dst,
+                    unwrap_args.start,
+                    *unwrap_dst,
+                    live_after,
+                    reg_limit,
+                ) else {
+                    continue;
+                };
+                let (default_const, default_reg) = match default_src {
+                    FusedDefaultSource::Const(c) => (Some(c), 0),
+                    FusedDefaultSource::Reg(r) => (None, r),
+                };
+                let step_count = u8::try_from(unwrap_idx - (idx - 1) + 1).ok()?;
+                return Some(OsrDirectMethodSite {
+                    resume_idx: idx - 1,
+                    call_idx: unwrap_idx,
+                    end_idx: unwrap_idx,
+                    entry: super::runtime_bridge::DirectMethodEntry {
+                        kind: DirectMethodKind::MapGet { map_tid, maybe_tid },
+                        fusion: DirectMethodFusion::MapGetUnwrapOr {
+                            default_const,
+                            default_reg,
+                            maybe_reg: dst.0,
+                        },
+                        val_kind,
+                        recv_reg: receiver.0,
+                        arg0_reg: args.start.0,
+                        resume_pc: decoded[idx - 1].0,
+                        call_pc: *call_pc,
+                        step_count,
+                    },
+                });
+            }
             Some(OsrDirectMethodSite {
                 resume_idx: idx - 1,
                 call_idx: idx,
+                end_idx: idx,
                 entry: super::runtime_bridge::DirectMethodEntry {
                     kind,
+                    fusion: DirectMethodFusion::Single,
                     val_kind,
                     recv_reg: receiver.0,
                     arg0_reg: args.start.0,
@@ -4860,7 +5042,7 @@ fn classify_osr_direct_method(
                 },
             })
         }
-        (DirectMethodKind::MapInsert { .. }, Receiver::Mutable) => {
+        (DirectMethodKind::MapInsert { maybe_tid, .. }, Receiver::Mutable) => {
             if args.count != 2 || idx < 2 || is_cfg_target[idx - 1] {
                 return None;
             }
@@ -4886,11 +5068,30 @@ fn classify_osr_direct_method(
                 return None;
             };
             let val_kind = scalar_type_id_to_slot_kind(*val_tid)?;
+            let (end_idx, fusion) = if idx + 1 < decoded.len()
+                && !is_cfg_target[idx + 1]
+                && let Instruction::DropTyped {
+                    src: drop_src,
+                    type_ref: drop_ty,
+                } = &decoded[idx + 1].2
+                && *drop_src == *dst
+                && super::backend::is_maybe_scalar_drop_type(module, drop_ty)
+                    .is_some_and(|dt| dt == maybe_tid || dt == TypeId::MAYBE)
+            {
+                (
+                    idx + 1,
+                    DirectMethodFusion::MapInsertDiscard { dst_reg: dst.0 },
+                )
+            } else {
+                (idx, DirectMethodFusion::Single)
+            };
             Some(OsrDirectMethodSite {
                 resume_idx: idx - 2,
                 call_idx: idx,
+                end_idx,
                 entry: super::runtime_bridge::DirectMethodEntry {
                     kind,
+                    fusion,
                     val_kind,
                     recv_reg: map_reg.0,
                     arg0_reg: args.start.0,
@@ -4911,8 +5112,10 @@ fn classify_osr_direct_method(
             Some(OsrDirectMethodSite {
                 resume_idx: idx - 1,
                 call_idx: idx,
+                end_idx: idx,
                 entry: super::runtime_bridge::DirectMethodEntry {
                     kind,
+                    fusion: DirectMethodFusion::Single,
                     val_kind,
                     recv_reg: receiver.0,
                     arg0_reg: args.start.0,
@@ -4933,8 +5136,10 @@ fn classify_osr_direct_method(
             Some(OsrDirectMethodSite {
                 resume_idx: idx - 1,
                 call_idx: idx,
+                end_idx: idx,
                 entry: super::runtime_bridge::DirectMethodEntry {
                     kind,
+                    fusion: DirectMethodFusion::Single,
                     val_kind,
                     recv_reg: receiver.0,
                     arg0_reg: 0,
@@ -5119,14 +5324,16 @@ fn verify_loop_regions(
             {
                 sites.record_borrow(idx, r_val);
             }
-            if let Some(site) = classify_osr_direct_method(
-                module,
-                &decoded,
-                &is_cfg_target,
-                &live,
-                reg_limit,
-                idx,
-            ) {
+            if sites.at(idx) == Step::Plain
+                && let Some(site) = classify_osr_direct_method(
+                    module,
+                    &decoded,
+                    &is_cfg_target,
+                    &live,
+                    reg_limit,
+                    idx,
+                )
+            {
                 sites.record_method(site);
             }
         }
@@ -5168,7 +5375,14 @@ fn verify_loop_regions(
                 }
                 let by_value_direct = sites.call(idx).is_some_and(|s| {
                     use crate::interpreter::dispatch_table::handlers::map_probe::DirectMethodKind;
-                    matches!(s.entry.kind, DirectMethodKind::MaybeUnwrapOr { .. } | DirectMethodKind::MaybeUnwrap { .. })
+                    matches!(
+                        s.entry.kind,
+                        DirectMethodKind::MaybeUnwrapOr { .. }
+                            | DirectMethodKind::MaybeUnwrap { .. }
+                    ) || matches!(
+                        s.entry.fusion,
+                        super::runtime_bridge::DirectMethodFusion::MapGetUnwrapOr { .. }
+                    )
                 });
                 if by_value_direct {
                     continue;
@@ -5743,16 +5957,13 @@ fn verify_loop_regions(
                 {
                     full_idx >= start_idx + 2
                 }
-                Instruction::RefLocal { .. }
-                | Instruction::SetCallWitness { .. }
-                | Instruction::CallM { .. }
-                    if !allow_returns
-                        && !joining
-                        && !closed_concat
-                        && sites.at(full_idx).is_method() =>
+                _ if !allow_returns
+                    && !joining
+                    && !closed_concat
+                    && sites.at(full_idx).is_method() =>
                 {
                     sites.method(full_idx).is_some_and(|site| {
-                        site.resume_idx >= start_idx && site.call_idx <= end_idx
+                        site.resume_idx >= start_idx && site.end_idx <= end_idx
                     })
                 }
                 _ if !is_osr_op_allowed(instr) => false,
@@ -6006,8 +6217,18 @@ fn verify_loop_regions(
             let (pc, next_pc, ref instr) = decoded[full_idx];
             active_rows += 1;
             loop_has_runtime_ops |= needs_runtime(instr, rel);
-            if let Some(d) = osr_instr_def(instr) {
-                written_mask[usize::from(d.0)] = true;
+            if !matches!(sites.at(full_idx), Step::FusedSetup(_) | Step::FusedTail(_)) {
+                if let Some(d) = osr_instr_def(instr) {
+                    written_mask[usize::from(d.0)] = true;
+                }
+                if let Some(site) = sites.call(full_idx)
+                    && let super::runtime_bridge::DirectMethodFusion::MapGetUnwrapOr {
+                        maybe_reg,
+                        ..
+                    } = site.entry.fusion
+                {
+                    written_mask[usize::from(maybe_reg)] = true;
+                }
             }
             if branch_target(instr, next_pc).is_some() {
                 let Some(target_full) = full_targets[full_idx].map(FullIndex::get) else {
@@ -6085,6 +6306,13 @@ fn verify_loop_regions(
             uses.push(0, r);
             while let Some((rel, reg)) = uses.pop() {
                 let instr = &decoded[start_idx + rel].2;
+                if matches!(
+                    sites.at(start_idx + rel),
+                    Step::FusedSetup(_) | Step::FusedTail(_)
+                ) {
+                    uses.follow(rel, reg);
+                    continue;
+                }
                 let mut req: Option<OsrEntryKind> = None;
                 match instr {
                     Instruction::BinaryI { a, b, .. }
@@ -6381,15 +6609,28 @@ fn verify_loop_regions(
                         receiver, args, ..
                     } if matches!(sites.at(start_idx + rel), Step::Call(_)) => {
                         if let Some(site) = sites.call(start_idx + rel) {
+                            use super::runtime_bridge::DirectMethodFusion;
                             use crate::interpreter::dispatch_table::handlers::map_probe::DirectMethodKind as DMK;
                             match site.entry.kind {
                                 DMK::MapGet { .. } => {
-                                    if (usize::from(receiver.0) == reg
-                                        || usize::from(args.start.0) == reg)
+                                    if (usize::from(site.entry.recv_reg) == reg
+                                        || usize::from(site.entry.arg0_reg) == reg)
                                         && !osr_merge_entry_kind(
                                             &mut entry_kinds[r],
                                             OsrEntryKind::TaggedValue,
                                         )
+                                    {
+                                        continue 'interval;
+                                    }
+                                    if let DirectMethodFusion::MapGetUnwrapOr {
+                                        default_const: None,
+                                        default_reg,
+                                        ..
+                                    } = site.entry.fusion
+                                        && usize::from(default_reg) == reg
+                                        && let Some(vk) =
+                                            slot_kind_to_osr_entry_kind(site.entry.val_kind)
+                                        && !osr_merge_entry_kind(&mut entry_kinds[r], vk)
                                     {
                                         continue 'interval;
                                     }
@@ -6452,7 +6693,14 @@ fn verify_loop_regions(
                     continue 'interval;
                 }
                 let def = osr_instr_def(instr).map(|d| usize::from(d.0));
-                if def != Some(reg) {
+                let fused_maybe_def = sites.call(start_idx + rel).and_then(|s| match s.entry.fusion
+                {
+                    super::runtime_bridge::DirectMethodFusion::MapGetUnwrapOr {
+                        maybe_reg, ..
+                    } => Some(usize::from(maybe_reg)),
+                    _ => None,
+                });
+                if def != Some(reg) && fused_maybe_def != Some(reg) {
                     uses.follow(rel, reg);
                 }
             }
@@ -6486,7 +6734,11 @@ fn verify_loop_regions(
                 debug_assert!(!loop_deopt[rel]);
                 cur.copy_from_slice(fwd.row(rel));
                 let instr = &decoded[start_idx + rel].2;
-                match instr {
+                if !matches!(
+                    sites.at(start_idx + rel),
+                    Step::FusedSetup(_) | Step::FusedTail(_)
+                ) {
+                    match instr {
                     Instruction::LoadI { dst, .. }
                     | Instruction::LoadSmallI { dst, .. }
                     | Instruction::BinaryI { dst, .. }
@@ -6536,16 +6788,34 @@ fn verify_loop_regions(
                         if matches!(sites.at(start_idx + rel), Step::Call(_)) =>
                     {
                         if let Some(site) = sites.call(start_idx + rel) {
+                            use super::runtime_bridge::DirectMethodFusion;
                             use crate::interpreter::dispatch_table::handlers::map_probe::DirectMethodKind as DMK;
-                            cur[usize::from(dst.0)] = match site.entry.kind {
-                                DMK::MapGet { .. } | DMK::MapInsert { .. } => {
-                                    Some(OsrEntryKind::TaggedValue)
+                            match (site.entry.kind, site.entry.fusion) {
+                                (
+                                    DMK::MapGet { .. },
+                                    DirectMethodFusion::MapGetUnwrapOr { maybe_reg, .. },
+                                ) => {
+                                    cur[usize::from(maybe_reg)] = Some(OsrEntryKind::Unit);
+                                    cur[usize::from(dst.0)] =
+                                        slot_kind_to_osr_entry_kind(site.entry.val_kind);
                                 }
-                                DMK::MaybeUnwrapOr { .. } | DMK::MaybeUnwrap { .. } => {
-                                    slot_kind_to_osr_entry_kind(site.entry.val_kind)
+                                (
+                                    DMK::MapInsert { .. },
+                                    DirectMethodFusion::MapInsertDiscard { .. },
+                                ) => {
+                                    cur[usize::from(dst.0)] = Some(OsrEntryKind::Unit);
                                 }
-                                DMK::None | DMK::ListJoin => None,
-                            };
+                                (DMK::MapGet { .. } | DMK::MapInsert { .. }, _) => {
+                                    cur[usize::from(dst.0)] = Some(OsrEntryKind::TaggedValue);
+                                }
+                                (DMK::MaybeUnwrapOr { .. } | DMK::MaybeUnwrap { .. }, _) => {
+                                    cur[usize::from(dst.0)] =
+                                        slot_kind_to_osr_entry_kind(site.entry.val_kind);
+                                }
+                                (DMK::None | DMK::ListJoin, _) => {
+                                    cur[usize::from(dst.0)] = None;
+                                }
+                            }
                         }
                     }
                     Instruction::GetF {
@@ -6742,6 +7012,7 @@ fn verify_loop_regions(
                         }
                     }
                     _ => {}
+                }
                 }
                 for &s in graph.successors(rel).iter().flatten() {
                     // Cold barriers have no transfer or native successors.
@@ -7162,6 +7433,11 @@ fn verify_loop_regions(
             } else {
                 (None, None, 0)
             };
+            let fused_method_noop = !is_deopt
+                && matches!(
+                    sites.at(full_idx),
+                    Step::FusedSetup(_) | Step::FusedTail(_)
+                );
             region_pc_to_index.insert(pc, rel);
             region_instrs.push(VerifiedInstruction {
                 pc,
@@ -7178,6 +7454,7 @@ fn verify_loop_regions(
                 direct_method_idx,
                 direct_method_recv,
                 direct_method_steps,
+                fused_method_noop,
                 in_slot_kinds: List::new(),
             });
         }
@@ -7215,6 +7492,7 @@ fn verify_loop_regions(
                 direct_method_idx: None,
                 direct_method_recv: None,
                 direct_method_steps: 0,
+                fused_method_noop: false,
                 in_slot_kinds: List::new(),
             });
         }
@@ -7266,7 +7544,10 @@ fn verify_loop_regions(
                 st[usize::from(r.0)] == exp
             };
             let not_view = |r: Reg| !pinned_views.contains(&r.0);
-            let step_ok = match &item.instr {
+            let step_ok = if item.fused_method_noop {
+                true
+            } else {
+                match &item.instr {
                 Instruction::Nop => true,
                 Instruction::DropTyped { src, type_ref } => {
                     let r = usize::from(src.0);
@@ -7346,12 +7627,43 @@ fn verify_loop_regions(
                 } if !allow_returns && item.direct_method_idx.is_some() => {
                     let dm_idx = usize::from(item.direct_method_idx.expect("direct_method_idx"));
                     let spec = region_direct_methods[dm_idx];
+                    use super::runtime_bridge::DirectMethodFusion;
                     use crate::interpreter::dispatch_table::handlers::map_probe::DirectMethodKind as DMK;
                     if !not_view(*dst) {
                         false
                     } else {
-                        match spec.kind {
-                            DMK::MapGet { .. } => {
+                        match (spec.kind, spec.fusion) {
+                            (
+                                DMK::MapGet { .. },
+                                DirectMethodFusion::MapGetUnwrapOr {
+                                    default_const,
+                                    default_reg,
+                                    maybe_reg,
+                                },
+                            ) => {
+                                let default_ok = default_const.is_some()
+                                    || req_read(&out, Reg(default_reg), spec.val_kind);
+                                if not_view(Reg(maybe_reg))
+                                    && req_read(
+                                        &out,
+                                        Reg(spec.recv_reg),
+                                        ScalarSlotKind::TaggedValue,
+                                    )
+                                    && req_read(
+                                        &out,
+                                        Reg(spec.arg0_reg),
+                                        ScalarSlotKind::TaggedValue,
+                                    )
+                                    && default_ok
+                                {
+                                    out[usize::from(maybe_reg)] = ScalarSlotKind::Unit;
+                                    out[usize::from(dst.0)] = spec.val_kind;
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            (DMK::MapGet { .. }, _) => {
                                 if args.count == 1
                                     && req_read(&out, *receiver, ScalarSlotKind::TaggedValue)
                                     && req_read(&out, args.start, ScalarSlotKind::TaggedValue)
@@ -7362,7 +7674,7 @@ fn verify_loop_regions(
                                     false
                                 }
                             }
-                            DMK::MapInsert { .. } => {
+                            (DMK::MapInsert { .. }, fusion) => {
                                 let map_reg = Reg(spec.recv_reg);
                                 if args.count == 2
                                     && req_read(&out, map_reg, ScalarSlotKind::TaggedValue)
@@ -7373,13 +7685,18 @@ fn verify_loop_regions(
                                         spec.val_kind,
                                     )
                                 {
-                                    out[usize::from(dst.0)] = ScalarSlotKind::TaggedValue;
+                                    out[usize::from(dst.0)] = match fusion {
+                                        DirectMethodFusion::MapInsertDiscard { .. } => {
+                                            ScalarSlotKind::Unit
+                                        }
+                                        _ => ScalarSlotKind::TaggedValue,
+                                    };
                                     true
                                 } else {
                                     false
                                 }
                             }
-                            DMK::MaybeUnwrapOr { .. } => {
+                            (DMK::MaybeUnwrapOr { .. }, _) => {
                                 if args.count == 1
                                     && req_read(&out, *receiver, ScalarSlotKind::TaggedValue)
                                     && req_read(&out, args.start, spec.val_kind)
@@ -7390,7 +7707,7 @@ fn verify_loop_regions(
                                     false
                                 }
                             }
-                            DMK::MaybeUnwrap { .. } => {
+                            (DMK::MaybeUnwrap { .. }, _) => {
                                 if args.count == 0
                                     && req_read(&out, *receiver, ScalarSlotKind::TaggedValue)
                                 {
@@ -7400,7 +7717,7 @@ fn verify_loop_regions(
                                     false
                                 }
                             }
-                            DMK::None | DMK::ListJoin => false,
+                            (DMK::None | DMK::ListJoin, _) => false,
                         }
                     }
                 }
@@ -8135,6 +8452,7 @@ fn verify_loop_regions(
                         && req_read(&out, *b, ScalarSlotKind::Int)
                 }
                 _ => false,
+                }
             };
             if !step_ok {
                 trace_scan!(stage("scan_dataflow", Some(item.pc)));
@@ -8142,8 +8460,18 @@ fn verify_loop_regions(
                 break;
             }
             let mut surviving = inherited[idx];
-            if let Some(dst) = osr_instr_def(&item.instr) {
-                surviving.remove(usize::from(dst.0));
+            if !item.fused_method_noop {
+                if let Some(dst) = osr_instr_def(&item.instr) {
+                    surviving.remove(usize::from(dst.0));
+                }
+                if let Some(dm_idx) = item.direct_method_idx
+                    && let super::runtime_bridge::DirectMethodFusion::MapGetUnwrapOr {
+                        maybe_reg,
+                        ..
+                    } = region_direct_methods[usize::from(dm_idx)].fusion
+                {
+                    surviving.remove(usize::from(maybe_reg));
+                }
             }
             let mut prop = |succ: usize| {
                 if succ >= total_region_len {

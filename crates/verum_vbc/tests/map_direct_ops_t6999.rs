@@ -1177,6 +1177,9 @@ public fn exercise_routes_osr_unwrap_none_panics(rows: List<Text>) -> Int {{
             JitPolicy::Disabled
         };
         cfg.max_instructions = limit;
+        if limit == 0 {
+            cfg.timeout_ms = 0;
+        }
         img.instantiate(cfg).expect("instantiate VM")
     };
 
@@ -1268,6 +1271,11 @@ public fn exercise_routes_osr_unwrap_none_panics(rows: List<Text>) -> Int {{
     assert!(
         cache.live_frame_exits().returned > 0,
         "expected clean native OSR exit on routes.main"
+    );
+    assert!(
+        jit.state.heap.stats().elided_allocs >= 50,
+        "expected routes.main OSR loop to elide throwaway Maybe allocations via MapGetUnwrapOr + MapInsertDiscard, got {:?}",
+        jit.state.heap.stats()
     );
 
     // Repeated calls without VM reset must leak zero heap objects or CBGR bridge
@@ -1819,5 +1827,215 @@ public fn discard_results(table: Map<Text, Int>, key: Text, n: Int) -> Map<Text,
                 assert_eq!((poll_denied, poll_retained), (denied, retained));
             }
         }
+    }
+}
+
+#[test]
+fn osr_fused_map_get_unwrap_or_and_insert_discard_parity_and_budget_guards() {
+    use verum_vbc::Value;
+    use verum_vbc::interpreter::{InterpreterConfig, InterpreterError, InterpreterImage};
+    use verum_vbc::jit::aarch64::emit_aarch64;
+    use verum_vbc::jit::verify::verify_osr_loop_regions;
+    use verum_vbc::jit::x86_64::emit_region_for_abi;
+    use verum_vbc::jit::{JitPolicy, X86CallingConv, host_supports_native_jit};
+    use verum_vbc::serialize::serialize_interpreter_cache;
+    use verum_vbc::typed_facts::TypedExecutionFacts;
+
+    let src = [
+        DIRECT_MAP_SOURCE,
+        r#"
+public fn fused_const_and_dynamic(n: Int, fallback: Int) -> Int {
+    let mut counts: Map<Text, Int> = Map {
+        len: 0, cap: 0, entries: 0 as *mut Slot<Text, Int>, tombstones: 0,
+    };
+    let _ = counts.insert("alpha_long_key", 10);
+    let _ = counts.insert("beta_long_key", 20);
+    let mut acc = 0;
+    let mut i = 0;
+    while i < n {
+        let k1 = if i % 2 == 0 { "alpha_long_key" } else { "missing_long_key" };
+        let v1 = counts.get(k1).unwrap_or(0);
+        let v2 = counts.get("beta_long_key").unwrap_or(fallback);
+        let _ = counts.insert("alpha_long_key", v1 + 1);
+        acc = acc + v1 + v2;
+        i = i + 1;
+    }
+    counts.release_table();
+    acc
+}
+
+public fn seed_fused_map() -> Map<Text, Int> {
+    let mut counts: Map<Text, Int> = Map {
+        len: 0, cap: 0, entries: 0 as *mut Slot<Text, Int>, tombstones: 0,
+    };
+    let _ = counts.insert("hit", 7);
+    counts
+}
+
+public fn fused_budget_loop(mut counts: Map<Text, Int>, key: Text, n: Int) -> Map<Text, Int> {
+    let mut i = 0;
+    while i < n {
+        let cur = counts.get(key).unwrap_or(0);
+        let _ = counts.insert(key, cur + 1);
+        i = i + 1;
+    }
+    counts
+}
+"#,
+    ]
+    .concat();
+
+    let mut module = compile("core.collections.map", &src).expect("compile fused map test");
+    let unwrap_or_sid = module.intern_string("core.base.maybe.Maybe.unwrap_or");
+    for idx in 0..module.functions.len() {
+        if module.get_string(module.functions[idx].name)
+            == Some("core.collections.map.Maybe.unwrap_or")
+        {
+            module.functions[idx].name = unwrap_or_sid;
+        }
+        let start = module.functions[idx].bytecode_offset as usize;
+        let len = module.functions[idx].bytecode_length as usize;
+        if len == 0 {
+            continue;
+        }
+        let mut ops =
+            verum_vbc::bytecode::decode_relocatable(&module.bytecode[start..start + len])
+                .expect("decode");
+        let mut changed = false;
+        for op in &mut ops {
+            if let I::CallM { method_id, .. } = op
+                && module.get_string(verum_vbc::StringId(*method_id))
+                    == Some("core.collections.map.Maybe.unwrap_or")
+            {
+                *method_id = unwrap_or_sid.0;
+                changed = true;
+            }
+        }
+        if changed {
+            let new_off = module.bytecode.len() as u32;
+            let new_len =
+                verum_vbc::bytecode::encode_instructions_with_fixup(&ops, &mut module.bytecode)
+                    as u32;
+            module.functions[idx].bytecode_offset = new_off;
+            module.functions[idx].bytecode_length = new_len;
+            module.functions[idx].instructions = None;
+        }
+    }
+    module.typed_facts = TypedExecutionFacts::derive_for_module(&module);
+
+    let main_id = find_fn(&module, "fused_const_and_dynamic");
+    let seed_id = find_fn(&module, "seed_fused_map");
+    let budget_id = find_fn(&module, "fused_budget_loop");
+
+    // 1. Verify BOTH `MapGetUnwrapOr` (const + dynamic default) and `MapInsertDiscard`
+    //    fuse and lower cleanly across AArch64, x86_64 SysV, and x86_64 Win64.
+    let loops = verify_osr_loop_regions(&module, main_id, &module.typed_facts);
+    assert!(!loops.is_empty(), "expected native OSR loop for fused_const_and_dynamic");
+    let fused_loop = &loops[0];
+    let fused_noops = fused_loop
+        .region
+        .instructions
+        .iter()
+        .filter(|op| op.fused_method_noop)
+        .count();
+    assert!(
+        fused_noops >= 4,
+        "expected fused MapGetUnwrapOr setup ops and MapInsertDiscard trailing DropTyped to be elided, got {fused_noops}"
+    );
+    let arm = emit_aarch64(&fused_loop.region).expect("emit AArch64 fused OSR");
+    assert!(!arm.code.is_empty());
+    let sysv = emit_region_for_abi(&fused_loop.region, false, X86CallingConv::SysV);
+    assert!(!sysv.code.is_empty());
+    let win64 = emit_region_for_abi(&fused_loop.region, false, X86CallingConv::Win64);
+    assert!(!win64.code.is_empty());
+
+    if !host_supports_native_jit() {
+        return;
+    }
+
+    // 2. Live execution parity, elided Maybe allocations, and zero leaks across repeated calls.
+    let bytes = serialize_interpreter_cache(&mut module).expect("serialize VEX1");
+    let make_vm = |policy: JitPolicy| {
+        let mut image = InterpreterImage::decode_cache(&bytes).expect("load VEX1");
+        image.prepare_dispatch();
+        let mut cfg = InterpreterConfig::default();
+        cfg.jit_policy = policy;
+        cfg.max_instructions = 0;
+        cfg.timeout_ms = 0;
+        image.instantiate(cfg).expect("instantiate VM")
+    };
+    let mut t0 = make_vm(JitPolicy::Disabled);
+    let mut jit = make_vm(JitPolicy::AllowNative);
+    let args = [Value::from_i64(48), Value::from_i64(99)];
+    let expected = t0
+        .execute_function_with_args(main_id, &args)
+        .expect("tier0 fused")
+        .try_as_i64()
+        .unwrap();
+    let got = jit
+        .execute_function_with_args(main_id, &args)
+        .expect("jit fused")
+        .try_as_i64()
+        .unwrap();
+    assert_eq!(got, expected, "fused OSR must match Tier-0 exactly");
+    assert!(
+        jit.state.heap.stats().elided_allocs >= 40,
+        "expected fused MapGetUnwrapOr + MapInsertDiscard to elide throwaway Maybe heap allocs, got {:?}",
+        jit.state.heap.stats()
+    );
+    let base_objs = jit.state.heap.object_count();
+    let base_bytes = jit.state.heap.allocated();
+    for iter in 0..4 {
+        let out = jit
+            .execute_function_with_args(main_id, &args)
+            .expect("repeat jit fused")
+            .try_as_i64()
+            .unwrap();
+        assert_eq!(out, expected);
+        assert_eq!(
+            (jit.state.heap.object_count(), jit.state.heap.allocated()),
+            (base_objs, base_bytes),
+            "iter={iter}: fused OSR leaked heap storage"
+        );
+        assert_eq!(jit.state.cbgr_allocations.len(), 0);
+    }
+
+    // 3. T7030 negative control: max_work = 2 (< flat_owner_work(1) = 3) must decline
+    //    the fused hit path cleanly to Tier-0 and match Tier-0's exact error & retention.
+    let run_budget = |policy: JitPolicy, budget: usize| {
+        let mut vm = make_vm(policy);
+        let map = vm.execute_function(seed_id).expect("seed");
+        let before_objs = vm.state.heap.object_count();
+        vm.state.config.typed_copy_limits.max_work = budget;
+        let res = vm.execute_function_with_args(
+            budget_id,
+            &[
+                map,
+                Value::from_small_string("hit").unwrap(),
+                Value::from_i64(8),
+            ],
+        );
+        let denied = match res {
+            Err(InterpreterError::InvalidOperand { message })
+                if message.contains("typed destruction exceeds its runtime work budget") =>
+            {
+                true
+            }
+            Ok(v) => {
+                assert_eq!(v.to_bits(), map.to_bits());
+                false
+            }
+            other => panic!("unexpected fused budget result (budget={budget}): {other:?}"),
+        };
+        (denied, vm.state.heap.object_count() - before_objs)
+    };
+    for budget in [3usize, 2usize] {
+        let t0_res = run_budget(JitPolicy::Disabled, budget);
+        let jit_res = run_budget(JitPolicy::AllowNative, budget);
+        assert_eq!(
+            jit_res, t0_res,
+            "fused Map+Maybe budget behavior must match Tier-0 at max_work={budget}"
+        );
+        assert_eq!(t0_res.0, budget < 3);
     }
 }

@@ -388,7 +388,11 @@ pub(super) fn exact_int(value: crate::value::Value) -> verum_common::Maybe<i64> 
     non_inline_int(value)
 }
 
+#[inline]
 fn non_inline_int(value: crate::value::Value) -> verum_common::Maybe<i64> {
+    if value.is_boxed_int() {
+        return value.try_as_u64_bits().map(|bits| bits as i64);
+    }
     if !value.is_boxed_i128() {
         return value.try_as_i64();
     }

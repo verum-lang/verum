@@ -1013,6 +1013,7 @@ fn osr_window_words(osr: &VerifiedOsrLoop) -> Option<u16> {
         if !item.deopt_to_tier0 {
             backend::instr_uses_defs(
                 item,
+                region.direct_methods.as_slice(),
                 region.register_count,
                 |r| reads = reads.max(end(r)),
                 |r| writes = writes.max(end(r)),
