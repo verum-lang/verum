@@ -7180,28 +7180,40 @@ pub fn instruction_size(instr: &Instruction) -> usize {
     encode_instruction(instr, &mut buf)
 }
 
+// One inventory for inspection and relocation. Match ergonomics give the
+// visitor a shared or mutable offset as appropriate, including switch arms.
+macro_rules! control_offsets {
+    ($instruction:expr, $visit:ident) => {
+        match $instruction {
+            Instruction::Jmp { offset }
+            | Instruction::JmpIf { offset, .. }
+            | Instruction::JmpNot { offset, .. }
+            | Instruction::JmpCmp { offset, .. } => $visit(offset),
+            Instruction::TryBegin { handler_offset } => $visit(handler_offset),
+            Instruction::Guard { deopt_offset, .. } => $visit(deopt_offset),
+            Instruction::CtxProvide { body_offset, .. }
+            | Instruction::ProvideContextMethods { body_offset, .. } => $visit(body_offset),
+            Instruction::Switch { default_offset, cases, .. } => {
+                $visit(default_offset);
+                for (_, offset) in cases {
+                    $visit(offset);
+                }
+            }
+            _ => {}
+        }
+    };
+}
+
+/// Read destinations in wire order without cloning the instruction or its cases.
+pub(crate) fn visit_control_offsets(instruction: &Instruction, mut visit: impl FnMut(i32)) {
+    let mut read = |offset: &i32| visit(*offset);
+    control_offsets!(instruction, read);
+}
+
 /// Transform each relative destination in wire order, including every switch arm.
 pub(crate) fn map_control_offsets(instruction: &mut Instruction, mut map: impl FnMut(i32) -> i32) {
-    match instruction {
-        Instruction::Jmp { offset }
-        | Instruction::JmpIf { offset, .. }
-        | Instruction::JmpNot { offset, .. }
-        | Instruction::JmpCmp { offset, .. } => *offset = map(*offset),
-        Instruction::TryBegin { handler_offset } => *handler_offset = map(*handler_offset),
-        Instruction::Guard { deopt_offset, .. } => *deopt_offset = map(*deopt_offset),
-        Instruction::CtxProvide { body_offset, .. } | Instruction::ProvideContextMethods { body_offset, .. } => *body_offset = map(*body_offset),
-        Instruction::Switch {
-            default_offset,
-            cases,
-            ..
-        } => {
-            *default_offset = map(*default_offset);
-            for (_, offset) in cases {
-                *offset = map(*offset);
-            }
-        }
-        _ => {}
-    }
+    let mut rewrite = |offset: &mut i32| *offset = map(*offset);
+    control_offsets!(instruction, rewrite);
 }
 
 /// Converts BYTE-level jump offsets back to instruction-INDEX offsets —

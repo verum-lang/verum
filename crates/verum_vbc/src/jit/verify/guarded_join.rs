@@ -265,7 +265,6 @@ fn read_only(loop_: &VerifiedOsrLoop, independent: &impl Fn(&I) -> bool) -> bool
 pub(super) fn propose(
     loops: &[VerifiedOsrLoop],
     decoded: &[(u32, u32, I)],
-    indices: &Map<u32, usize>,
     allowed: impl Fn(&I) -> bool,
     independent: impl Fn(&I) -> bool,
     spans: &mut List<(usize, usize)>,
@@ -278,8 +277,12 @@ pub(super) fn propose(
         if a.region.view_params.is_empty() || a.region.view_params != b.region.view_params {
             continue;
         }
-        let start = indices[&a.entry_pc];
-        let tail = indices[&b.entry_pc];
+        let Some(start) = FullIndex::resolve(decoded, a.entry_pc.into()).map(FullIndex::get) else {
+            continue;
+        };
+        let Some(tail) = FullIndex::resolve(decoded, b.entry_pc.into()).map(FullIndex::get) else {
+            continue;
+        };
         let end = tail + (b.region.instructions.len() - b.exit_pcs.len()) - 1;
         while prior < old && spans[prior].1 < start {
             prior += 1;
@@ -292,7 +295,9 @@ pub(super) fn propose(
         {
             continue;
         }
-        let head_end = indices[&a.exit_pcs[0]];
+        let Some(head_end) = FullIndex::resolve(decoded, a.exit_pcs[0].into()).map(FullIndex::get) else {
+            continue;
+        };
         let mut cursor = head_end;
         let mut branch = None;
         while cursor < tail {
@@ -305,8 +310,8 @@ pub(super) fn propose(
             }
             if matches!(op, I::JmpIf { .. } | I::JmpNot { .. }) {
                 let Some(taken) = branch_target(op, next)
-                    .and_then(|addr| u32::try_from(addr).ok())
-                    .and_then(|pc| indices.get(&pc).copied())
+                    .and_then(|addr| FullIndex::resolve(decoded, addr))
+                    .map(FullIndex::get)
                 else {
                     continue 'pairs;
                 };

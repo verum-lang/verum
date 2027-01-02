@@ -10,7 +10,7 @@ use crate::{
     typed_facts::TypedExecutionFacts,
     types::{TypeId, TypeRef},
 };
-use verum_common::{List, Map};
+use verum_common::List;
 
 #[test]
 fn forward_kinds_reset_sparse_rows_and_only_fill_unknown_slots() {
@@ -45,19 +45,49 @@ fn full_indices_preserve_zero_boundaries_and_relocated_byte_pcs() {
     assert!(FullIndex::new(MAX_JIT_INSTRUCTIONS).is_none());
     assert!(FullIndex::new(usize::MAX).is_none());
 
-    let mut indices = Map::new();
-    assert!(FullIndex::resolve(&indices, 0).is_none());
-    indices.insert(0, 0);
-    indices.insert(32_000, last);
-    let lookup = |indices: &Map<u32, usize>, pc| FullIndex::resolve(indices, pc).map(FullIndex::get);
-    assert_eq!(lookup(&indices, 0), Some(0));
-    assert_eq!(lookup(&indices, 32_000), Some(last));
-    for invalid in [-1, 31_999, 32_001, 1_i64 << 32] {
-        assert_eq!(lookup(&indices, invalid), None);
+    let mut body = List::new();
+    assert!(FullIndex::resolve(&body, 0).is_none());
+    for i in 0..last as u32 {
+        body.push((i * 3, i * 3 + 3, I::RetV));
     }
-    // The same byte PC has a different row after portable return trimming.
-    indices.insert(32_000, last - 2);
-    assert_eq!(lookup(&indices, 32_000), Some(last - 2));
+    body.push((32_000, 32_001, I::RetV));
+    let lookup = |body: &[(u32, u32, I)], pc| FullIndex::resolve(body, pc).map(FullIndex::get);
+    assert_eq!(lookup(&body, 0), Some(0));
+    assert_eq!(lookup(&body, 32_000), Some(last));
+    for invalid in [-1, 1, 2, 31_999, 32_001, 1_i64 << 32] {
+        assert_eq!(lookup(&body, invalid), None);
+    }
+    // No stale address or row can survive removal of a portable gap.
+    body.retain(|(pc, _, _)| !matches!(*pc, 3 | 6));
+    assert_eq!(lookup(&body, 3), None);
+    assert_eq!(lookup(&body, 6), None);
+    assert_eq!(lookup(&body, 9), Some(1));
+    assert_eq!(lookup(&body, 32_000), Some(last - 2));
+}
+
+#[test]
+fn inspected_control_edges_match_relocation_order_without_mutating_switch_cases() {
+    let mut ops = [
+        I::Jmp { offset: 23 },
+        I::TryBegin { handler_offset: -12 },
+        I::Guard { reg: Reg(2), expected_type: 1, deopt_offset: -7 },
+        I::CtxProvide { ctx_type: 1, value: Reg(2), body_offset: 6 },
+        I::Switch { value: Reg(1), default_offset: 4, cases: vec![(0, -21), (7, 9)] },
+        I::RetV,
+    ];
+    let read = |ops: &[I]| {
+        let mut seen = List::new();
+        for op in ops {
+            crate::bytecode::visit_control_offsets(op, |offset| seen.push(offset));
+        }
+        seen
+    };
+    let before = read(&ops);
+    assert_eq!(before.as_slice(), &[23, -12, -7, 6, 4, -21, 9]);
+    for op in &mut ops {
+        crate::bytecode::map_control_offsets(op, |offset| offset + 1);
+    }
+    assert_eq!(read(&ops).as_slice(), &[24, -11, -6, 7, 5, -20, 10]);
 }
 
 #[test]
@@ -79,7 +109,7 @@ fn backedge_propagates_only_its_successors_across_passes() {
         (4, 5, I::Ret { value: Reg(3) }),
     ];
     let targets = [FullIndex::new(3), None, None, FullIndex::new(0), None];
-    let live = compute_function_liveness(&decoded, &Map::new(), &targets, 4);
+    let live = compute_function_liveness(&decoded, &targets, 4);
     let live: List<[bool; 4]> = live
         .iter()
         .map(|row| std::array::from_fn(|r| row.contains(r)))
@@ -338,7 +368,7 @@ fn packed_liveness_matches_boolean_fixed_point_across_word_boundaries() {
                 },
             ),
         ];
-        let live = compute_function_liveness(&body, &Map::new(), &targets, width);
+        let live = compute_function_liveness(&body, &targets, width);
         let expected = scalar_reference(&body, &succs, &[false; 7], width);
         for i in 0..body.len() {
             for r in 0..width {
@@ -390,19 +420,17 @@ fn handler_union_survives_kills_duplicates_and_late_discovery() {
         (5, 6, I::RetV),
         (6, 7, I::Ret { value: Reg(255) }),
     ];
-    let mut indices = Map::new();
-    indices.insert(0, 0);
-    indices.insert(6, 6);
-    let live = compute_function_liveness(&body, &indices, &[None; 7], 256);
+    let live = compute_function_liveness(&body, &[None; 7], 256);
     for row in &live {
         for r in 0..256 {
             assert_eq!(row.contains(r), matches!(r, 64 | 255));
         }
     }
     // An unresolvable handler keeps every slot in the window live.
-    indices.remove(&6);
+    let mut body = body;
+    body[2].2 = I::TryBegin { handler_offset: 4 };
     for width in [1, 63, 64, 65, 127, 128, 129, 255, 256] {
-        let live = compute_function_liveness(&body, &indices, &[None; 7], width);
+        let live = compute_function_liveness(&body, &[None; 7], width);
         for row in &live {
             for r in 0..256 {
                 assert_eq!(row.contains(r), r < width, "width {width} r{r}");
@@ -420,7 +448,7 @@ fn maximum_body_uses_one_bounded_register_set_per_instruction() {
     body[n - 1].2 = I::Ret { value: hi };
     let targets = List::from_elem(None, n);
     let live =
-        compute_function_liveness(&body, &Map::new(), &targets, usize::from(MAX_JIT_REGISTERS));
+        compute_function_liveness(&body, &targets, usize::from(MAX_JIT_REGISTERS));
     assert_eq!(live.len(), n);
     assert_eq!(std::mem::size_of_val(live.as_slice()), n * 32);
     for (i, row) in live.iter().enumerate() {
@@ -440,7 +468,7 @@ fn pack_keeps_every_source_word_including_the_old_destination() {
             count: 255,
         },
     )];
-    let live = compute_function_liveness(&body, &Map::new(), &[None], 256);
+    let live = compute_function_liveness(&body, &[None], 256);
     for r in 0..256 {
         assert_eq!(live[0].contains(r), r != 0);
     }
@@ -450,7 +478,7 @@ fn pack_keeps_every_source_word_including_the_old_destination() {
 fn fixed_ownership_envelopes_preserve_inputs_and_reject_incomplete_reads() {
     use crate::instruction::{MemSubOpcode, TextSubOpcode};
     let check = |op| {
-        let live = compute_function_liveness(&[(0, 1, op)], &Map::new(), &[None], 6);
+        let live = compute_function_liveness(&[(0, 1, op)], &[None], 6);
         std::array::from_fn::<_, 6, _>(|r| live[0].contains(r))
     };
     let adopt = |operands| I::TextExtended {

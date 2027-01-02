@@ -16,12 +16,10 @@ fn check(code: &[Step], handlers: &[usize], widths: &[usize], loop_masks: &[(usi
     encode_instructions_with_fixup(&ops, &mut bytes);
     let mut cursor = 0;
     let mut body = List::new();
-    let mut pcs = Map::new();
     let mut edges = List::new();
     let mut targets = List::new();
     for (i, (op, _, _, target)) in code.iter().enumerate() {
         let pc = cursor as u32;
-        pcs.insert(pc, i);
         let decoded = decode_instruction(&bytes, &mut cursor).unwrap();
         body.push((pc, cursor as u32, decoded));
         let stop = matches!(
@@ -34,7 +32,7 @@ fn check(code: &[Step], handlers: &[usize], widths: &[usize], loop_masks: &[(usi
     assert_eq!(cursor, bytes.len());
 
     for &width in widths {
-        let all = compute_function_liveness(&body, &pcs, &targets, width);
+        let all = compute_function_liveness(&body, &targets, width);
         assert_eq!(all.len(), code.len());
         let compare = |rows: &[RegisterSet], handlers: &[usize], active: &[bool]| {
             for r in 0..usize::from(MAX_JIT_REGISTERS) {
@@ -224,7 +222,7 @@ fn opaque_use_and_missing_handler_conservatively_keep_the_window() {
         &[(usize::MAX, 1)],
     );
     let body = [(0, 2, I::TryBegin { handler_offset: -3 }), (2, 3, I::RetV)];
-    let live = compute_function_liveness(&body, &Map::new(), &[None, None], 65);
+    let live = compute_function_liveness(&body, &[None, None], 65);
     assert_eq!(live.len(), 2);
     for row in live.iter() {
         for r in 0..usize::from(MAX_JIT_REGISTERS) {
@@ -366,7 +364,7 @@ fn call_inputs_cover_every_arity_without_wrapping_into_live_slots() {
         });
         assert_eq!(written, Some(dst));
         assert_eq!(seen, usize::from(count));
-        let rows = compute_function_liveness(&body, &Map::new(), &[None; 2], width);
+        let rows = compute_function_liveness(&body, &[None; 2], width);
         let graph = LoopGraph { start: 0, body: &body, targets: &[None; 2], deopt: &[false; 2] };
         let header = loop_header_liveness(&graph, &[true; 2], width);
         assert_eq!(header, rows[0]);

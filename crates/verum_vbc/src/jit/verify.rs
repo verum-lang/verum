@@ -3873,9 +3873,12 @@ impl FullIndex {
         std::num::NonZeroU16::new(u16::try_from(index + 1).ok()?).map(Self)
     }
 
-    fn resolve(indices: &Map<u32, usize>, target: i64) -> Option<Self> {
+    // Decode advances by at least one byte. Portable trimming only removes
+    // rows, so the original PCs are still strictly increasing afterwards.
+    // Neither operand bytes nor the final one-past PC can name a destination.
+    fn resolve(decoded: &[(u32, u32, Instruction)], target: i64) -> Option<Self> {
         let pc = u32::try_from(target).ok()?;
-        Self::new(*indices.get(&pc)?)
+        Self::new(decoded.binary_search_by_key(&pc, |row| row.0).ok()?)
     }
 
     fn get(self) -> usize {
@@ -3890,7 +3893,6 @@ impl FullIndex {
 /// marks its source register used so owned heap slots stay live through cleanup.
 fn compute_function_liveness(
     decoded: &[(u32, u32, Instruction)],
-    pc_to_full_idx: &Map<u32, usize>,
     full_targets: &[Option<FullIndex>],
     n_regs: usize,
 ) -> List<RegisterSet> {
@@ -3921,7 +3923,7 @@ fn compute_function_liveness(
     for (i, (_, next_pc, instr)) in decoded.iter().enumerate() {
         if let Instruction::TryBegin { handler_offset } = instr {
             let target = i64::from(*next_pc) + i64::from(*handler_offset);
-            let Some(index) = FullIndex::resolve(pc_to_full_idx, target) else {
+            let Some(index) = FullIndex::resolve(decoded, target) else {
                 return List::from_elem(all, total);
             };
             handlers.push(index);
@@ -4616,7 +4618,6 @@ mod returned;
 fn osr_chain_spans(
     loops: &[VerifiedOsrLoop],
     decoded: &[(u32, u32, Instruction)],
-    indices: &Map<u32, usize>,
     allowed: impl Fn(&Instruction) -> bool,
     address_taken: &RegisterSet,
     guarded: &mut Map<usize, guarded_join::Span>,
@@ -4639,7 +4640,9 @@ fn osr_chain_spans(
     let mut spans = List::new();
     let mut run: Option<(usize, usize, usize)> = None;
     for osr in loops {
-        let start = indices[&osr.entry_pc];
+        let Some(start) = FullIndex::resolve(decoded, osr.entry_pc.into()).map(FullIndex::get) else {
+            return List::new();
+        };
         let count = osr.region.instructions.len() - osr.exit_pcs.len();
         let end = start + count - 1;
         // A relocation can invalidate the cross-loop alias check even in
@@ -4706,7 +4709,6 @@ fn osr_chain_spans(
     guarded_join::propose(
         loops,
         decoded,
-        indices,
         allowed,
         independent,
         &mut spans,
@@ -4731,14 +4733,13 @@ fn osr_chain_spans(
             continue;
         }
         let mut valid = true;
-        crate::bytecode::map_control_offsets(&mut op.clone(), |offset| {
+        crate::bytecode::visit_control_offsets(op, |offset| {
             let target = i64::from(*next_pc) + i64::from(offset);
-            if let Some(&idx) = u32::try_from(target).ok().and_then(|pc| indices.get(&pc)) {
-                extra_targets[idx] = true;
+            if let Some(idx) = FullIndex::resolve(decoded, target) {
+                extra_targets[idx.get()] = true;
             } else {
                 valid = false;
             }
-            offset
         });
         if !valid {
             return List::new();
@@ -5026,7 +5027,6 @@ fn verify_loop_regions(
 
     // Decode the entire function linearly to validate every jump boundary.
     let mut decoded: List<(u32, u32, Instruction)> = List::new();
-    let mut pc_to_full_idx: Map<u32, usize> = Map::new();
     // A reference may reach a slot indirectly through a later Deref or a
     // call. Until the last alias can be proved dead, a direct-use analysis
     // alone cannot discard the value, even after copying the reference.
@@ -5042,7 +5042,6 @@ fn verify_loop_regions(
             return results;
         };
         let next_pc = offset as u32;
-        pc_to_full_idx.insert(pc, decoded.len());
         decoded.push((pc, next_pc, instr));
     }
     let total_instrs = decoded.len();
@@ -5059,11 +5058,11 @@ fn verify_loop_regions(
     // handlers and recovery offsets forbid interior entry as well, but
     // must not become extra normal successors in the liveness solver.
     let mut full_targets = List::from_elem(None, total_instrs);
-    for (source, (_, next_pc, instr)) in decoded.iter_mut().enumerate() {
+    for (source, (_, next_pc, instr)) in decoded.iter().enumerate() {
         let ordinary = branch_target(instr, *next_pc).is_some();
-        crate::bytecode::map_control_offsets(instr, |offset| {
+        crate::bytecode::visit_control_offsets(instr, |offset| {
             let target = i64::from(*next_pc) + i64::from(offset);
-            if let Some(idx) = FullIndex::resolve(&pc_to_full_idx, target) {
+            if let Some(idx) = FullIndex::resolve(&decoded, target) {
                 is_cfg_target[idx.get()] = true;
                 if ordinary {
                     full_targets[source] = Some(idx);
@@ -5071,7 +5070,6 @@ fn verify_loop_regions(
             } else {
                 complete_targets = false;
             }
-            offset
         });
     }
     if !complete_targets {
@@ -5087,7 +5085,6 @@ fn verify_loop_regions(
     if !allow_returns {
         let live = compute_function_liveness(
             &decoded,
-            &pc_to_full_idx,
             &full_targets,
             usize::from(desc.register_count),
         );
@@ -5421,14 +5418,10 @@ fn verify_loop_regions(
         });
         // Only a trimmed portable body has new instruction indices.
         if decoded.len() != total_instrs {
-            pc_to_full_idx.clear();
-            for (i, (pc, _, _)) in decoded.iter().enumerate() {
-                pc_to_full_idx.insert(*pc, i);
-            }
             full_targets.clear();
             for (_, next, op) in &decoded {
                 let edge = if let Some(target) = branch_target(op, *next) {
-                    let Some(to) = FullIndex::resolve(&pc_to_full_idx, target) else {
+                    let Some(to) = FullIndex::resolve(&decoded, target) else {
                         return results;
                     };
                     Some(to)
@@ -5632,7 +5625,6 @@ fn verify_loop_regions(
     let fn_live = early_fn_live.unwrap_or_else(|| {
         compute_function_liveness(
             &decoded,
-            &pc_to_full_idx,
             &full_targets,
             usize::from(desc.register_count),
         )
@@ -5656,7 +5648,7 @@ fn verify_loop_regions(
             // A single second pass over disjoint spans. Never join joined graphs.
             joining = true;
             ranges = osr_chain_spans(
-                &results, &decoded, &pc_to_full_idx, &is_osr_op_allowed, &address_taken,
+                &results, &decoded, &is_osr_op_allowed, &address_taken,
                 &mut guarded,
             ).into_iter();
             ranges.next()
@@ -5786,9 +5778,8 @@ fn verify_loop_regions(
                 },
                 Instruction::TryBegin { handler_offset } if !allow_returns => {
                     let next_pc = decoded[full_idx].1;
-                    u32::try_from(i64::from(next_pc) + i64::from(*handler_offset))
-                        .ok()
-                        .is_some_and(|hp| pc_to_full_idx.contains_key(&hp))
+                    let target = i64::from(next_pc) + i64::from(*handler_offset);
+                    FullIndex::resolve(&decoded, target).is_some()
                 }
                 Instruction::Call { func_id: callee_raw, args, .. } => {
                     let callee_id = FunctionId(*callee_raw);
@@ -5974,7 +5965,7 @@ fn verify_loop_regions(
             && !matches!(decoded[end_idx].2, Instruction::Jmp { .. });
         if end_falls_through {
             let fall_pc = decoded[end_idx].1;
-            if !pc_to_full_idx.contains_key(&fall_pc) {
+            if decoded.get(end_idx + 1).is_none_or(|row| row.0 != fall_pc) {
                 continue 'interval;
             }
             exit_pc_to_slot.insert(fall_pc, 0);
@@ -8246,10 +8237,11 @@ fn verify_loop_regions(
                 let full_resume_idx = if resume < body_len {
                     start_idx + resume
                 } else {
-                    let Some(&fi) = pc_to_full_idx.get(&exit_pcs[resume - body_len]) else {
+                    let exit = exit_pcs[resume - body_len];
+                    let Some(fi) = FullIndex::resolve(&decoded, exit.into()) else {
                         continue 'interval;
                     };
-                    fi
+                    fi.get()
                 };
                 for &wr in &written_regs {
                     let r = usize::from(wr);
