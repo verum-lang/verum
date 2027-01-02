@@ -129,6 +129,178 @@ fn decode_slot_hash(word: Value, op_name: &str) -> InterpreterResult<i64> {
     }
 }
 
+/// The same bounded walk serves hash-only probes, declared Eq, built-in
+/// keys and direct Text calls. Only a hash hit may inspect a key. Keep the
+/// distance (resumption token) distinct from the physical bucket index.
+struct Probe<'a> {
+    state: &'a InterpreterState,
+    entries: *const u8,
+    cap: usize,
+    stride: usize,
+    hash_offset: usize,
+    key_offset: usize,
+    start: usize,
+    target: i64,
+    operation: &'static str,
+}
+
+impl<'a> Probe<'a> {
+    /// Both bytecode decoders have already checked their register encoding
+    /// and the alignment and extent of every field within a slot.
+    #[inline]
+    fn from_registers(
+        state: &'a InterpreterState,
+        [entries, cap, start, target]: [crate::instruction::Reg; 4],
+        stride: usize,
+        hash_offset: usize,
+        key_offset: usize,
+        operation: &'static str,
+    ) -> InterpreterResult<Option<Self>> {
+        let int = |reg, name| {
+            exact_int(state.get_reg(reg))
+                .ok_or_else(|| invalid(format!("{operation} {name} is not Int")))
+        };
+        let cap = int(cap, "capacity")?;
+        let start = int(start, "start_probed")?;
+        let target = int(target, "target_hash")?;
+        if target <= 0 {
+            return Err(invalid(format!("{operation} target_hash must be positive")));
+        }
+        if cap < 0 {
+            return Err(invalid(format!("{operation} capacity cannot be negative")));
+        }
+        if start < 0 || start > cap {
+            return Err(invalid(format!(
+                "{operation} start_probed {start} outside 0..={cap}"
+            )));
+        }
+        if cap == 0 {
+            return Ok(None);
+        }
+        if (cap & (cap - 1)) != 0 {
+            return Err(invalid(format!(
+                "{operation} capacity {cap} must be a power of 2"
+            )));
+        }
+        let cap = usize::try_from(cap)
+            .map_err(|_| invalid(format!("{operation} table size exceeds allocation limit")))?;
+        let bytes = cap
+            .checked_mul(stride)
+            .filter(|&n| n <= verum_common::layout::MAX_ALLOCATION_SIZE as usize)
+            .ok_or_else(|| invalid(format!("{operation} table size exceeds allocation limit")))?;
+        let (entries, _) = validate_map_entries(state, state.get_reg(entries), bytes, false, operation)?;
+        Ok(Some(Self {
+            state,
+            entries,
+            cap,
+            stride,
+            hash_offset,
+            key_offset,
+            start: start as usize,
+            target,
+            operation,
+        }))
+    }
+
+    #[inline]
+    fn find<T>(
+        &self,
+        mut accept: impl FnMut(usize, usize) -> InterpreterResult<Option<T>>,
+    ) -> InterpreterResult<Option<T>> {
+        let mask = self.cap - 1;
+        let home = (self.target as usize) & mask;
+        for distance in self.start..self.cap {
+            let index = (home + distance) & mask;
+            // SAFETY: both constructors establish a nonzero power-of-two
+            // capacity, live backing for cap * stride, and aligned in-slot
+            // offsets. The VM stays immutably borrowed during the scan.
+            let word = unsafe {
+                self.entries
+                    .add(index * self.stride + self.hash_offset)
+                    .cast::<Value>()
+                    .read()
+            };
+            let hash = decode_slot_hash(word, self.operation)?;
+            if hash == 0 {
+                break;
+            }
+            if hash == self.target && let Some(hit) = accept(distance, index)? {
+                return Ok(Some(hit));
+            }
+        }
+        Ok(None)
+    }
+
+    #[inline]
+    fn distance(&self) -> InterpreterResult<Option<usize>> {
+        self.find(|distance, _| Ok(Some(distance)))
+    }
+
+    #[inline]
+    fn by_key(
+        &self,
+        matches: impl Fn(Value) -> InterpreterResult<bool>,
+    ) -> InterpreterResult<Option<(usize, Value)>> {
+        self.find(|_, index| {
+            // SAFETY: find supplies an in-bounds bucket. The checked key
+            // offset addresses a complete, aligned word in this bucket.
+            let key = unsafe {
+                self.entries
+                    .add(index * self.stride + self.key_offset)
+                    .cast::<Value>()
+                    .read()
+            };
+            Ok(matches(key)?.then_some((index, key)))
+        })
+    }
+
+    #[inline]
+    fn text(&self, query: Value, bytes: &[u8]) -> InterpreterResult<Option<(usize, Value)>> {
+        self.by_key(|key| text_key_matches(self.state, key, query, bytes))
+    }
+
+    #[inline]
+    fn key_result(&self, ty: Option<TypeId>, key: Value) -> InterpreterResult<i64> {
+        if let Some(id @ (TypeId::TEXT | TypeId::INT | TypeId::CHAR | TypeId::BOOL)) = ty {
+            let place = cbgr_helpers::resolve_receiver_place(self.state, key)?;
+            byte_span::require(place.capabilities.0, Capabilities::READ & !place.capabilities.0)?;
+            let query = place.value;
+            let hit = match id {
+                TypeId::TEXT => {
+                    let view = if query.is_small_string() {
+                        text_storage::CheckedTextBytes::Small(query.as_small_string())
+                    } else {
+                        let storage = text_storage::TextStorage::checked(self.state, query)?;
+                        text_storage::CheckedTextBytes::from_storage(self.state, storage)?
+                    };
+                    self.text(query, view.as_slice())?
+                }
+                TypeId::BOOL if query.is_bool() => {
+                    self.by_key(|key| Ok(key.to_bits() == query.to_bits()))?
+                }
+                TypeId::INT | TypeId::CHAR => {
+                    let Some(number) = exact_int(query) else {
+                        return self.deferred();
+                    };
+                    self.by_key(|key| {
+                        Ok(key.to_bits() == query.to_bits() || exact_int(key) == Some(number))
+                    })?
+                }
+                _ => return self.deferred(),
+            };
+            return Ok(hit.map_or(-1, |(index, _)| index as i64));
+        }
+        self.deferred()
+    }
+
+    /// A non-builtin key is compared by the selected Verum Eq body.
+    /// The allocation limit bounds distance well below i64::MAX - 2.
+    #[inline]
+    fn deferred(&self) -> InterpreterResult<i64> {
+        Ok(self.distance()?.map_or(-1, |n| -(n as i64) - 2))
+    }
+}
+
 /// Execute `MemSubOpcode::MapProbeHash` (0x3B, VBC 2.162):
 /// `[dst, entries, cap, start_probed, target_hash, slot_size: u8, hash_offset: u8]`.
 ///
@@ -179,74 +351,19 @@ pub(super) fn probe_hash(state: &mut InterpreterState) -> InterpreterResult<Disp
             message: "MapProbeHash register outside the current frame".into(),
         });
     }
-    let [dst, entries_reg, cap_reg, start_probed_reg, target_hash_reg] = regs;
-    let cap = exact_int(state.get_reg(cap_reg))
-        .ok_or_else(|| invalid("MapProbeHash capacity is not Int"))?;
-    let start_probed = exact_int(state.get_reg(start_probed_reg))
-        .ok_or_else(|| invalid("MapProbeHash start_probed is not Int"))?;
-    let target_hash = exact_int(state.get_reg(target_hash_reg))
-        .ok_or_else(|| invalid("MapProbeHash target_hash is not Int"))?;
-
-    if target_hash <= 0 {
-        return Err(invalid("MapProbeHash target_hash must be positive"));
-    }
-    if cap < 0 {
-        return Err(invalid("MapProbeHash capacity cannot be negative"));
-    }
-    if start_probed < 0 || start_probed > cap {
-        return Err(invalid(format!(
-            "MapProbeHash start_probed {start_probed} outside 0..={cap}"
-        )));
-    }
-    if cap == 0 {
-        state.set_reg(dst, Value::from_i64(-1));
-        return Ok(DispatchResult::Continue);
-    }
-    if (cap & (cap - 1)) != 0 {
-        return Err(invalid(format!(
-            "MapProbeHash capacity {cap} must be a power of 2"
-        )));
-    }
-    let cap_u = cap as usize;
-    let total_bytes = cap_u
-        .checked_mul(slot_size)
-        .filter(|&n| n <= verum_common::layout::MAX_ALLOCATION_SIZE as usize)
-        .ok_or_else(|| invalid("MapProbeHash table size exceeds allocation limit"))?;
-
-    let (entries_ptr, _) = validate_map_entries(
+    let [dst, entries, cap, start, target] = regs;
+    let result = match Probe::from_registers(
         state,
-        state.get_reg(entries_reg),
-        total_bytes,
-        false,
+        [entries, cap, start, target],
+        slot_size,
+        hash_offset,
+        0,
         "MapProbeHash",
-    )?;
-
-    let mask = cap_u - 1;
-    let start_idx = (target_hash as usize) & mask;
-    let mut probed = start_probed as usize;
-    while probed < cap_u {
-        let idx = (start_idx + probed) & mask;
-        // SAFETY: `idx < cap_u`, `hash_offset + 8 <= slot_size`, `entries_ptr`
-        // is `Value`-aligned, and `[addr .. addr + total_bytes]` was verified live above.
-        let word = unsafe {
-            entries_ptr
-                .add(idx * slot_size + hash_offset)
-                .cast::<Value>()
-                .read()
-        };
-        let slot_hash = decode_slot_hash(word, "MapProbeHash")?;
-        if slot_hash == 0 {
-            state.set_reg(dst, Value::from_i64(-1));
-            return Ok(DispatchResult::Continue);
-        }
-        if slot_hash == target_hash {
-            state.set_reg(dst, Value::try_from_i64(probed as i64)?);
-            return Ok(DispatchResult::Continue);
-        }
-        probed += 1;
-    }
-
-    state.set_reg(dst, Value::from_i64(-1));
+    )? {
+        Some(probe) => probe.distance()?.map_or(-1, |distance| distance as i64),
+        None => -1,
+    };
+    state.set_reg(dst, Value::try_from_i64(result)?);
     Ok(DispatchResult::Continue)
 }
 
@@ -329,170 +446,19 @@ pub(super) fn probe_key(state: &mut InterpreterState) -> InterpreterResult<Dispa
             message: "MapProbeKey register outside the current frame".into(),
         });
     }
-    let [dst, entries_reg, cap_reg, start_probed_reg, target_hash_reg, key_reg] = regs;
-    let cap = exact_int(state.get_reg(cap_reg))
-        .ok_or_else(|| invalid("MapProbeKey capacity is not Int"))?;
-    let start_probed = exact_int(state.get_reg(start_probed_reg))
-        .ok_or_else(|| invalid("MapProbeKey start_probed is not Int"))?;
-    let target_hash = exact_int(state.get_reg(target_hash_reg))
-        .ok_or_else(|| invalid("MapProbeKey target_hash is not Int"))?;
-
-    if target_hash <= 0 {
-        return Err(invalid("MapProbeKey target_hash must be positive"));
-    }
-    if cap < 0 {
-        return Err(invalid("MapProbeKey capacity cannot be negative"));
-    }
-    if start_probed < 0 || start_probed > cap {
-        return Err(invalid(format!(
-            "MapProbeKey start_probed {start_probed} outside 0..={cap}"
-        )));
-    }
-    if cap == 0 {
-        state.set_reg(dst, Value::from_i64(-1));
-        return Ok(DispatchResult::Continue);
-    }
-    if (cap & (cap - 1)) != 0 {
-        return Err(invalid(format!(
-            "MapProbeKey capacity {cap} must be a power of 2"
-        )));
-    }
-    let cap_u = cap as usize;
-    let total_bytes = cap_u
-        .checked_mul(slot_size)
-        .filter(|&n| n <= verum_common::layout::MAX_ALLOCATION_SIZE as usize)
-        .ok_or_else(|| invalid("MapProbeKey table size exceeds allocation limit"))?;
-
-    let (entries_ptr, _) = validate_map_entries(
+    let [dst, entries, cap, start, target, key] = regs;
+    let result = match Probe::from_registers(
         state,
-        state.get_reg(entries_reg),
-        total_bytes,
-        false,
+        [entries, cap, start, target],
+        slot_size,
+        hash_offset,
+        key_offset,
         "MapProbeKey",
-    )?;
-
-    let mask = cap_u - 1;
-    let start_idx = (target_hash as usize) & mask;
-    let mut probed = start_probed as usize;
-
-    match resolve_builtin_key_type(state, &key_type) {
-        Some(TypeId::TEXT) => {
-            let place = cbgr_helpers::resolve_receiver_place(state, state.get_reg(key_reg))?;
-            byte_span::require(place.capabilities.0, Capabilities::READ & !place.capabilities.0)?;
-            let query_val = place.value;
-            let query = if query_val.is_small_string() {
-                text_storage::CheckedTextBytes::Small(query_val.as_small_string())
-            } else {
-                let storage = text_storage::TextStorage::checked(state, query_val)?;
-                text_storage::CheckedTextBytes::from_storage(state, storage)?
-            };
-            let query_bytes = query.as_slice();
-            while probed < cap_u {
-                let idx = (start_idx + probed) & mask;
-                let base = unsafe { entries_ptr.add(idx * slot_size) };
-                let word = unsafe { base.add(hash_offset).cast::<Value>().read() };
-                let slot_hash = decode_slot_hash(word, "MapProbeKey")?;
-                if slot_hash == 0 {
-                    state.set_reg(dst, Value::from_i64(-1));
-                    return Ok(DispatchResult::Continue);
-                }
-                if slot_hash == target_hash {
-                    let slot_key = unsafe { base.add(key_offset).cast::<Value>().read() };
-                    if text_key_matches(state, slot_key, query_val, query_bytes)? {
-                        state.set_reg(dst, Value::try_from_i64(idx as i64)?);
-                        return Ok(DispatchResult::Continue);
-                    }
-                }
-                probed += 1;
-            }
-            state.set_reg(dst, Value::from_i64(-1));
-            return Ok(DispatchResult::Continue);
-        }
-        Some(TypeId::INT | TypeId::CHAR) => {
-            let place = cbgr_helpers::resolve_receiver_place(state, state.get_reg(key_reg))?;
-            byte_span::require(place.capabilities.0, Capabilities::READ & !place.capabilities.0)?;
-            if let Some(target_int) = exact_int(place.value) {
-                while probed < cap_u {
-                    let idx = (start_idx + probed) & mask;
-                    let base = unsafe { entries_ptr.add(idx * slot_size) };
-                    let word = unsafe { base.add(hash_offset).cast::<Value>().read() };
-                    let slot_hash = decode_slot_hash(word, "MapProbeKey")?;
-                    if slot_hash == 0 {
-                        state.set_reg(dst, Value::from_i64(-1));
-                        return Ok(DispatchResult::Continue);
-                    }
-                    if slot_hash == target_hash {
-                        let slot_key = unsafe { base.add(key_offset).cast::<Value>().read() };
-                        if slot_key.to_bits() == place.value.to_bits()
-                            || exact_int(slot_key) == Some(target_int)
-                        {
-                            state.set_reg(dst, Value::try_from_i64(idx as i64)?);
-                            return Ok(DispatchResult::Continue);
-                        }
-                    }
-                    probed += 1;
-                }
-                state.set_reg(dst, Value::from_i64(-1));
-                return Ok(DispatchResult::Continue);
-            }
-        }
-        Some(TypeId::BOOL) => {
-            let place = cbgr_helpers::resolve_receiver_place(state, state.get_reg(key_reg))?;
-            byte_span::require(place.capabilities.0, Capabilities::READ & !place.capabilities.0)?;
-            if place.value.is_bool() {
-                let target_bits = place.value.to_bits();
-                while probed < cap_u {
-                    let idx = (start_idx + probed) & mask;
-                    let base = unsafe { entries_ptr.add(idx * slot_size) };
-                    let word = unsafe { base.add(hash_offset).cast::<Value>().read() };
-                    let slot_hash = decode_slot_hash(word, "MapProbeKey")?;
-                    if slot_hash == 0 {
-                        state.set_reg(dst, Value::from_i64(-1));
-                        return Ok(DispatchResult::Continue);
-                    }
-                    if slot_hash == target_hash {
-                        let slot_key = unsafe { base.add(key_offset).cast::<Value>().read() };
-                        if slot_key.to_bits() == target_bits {
-                            state.set_reg(dst, Value::try_from_i64(idx as i64)?);
-                            return Ok(DispatchResult::Continue);
-                        }
-                    }
-                    probed += 1;
-                }
-                state.set_reg(dst, Value::from_i64(-1));
-                return Ok(DispatchResult::Continue);
-            }
-        }
-        _ => {}
-    }
-
-    // Fallback for user-defined or non-builtin `Eq` types: return `-(probed + 2)`
-    // so `core/collections/map.vr` executes the declared `slot.key.eq(key)` method.
-    while probed < cap_u {
-        let idx = (start_idx + probed) & mask;
-        let word = unsafe {
-            entries_ptr
-                .add(idx * slot_size + hash_offset)
-                .cast::<Value>()
-                .read()
-        };
-        let slot_hash = decode_slot_hash(word, "MapProbeKey")?;
-        if slot_hash == 0 {
-            state.set_reg(dst, Value::from_i64(-1));
-            return Ok(DispatchResult::Continue);
-        }
-        if slot_hash == target_hash {
-            let encoded = (probed as i64)
-                .checked_add(2)
-                .and_then(i64::checked_neg)
-                .ok_or_else(|| invalid("MapProbeKey candidate probe distance overflow"))?;
-            state.set_reg(dst, Value::try_from_i64(encoded)?);
-            return Ok(DispatchResult::Continue);
-        }
-        probed += 1;
-    }
-
-    state.set_reg(dst, Value::from_i64(-1));
+    )? {
+        Some(probe) => probe.key_result(resolve_builtin_key_type(state, &key_type), state.get_reg(key))?,
+        None => -1,
+    };
+    state.set_reg(dst, Value::try_from_i64(result)?);
     Ok(DispatchResult::Continue)
 }
 
@@ -981,27 +947,20 @@ fn probe_canonical_text_slot(
     target_hash: i64,
     query_val: Value,
     query_bytes: &[u8],
-    op_name: &str,
+    op_name: &'static str,
 ) -> InterpreterResult<Option<(usize, Value)>> {
-    let mask = cap - 1;
-    let start_idx = (target_hash as usize) & mask;
-    for probed in 0..cap {
-        let idx = (start_idx + probed) & mask;
-        // SAFETY: `entries_ptr` was validated to cover `cap * CANONICAL_SLOT_SIZE` bytes.
-        let base = unsafe { entries_ptr.add(idx * CANONICAL_SLOT_SIZE) };
-        let word = unsafe { base.add(CANONICAL_SLOT_HASH_OFF).cast::<Value>().read() };
-        let slot_hash = decode_slot_hash(word, op_name)?;
-        if slot_hash == 0 {
-            return Ok(None);
-        }
-        if slot_hash == target_hash {
-            let slot_key = unsafe { base.add(CANONICAL_SLOT_KEY_OFF).cast::<Value>().read() };
-            if text_key_matches(state, slot_key, query_val, query_bytes)? {
-                return Ok(Some((idx, slot_key)));
-            }
-        }
+    Probe {
+        state,
+        entries: entries_ptr,
+        cap,
+        stride: CANONICAL_SLOT_SIZE,
+        hash_offset: CANONICAL_SLOT_HASH_OFF,
+        key_offset: CANONICAL_SLOT_KEY_OFF,
+        start: 0,
+        target: target_hash,
+        operation: op_name,
     }
-    Ok(None)
+    .text(query_val, query_bytes)
 }
 
 /// Checked synchronous lookup for `core.collections.map.Map.get<Text, Scalar>`.
