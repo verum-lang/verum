@@ -29,7 +29,7 @@ fn check(code: &[Step], handlers: &[usize], widths: &[usize], loop_masks: &[(usi
             I::Jmp { .. } | I::Ret { .. } | I::RetV | I::Throw { .. } | I::RethrowException
         );
         edges.push([(!stop && i + 1 < code.len()).then_some(i + 1), *target]);
-        targets.push(*target);
+        targets.push(target.map(|i| FullIndex::new(i).expect("bounded oracle edge")));
     }
     assert_eq!(cursor, bytes.len());
 

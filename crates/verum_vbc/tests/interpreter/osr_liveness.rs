@@ -1,6 +1,6 @@
 //! Per-instruction liveness and register kinds at OSR boundaries.
 use super::{
-    MAX_JIT_INSTRUCTIONS, MAX_JIT_REGISTERS, ScalarSlotKind as K, compute_function_liveness,
+    FullIndex, MAX_JIT_INSTRUCTIONS, MAX_JIT_REGISTERS, ScalarSlotKind as K, compute_function_liveness,
     loop_header_liveness, verify_osr_loop_regions,
 };
 use crate::{
@@ -11,6 +11,28 @@ use crate::{
     types::{TypeId, TypeRef},
 };
 use verum_common::{List, Map};
+
+#[test]
+fn full_indices_preserve_zero_boundaries_and_relocated_byte_pcs() {
+    let last = MAX_JIT_INSTRUCTIONS - 1;
+    assert_eq!(std::mem::size_of::<Option<FullIndex>>(), 2);
+    assert!(FullIndex::new(MAX_JIT_INSTRUCTIONS).is_none());
+    assert!(FullIndex::new(usize::MAX).is_none());
+
+    let mut indices = Map::new();
+    assert!(FullIndex::resolve(&indices, 0).is_none());
+    indices.insert(0, 0);
+    indices.insert(32_000, last);
+    let lookup = |indices: &Map<u32, usize>, pc| FullIndex::resolve(indices, pc).map(FullIndex::get);
+    assert_eq!(lookup(&indices, 0), Some(0));
+    assert_eq!(lookup(&indices, 32_000), Some(last));
+    for invalid in [-1, 31_999, 32_001, 1_i64 << 32] {
+        assert_eq!(lookup(&indices, invalid), None);
+    }
+    // The same byte PC has a different row after portable return trimming.
+    indices.insert(32_000, last - 2);
+    assert_eq!(lookup(&indices, 32_000), Some(last - 2));
+}
 
 #[test]
 fn backedge_propagates_only_its_successors_across_passes() {
@@ -30,7 +52,7 @@ fn backedge_propagates_only_its_successors_across_passes() {
         (3, 4, I::Jmp { offset: -4 }),
         (4, 5, I::Ret { value: Reg(3) }),
     ];
-    let targets = [Some(3), None, None, Some(0), None];
+    let targets = [FullIndex::new(3), None, None, FullIndex::new(0), None];
     let live = compute_function_liveness(&decoded, &Map::new(), &targets, 4);
     let live: List<[bool; 4]> = live
         .iter()
@@ -161,7 +183,7 @@ fn packed_liveness_matches_boolean_fixed_point_across_word_boundaries() {
         [Some(0), None],
         [None, None],
     ];
-    let targets = [Some(6), None, Some(5), None, None, Some(0), None];
+    let targets = [FullIndex::new(6), None, FullIndex::new(5), None, None, FullIndex::new(0), None];
     for width in [1, 4, 63, 64, 65, 127, 128, 129, 191, 192, 193, 255, 256] {
         let high = Reg((width - 1) as u16);
         let mid = Reg((width / 2) as u16);

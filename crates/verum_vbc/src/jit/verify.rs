@@ -3743,6 +3743,30 @@ impl RegisterSet {
     }
 }
 
+/// Index into the bounded decoded body, never a byte PC or a region index.
+/// The optional normal successor fits in two bytes even for a jump to zero.
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+struct FullIndex(std::num::NonZeroU16);
+
+impl FullIndex {
+    fn new(index: usize) -> Option<Self> {
+        if index >= MAX_JIT_INSTRUCTIONS {
+            return None;
+        }
+        std::num::NonZeroU16::new(u16::try_from(index + 1).ok()?).map(Self)
+    }
+
+    fn resolve(indices: &Map<u32, usize>, target: i64) -> Option<Self> {
+        let pc = u32::try_from(target).ok()?;
+        Self::new(*indices.get(&pc)?)
+    }
+
+    fn get(self) -> usize {
+        usize::from(self.0.get() - 1)
+    }
+}
+
 /// Conservative backward liveness across an entire function body.
 /// Any unrecognized opcode conservatively marks every register live (`use_all`)
 /// so a live register is NEVER misclassified as dead. Trivial-scalar `DropTyped`
@@ -3751,7 +3775,7 @@ impl RegisterSet {
 fn compute_function_liveness(
     decoded: &[(u32, u32, Instruction)],
     pc_to_full_idx: &Map<u32, usize>,
-    full_targets: &[Option<usize>],
+    full_targets: &[Option<FullIndex>],
     n_regs: usize,
 ) -> List<RegisterSet> {
     let total = decoded.len();
@@ -3781,7 +3805,7 @@ fn compute_function_liveness(
     for (i, (_, next_pc, instr)) in decoded.iter().enumerate() {
         if let Instruction::TryBegin { handler_offset } = instr {
             let target = i64::from(*next_pc) + i64::from(*handler_offset);
-            let Some(&index) = u32::try_from(target).ok().and_then(|pc| pc_to_full_idx.get(&pc)) else {
+            let Some(index) = FullIndex::resolve(pc_to_full_idx, target) else {
                 return List::from_elem(all, total);
             };
             handlers.push(index);
@@ -4020,7 +4044,7 @@ fn compute_function_liveness(
             i,
             def.filter(|&r| r < n_regs).map(|r| r as u16),
             falls_through,
-            full_targets[i],
+            full_targets[i].map(FullIndex::get),
         );
     }
     solve_live_rows(flow, &mut live);
@@ -4032,7 +4056,7 @@ fn compute_function_liveness(
     if !handlers.is_empty() {
         let mut exceptional = RegisterSet::default();
         for &index in &handlers {
-            exceptional.merge(live[index]);
+            exceptional.merge(live[index.get()]);
         }
         for row in &mut live {
             row.merge(exceptional);
@@ -4834,8 +4858,8 @@ fn verify_loop_regions(
         let ordinary = branch_target(instr, *next_pc).is_some();
         crate::bytecode::map_control_offsets(instr, |offset| {
             let target = i64::from(*next_pc) + i64::from(offset);
-            if let Some(&idx) = u32::try_from(target).ok().and_then(|pc| pc_to_full_idx.get(&pc)) {
-                is_cfg_target[idx] = true;
+            if let Some(idx) = FullIndex::resolve(&pc_to_full_idx, target) {
+                is_cfg_target[idx.get()] = true;
                 if ordinary {
                     full_targets[source] = Some(idx);
                 }
@@ -5199,7 +5223,7 @@ fn verify_loop_regions(
             full_targets.clear();
             for (_, next, op) in &decoded {
                 let edge = if let Some(target) = branch_target(op, *next) {
-                    let Some(&to) = u32::try_from(target).ok().and_then(|pc| pc_to_full_idx.get(&pc)) else {
+                    let Some(to) = FullIndex::resolve(&pc_to_full_idx, target) else {
                         return results;
                     };
                     Some(to)
@@ -5223,7 +5247,7 @@ fn verify_loop_regions(
         is_osr_idx_allowed(k) || (returns && scalar_return(op))
     });
     for (idx, &(_, next_pc, ref instr)) in decoded.iter().enumerate() {
-        if let Some(target_idx) = full_targets[idx] {
+        if let Some(target_idx) = full_targets[idx].map(FullIndex::get) {
             #[cfg(feature = "dispatch_samples")]
             if target_idx <= idx {
                 first_back_target.get_or_insert(decoded[target_idx].0);
@@ -5327,7 +5351,7 @@ fn verify_loop_regions(
                     vis_buf[rel + 1] = true;
                     dfs.push(rel + 1);
                 }
-                if let Some(tgt) = full_targets[full_k]
+                if let Some(tgt) = full_targets[full_k].map(FullIndex::get)
                     && tgt >= s
                     && tgt <= e
                 {
@@ -5393,7 +5417,7 @@ fn verify_loop_regions(
     // so each disjoint pass only visits its own instructions.
     let mut incoming = List::from_elem((total_instrs, 0usize), total_instrs);
     for (source, target) in full_targets.iter().enumerate() {
-        if let Some(target) = *target {
+        if let Some(target) = target.map(FullIndex::get) {
             let (first, last) = &mut incoming[target];
             *first = (*first).min(source);
             *last = source;
@@ -5734,7 +5758,7 @@ fn verify_loop_regions(
                 succs[rel][k] = Some(rel + 1);
                 k += 1;
             }
-            if let Some(tgt_full) = full_targets[full_idx]
+            if let Some(tgt_full) = full_targets[full_idx].map(FullIndex::get)
                 && tgt_full >= start_idx
                 && tgt_full <= end_idx
             {
@@ -5784,7 +5808,7 @@ fn verify_loop_regions(
                     if allow_returns || joining || closed_concat || is_cfg_target[idx]
                         || idx == end_idx
                         || (branch_target(op, next).is_some()
-                            && !full_targets[idx].is_some_and(|t| (start_idx..=end_idx).contains(&t)))
+                            && !full_targets[idx].is_some_and(|t| (start_idx..=end_idx).contains(&t.get())))
                     {
                         continue 'interval;
                     }
@@ -5807,13 +5831,11 @@ fn verify_loop_regions(
             if let Some(d) = osr_instr_def(instr) {
                 written_mask[usize::from(d.0)] = true;
             }
-            if let Some(target) = branch_target(instr, next_pc) {
-                let Ok(target_pc) = u32::try_from(target) else {
+            if branch_target(instr, next_pc).is_some() {
+                let Some(target_full) = full_targets[full_idx].map(FullIndex::get) else {
                     continue 'interval;
                 };
-                let Some(&target_full) = pc_to_full_idx.get(&target_pc) else {
-                    continue 'interval;
-                };
+                let target_pc = decoded[target_full].0;
                 if target_full < start_idx || target_full > end_idx {
                     if !exit_pc_to_slot.contains_key(&target_pc) {
                         let slot = exit_pcs.len();
@@ -6984,7 +7006,7 @@ fn verify_loop_regions(
             let is_deopt = loop_deopt[rel] || (has_cold_stubs && !reachable_from_header[rel]);
             let branch_target_mapped = if is_deopt {
                 None
-            } else if let Some(tgt_full) = full_targets[full_idx] {
+            } else if let Some(tgt_full) = full_targets[full_idx].map(FullIndex::get) {
                 let target_pc = decoded[tgt_full].0;
                 if tgt_full >= start_idx && tgt_full <= end_idx {
                     let tgt_rel = tgt_full - start_idx;
