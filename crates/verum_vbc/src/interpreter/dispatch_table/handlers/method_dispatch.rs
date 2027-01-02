@@ -1318,6 +1318,12 @@ fn enter_method_frame(
                     if let Some(done) = try_direct_map_text_scalar(
                         state, place.value, key, map_tid, maybe_tid, access,
                     )? {
+                        // The primitive used the checked receiver and argument range.
+                        // Discharge the original operands before retiring any slot,
+                        // including when the call result aliases an input.
+                        super::memory_collections::Locals::selected_detach_operands(
+                            state, place.value, args, argc,
+                        );
                         if done.key_freed {
                             super::cbgr::retire_register(&mut state.registers, base, args.start);
                         }
@@ -1341,6 +1347,9 @@ fn enter_method_frame(
                         maybe_tid,
                         Some,
                     ) {
+                        super::memory_collections::Locals::selected_detach_operands(
+                            state, receiver, args, 1,
+                        );
                         super::cbgr::retire_register(&mut state.registers, base, receiver_reg);
                         state.set_reg(dst, val);
                         return Ok(DispatchResult::Continue);
@@ -1361,6 +1370,9 @@ fn enter_method_frame(
                         maybe_tid,
                         Some,
                     ) {
+                        super::memory_collections::Locals::selected_detach_operands(
+                            state, receiver, args, 0,
+                        );
                         super::cbgr::retire_register(&mut state.registers, base, receiver_reg);
                         state.set_reg(dst, val);
                         return Ok(DispatchResult::Continue);

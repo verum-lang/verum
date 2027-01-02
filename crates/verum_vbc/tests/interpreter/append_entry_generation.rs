@@ -121,16 +121,14 @@ fn checked_operand_skips_the_reserved_marker_and_rejects_stale_carriers() {
     ));
 }
 
-#[test]
-fn a_live_last_reader_needs_each_direct_frame_until_the_buffer_is_discharged() {
+fn local_append_frame(width: u16) -> (InterpreterState, Entry) {
     let mut s = InterpreterState::new(VbcModule::new("observer".into()).into());
     let caller = FunctionId(0);
-    let reader = FunctionId(1);
     let root = Reg(0);
     let binding = Reg(1);
     s.registers.prepare_entry();
-    s.call_stack.push_frame(caller, 2, 0, root).unwrap();
-    s.registers.push_frame(2);
+    s.call_stack.push_frame(caller, width, 0, root).unwrap();
+    s.registers.push_frame(width);
     let owner = s.heap.alloc_array(TypeId::LIST, 3).unwrap();
     let backing = s.heap.alloc_array(TypeId::LIST, 1).unwrap();
     let value = Value::from_ptr(owner.as_ptr());
@@ -149,9 +147,65 @@ fn a_live_last_reader_needs_each_direct_frame_until_the_buffer_is_discharged() {
         capacity: 1,
         pending: None,
     };
+    (s, Entry::new(ticket, caller, 0b11, 0b11))
+}
+
+#[test]
+fn a_direct_method_must_discharge_disjoint_inputs_before_retirement() {
+    use crate::interpreter::dispatch_table::handlers::cbgr::retire_register;
+
+    for arity in 0..=2 {
+        let receiver = Reg(2);
+        let args = RegRange::new(Reg(3), arity);
+        let actual = Value::from_i64(9);
+        // A direct call can replace an input with its result. Replaying the
+        // selection after retirement cannot certify the original operands.
+        for (selected, early_retire, overlap) in [
+            (true, false, false),
+            (false, false, false),
+            (true, true, false),
+            (true, false, true),
+        ] {
+            let (mut s, entry) = local_append_frame(5);
+            s.set_reg(receiver, actual);
+            s.set_reg(args.start, Value::from_i64(3));
+            if overlap {
+                let alias = if arity == 0 { receiver } else { args.start };
+                let owner = s.get_reg(Reg(0));
+                s.set_reg(alias, owner);
+            }
+            let depth = s.call_stack.depth();
+            let locals = &mut s.transient.local_lists;
+            locals.append.entry = Some(verum_common::Heap::new(entry));
+            locals.begin_method(depth, false);
+            locals.issuing_detach(depth, receiver, args);
+            if early_retire {
+                retire_register(&mut s.registers, 0, receiver);
+            }
+            if selected {
+                super::Locals::selected_detach_operands(&mut s, actual, args, arity);
+            }
+            if !early_retire {
+                retire_register(&mut s.registers, 0, receiver);
+            }
+            s.transient.local_lists.end_method();
+            assert_eq!(
+                s.transient.local_lists.check_append_frame(depth),
+                selected && !early_retire && !overlap,
+                "arity={arity} selected={selected} early_retire={early_retire} overlap={overlap}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_live_last_reader_needs_each_direct_frame_until_the_buffer_is_discharged() {
+    let (mut s, mut entry) = local_append_frame(2);
+    let root = Reg(0);
+    let binding = Reg(1);
+    let reader = FunctionId(1);
     // Install the post-selection marker. This exercises the admission and
     // completion hooks only. No drop or retirement is authorized by this test.
-    let mut entry = Entry::new(ticket, caller, 0b11, 0b11);
     entry.reader = Some(verum_common::Heap::new(super::Reader {
         function: reader,
         drop_pc: 10,
