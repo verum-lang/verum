@@ -9,7 +9,25 @@
 // @level: L1
 // @tags: net, weft, adaptive
 
+mount core.net.http.{Method, Headers, Response, StatusCode};
 mount core.net.weft.adaptive.AdaptiveConcurrencyLayer;
+mount core.net.weft.error.WeftError;
+mount core.net.weft.handler.{WeftRequest, Handler};
+mount core.net.weft.service.Layer;
+
+type OkHandler is {};
+
+implement Handler for OkHandler {
+    type Error = WeftError;
+
+    async fn handle(&self, _req: WeftRequest) -> Result<Response, WeftError> {
+        Result.Ok(Response.new(StatusCode.ok()))
+    }
+}
+
+fn sample_request() -> WeftRequest {
+    WeftRequest.new(Method.Get, "/health".to_text(), Maybe.None, Headers.new(), [])
+}
 
 @test
 fn test_weft_adaptive_concurrency_vegas_clamping_and_defaults() {
@@ -26,4 +44,35 @@ fn test_weft_adaptive_concurrency_vegas_clamping_and_defaults() {
 
     let mid = AdaptiveConcurrencyLayer.vegas(24, 4, 64);
     assert_eq(mid.current_limit(), 24);
+
+    let pinned = AdaptiveConcurrencyLayer.vegas(10, 8, 8);
+    assert_eq(pinned.current_limit(), 8);
+}
+
+@test
+async fn test_weft_adaptive_layer_admits_requests_and_tracks_bounds() {
+    let layer = AdaptiveConcurrencyLayer.vegas(4, 2, 16);
+    let wrapped = layer.wrap(OkHandler {});
+
+    let mut i: Int = 0;
+    while i < 5 {
+        let res = wrapped.handle(sample_request()).await;
+        assert(res.is_ok());
+        assert_eq(layer.current_inflight(), 0);
+        let lim = layer.current_limit();
+        assert(lim >= 2 && lim <= 16);
+        i = i + 1;
+    }
+}
+
+@test
+async fn test_weft_adaptive_layer_rejects_overloaded_when_limit_zero() {
+    let layer = AdaptiveConcurrencyLayer.vegas(0, 0, 0);
+    assert_eq(layer.current_limit(), 0);
+    let wrapped = layer.wrap(OkHandler {});
+
+    let res = wrapped.handle(sample_request()).await;
+    assert(res is Result.Err(WeftError.Overloaded));
+    // Rollback restores inflight counter cleanly after admission rejection.
+    assert_eq(layer.current_inflight(), 0);
 }

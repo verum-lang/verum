@@ -24,3 +24,33 @@ fn test_quic_transport_listener_errors() {
     assert(f"{e_init}".contains("short header"));
     assert(!f"{e_closed}".is_empty());
 }
+
+@test
+fn test_quic_transport_listener_error_display_debug_and_equality() {
+    let e_bind_closed = ListenerError.Bind(TransportError.Closed);
+    let e_bind_wb = ListenerError.Bind(TransportError.WouldBlock);
+    let e_many = ListenerError.TooManyConnections(512_u64);
+    let e_init = ListenerError.MalformedInitial("dcid truncated");
+    let e_tr1 = ListenerError.Transport(TransportError.TooLarge(2048));
+    let e_tr2 = ListenerError.Transport(TransportError.TooLarge(1500));
+    let e_closed = ListenerError.Closed;
+
+    assert(e_bind_closed == ListenerError.Bind(TransportError.Closed));
+    assert(e_bind_closed != e_bind_wb);
+    assert(e_tr1 == ListenerError.Transport(TransportError.TooLarge(2048)));
+    assert(e_tr1 != e_tr2);
+    assert(e_init != ListenerError.MalformedInitial("other"));
+    assert(e_many != e_closed);
+
+    assert(f"{e_bind_closed}".contains("bind failed"));
+    assert_eq(f"{e_many}", "QUIC listener: too many connections (512)");
+    assert_eq(f"{e_init}", "QUIC listener: malformed Initial packet (dcid truncated)");
+    assert(f"{e_tr1}".contains("transport"));
+    assert_eq(f"{e_closed}", "QUIC listener closed");
+
+    assert_eq(f"{e_many:?}", "TooManyConnections(512)");
+    assert_eq(f"{e_init:?}", "MalformedInitial(dcid truncated)");
+    assert_eq(f"{e_closed:?}", "Closed");
+    assert(f"{e_bind_closed:?}".contains("Bind("));
+    assert(f"{e_tr1:?}".contains("Transport("));
+}

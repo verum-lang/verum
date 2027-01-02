@@ -24,3 +24,37 @@ fn test_quic_stream_error_variants_and_display() {
     assert(f"{e_reset}".contains("42"));
     assert(f"{e_tr}".contains("io"));
 }
+
+@test
+fn test_quic_stream_error_equality_disjointness_and_debug() {
+    let e_closed = QuicStreamError.Closed;
+    let e_reset0 = QuicStreamError.Reset(0_u64);
+    let e_reset42 = QuicStreamError.Reset(42_u64);
+    let e_fc = QuicStreamError.FlowControl;
+    let e_to = QuicStreamError.Timeout;
+    let e_tr1 = QuicStreamError.Transport("eof".to_text());
+    let e_tr2 = QuicStreamError.Transport("broken pipe".to_text());
+
+    assert(e_closed == QuicStreamError.Closed);
+    assert(e_reset42 == QuicStreamError.Reset(42_u64));
+    assert(e_reset42 != e_reset0);
+    assert(e_fc == QuicStreamError.FlowControl);
+    assert(e_to == QuicStreamError.Timeout);
+    assert(e_tr1 == QuicStreamError.Transport("eof".to_text()));
+    assert(e_tr1 != e_tr2);
+    assert(e_closed != e_fc);
+    assert(e_fc != e_to);
+    assert(e_to != e_reset0);
+
+    assert_eq(f"{e_closed}", "QUIC stream: closed");
+    assert_eq(f"{e_fc}", "QUIC stream: flow-control violation");
+    assert_eq(f"{e_to}", "QUIC stream: timeout");
+    assert_eq(f"{e_reset42}", "QUIC stream: peer reset with code 42");
+    assert_eq(f"{e_tr1}", "QUIC stream transport: eof");
+
+    assert_eq(f"{e_closed:?}", "Closed");
+    assert_eq(f"{e_reset42:?}", "Reset(42)");
+    assert_eq(f"{e_fc:?}", "FlowControl");
+    assert_eq(f"{e_to:?}", "Timeout");
+    assert_eq(f"{e_tr1:?}", "Transport(eof)");
+}

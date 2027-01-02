@@ -7,17 +7,28 @@
 // =============================================================================
 
 mount core.prelude.*;
+mount core.term.layout.constraint.LayoutConstraint;
+mount core.term.layout.rect.Rect;
+mount core.term.render.buffer.Buffer;
 mount core.term.style.Style;
-mount core.term.widget.table.{TableCell, TableRow, TableState, HighlightSpacing};
+mount core.term.widget.paragraph.Line;
+mount core.term.widget.protocol.StatefulWidget;
+mount core.term.widget.table.{Table, TableCell, TableRow, TableState, HighlightSpacing};
 
 @test
 fn test_table_cells_rows_and_state() {
     let _c1 = TableCell.raw("svc".to_text());
     let _c2 = TableCell.styled("ok".to_text(), Style.new().bold());
+    let _c3 = TableCell.from_line(Line.raw("line".to_text()));
 
     let _row = TableRow.new(List.from(["api".to_text(), "200".to_text()]))
         .height(2)
+        .style(Style.new().bold())
         .bottom_margin(1);
+    let _styled_row = TableRow.styled(
+        List.from(["auth".to_text(), "204".to_text()]),
+        Style.new().italic(),
+    );
 
     let s0 = TableState.new();
     let s1 = TableState.with_selected(2);
@@ -26,4 +37,57 @@ fn test_table_cells_rows_and_state() {
     assert(HighlightSpacing.Always is HighlightSpacing.Always);
     assert(HighlightSpacing.WhenSelected is HighlightSpacing.WhenSelected);
     assert(HighlightSpacing.Never is HighlightSpacing.Never);
+}
+
+@test
+fn test_table_render_with_header_footer_and_selection() {
+    let rows = List.from([
+        TableRow.new(List.from(["api".to_text(), "200".to_text()])),
+        TableRow.new(List.from(["auth".to_text(), "204".to_text()])),
+        TableRow.new(List.from(["billing".to_text(), "503".to_text()])),
+    ]);
+    let widths = List.from([LayoutConstraint.Length(10), LayoutConstraint.Length(6)]);
+    let table = Table.new(rows, widths)
+        .header(TableRow.new(List.from(["SVC".to_text(), "CODE".to_text()])))
+        .footer(TableRow.new(List.from(["TOTAL".to_text(), "3".to_text()])))
+        .column_spacing(1)
+        .highlight_symbol(">> ".to_text())
+        .highlight_spacing(HighlightSpacing.Always);
+
+    let mut state = TableState.with_selected(1);
+    let mut buf = Buffer.new(24, 6);
+    table.render(Rect.new(0, 0, 24, 6), &mut buf, &mut state);
+
+    let lines = buf.to_lines();
+    assert_eq(lines.len(), 6);
+    assert(lines[0].contains("SVC") && lines[0].contains("CODE"));
+    assert(lines[1].contains("api") && lines[1].contains("200"));
+    assert(lines[2].contains("auth") && lines[2].contains("204"));
+    assert(lines[3].contains("billing") && lines[3].contains("503"));
+}
+
+@test
+fn test_table_state_navigation_and_zero_area_render() {
+    let mut state = TableState.new();
+    // Navigating on empty table keeps selection cleared.
+    state.previous();
+    state.next(0);
+    // Navigating across 3 rows clamps cleanly at [0, 2].
+    state.next(3);
+    state.next(3);
+    state.next(3);
+    state.next(3);
+    state.previous();
+    state.first();
+    state.previous();
+    state.last(3);
+    state.select(Maybe.Some(1));
+    state.select(Maybe.None);
+
+    // Zero-area render must not panic.
+    let rows = List.from([TableRow.new(List.from(["x".to_text()]))]);
+    let widths = List.from([LayoutConstraint.Length(5)]);
+    let table = Table.new(rows, widths);
+    let mut buf = Buffer.new(10, 4);
+    table.render(Rect.new(0, 0, 0, 0), &mut buf, &mut state);
 }

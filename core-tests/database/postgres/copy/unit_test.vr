@@ -22,3 +22,39 @@ fn test_postgres_copy_sql_builders() {
         .render_sql();
     assert_eq(out_cols, "COPY metrics (ts, val) TO STDOUT");
 }
+
+@test
+fn test_postgres_copy_single_column_schema_qualified_and_override() {
+    let single_in = copy_in(&"analytics.events")
+        .with_columns(["payload"])
+        .render_sql();
+    assert_eq(single_in, "COPY analytics.events (payload) FROM STDIN");
+
+    // Empty column list omits parenthesised column clause.
+    let empty_cols: List<Text> = [];
+    let reset_in = copy_in(&"analytics.events")
+        .with_columns(["a", "b"])
+        .with_columns(empty_cols)
+        .render_sql();
+    assert_eq(reset_in, "COPY analytics.events FROM STDIN");
+
+    // Second with_columns call replaces the first column projection cleanly.
+    let overridden_out = copy_out(&"public.metrics")
+        .with_columns(["old_col"])
+        .with_columns(["ts", "host", "val"])
+        .render_sql();
+    assert_eq(overridden_out, "COPY public.metrics (ts, host, val) TO STDOUT");
+}
+
+@test
+fn test_postgres_copy_builder_idempotence_and_isolation() {
+    let table_name = "audit_log".to_text();
+    let b_in = copy_in(&table_name).with_columns(["id", "actor"]);
+    let b_out = copy_out(&table_name).with_columns(["id"]);
+
+    // Repeated render_sql() calls are pure and identical.
+    assert_eq(b_in.render_sql(), "COPY audit_log (id, actor) FROM STDIN");
+    assert_eq(b_in.render_sql(), "COPY audit_log (id, actor) FROM STDIN");
+    assert_eq(b_out.render_sql(), "COPY audit_log (id) TO STDOUT");
+    assert_eq(table_name, "audit_log");
+}

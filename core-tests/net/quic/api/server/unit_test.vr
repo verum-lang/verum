@@ -24,3 +24,28 @@ fn test_quic_server_error_variants_eq_and_display() {
     assert(!f"{e_closed}".is_empty());
     assert(!f"{e_stream}".is_empty());
 }
+
+@test
+fn test_quic_server_error_nested_stream_and_exact_formatting() {
+    let e_bind = QuicServerError.Bind("addr in use");
+    let e_hs = QuicServerError.Handshake("no shared cipher");
+    let e_closed = QuicServerError.Closed;
+    let e_reset = QuicServerError.StreamError(QuicStreamError.Reset(99_u64));
+    let e_fc = QuicServerError.StreamError(QuicStreamError.FlowControl);
+
+    assert(e_reset == QuicServerError.StreamError(QuicStreamError.Reset(99_u64)));
+    assert(e_reset != e_fc);
+    assert(e_hs != QuicServerError.Handshake("other"));
+    assert(e_bind != e_hs);
+
+    assert_eq(f"{e_bind}", "QUIC server: bind failed (addr in use)");
+    assert_eq(f"{e_hs}", "QUIC server: handshake failed (no shared cipher)");
+    assert_eq(f"{e_closed}", "QUIC server: closed");
+    assert(f"{e_reset}".contains("99"));
+    assert(f"{e_fc}".contains("FlowControl"));
+
+    assert_eq(f"{e_bind:?}", "Bind(addr in use)");
+    assert_eq(f"{e_hs:?}", "Handshake(no shared cipher)");
+    assert_eq(f"{e_closed:?}", "Closed");
+    assert(f"{e_reset:?}".contains("StreamError("));
+}
