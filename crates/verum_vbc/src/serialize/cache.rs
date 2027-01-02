@@ -3,6 +3,7 @@
 
 use super::{
     CompressionOptions, Serializer, VERSION_MAJOR, VERSION_MINOR, VbcError, VbcModule, VbcResult,
+    WriteInput,
 };
 use crate::{
     source_signature_codec::{check_implementation_evidence, with_implementation_parts},
@@ -16,10 +17,11 @@ use verum_common::{List, Set, Text};
 /// [`serialize_interpreter_cache`] whenever pruning is skipped or fails strict
 /// validation.
 pub fn serialize_pruned_interpreter_cache(module: &mut VbcModule) -> VbcResult<List<u8>> {
-    if let Some(mut pruned) = crate::cache_prune::prune_for_interpreter_cache(module) {
-        if let Ok(bytes) = serialize_interpreter_cache(&mut pruned) {
-            return Ok(bytes);
-        }
+    if let Some(checked) = crate::cache_prune::checked_projection(module)
+        && check_cache_input(checked.module()).is_ok()
+        && let Ok(bytes) = write_cache(WriteInput::Pruned(&checked))
+    {
+        return Ok(bytes);
     }
     serialize_interpreter_cache(module)
 }
@@ -31,6 +33,12 @@ pub fn serialize_pruned_interpreter_cache(module: &mut VbcModule) -> VbcResult<L
 /// with both hashes and all ordinary declaration and instruction checks.
 /// The caller binds this image to the build and its source dependencies.
 pub fn serialize_interpreter_cache(module: &mut VbcModule) -> VbcResult<List<u8>> {
+    check_cache_input(module)?;
+    module.strip_compile_only_metadata();
+    write_cache(WriteInput::Cache(module))
+}
+
+fn check_cache_input(module: &VbcModule) -> VbcResult<()> {
     if !module.header.is_magic_valid() {
         return Err(VbcError::InvalidMagic(module.header.magic));
     }
@@ -49,10 +57,12 @@ pub fn serialize_interpreter_cache(module: &mut VbcModule) -> VbcResult<List<u8>
             return Err(VbcError::invalid_string(dep.name));
         }
     }
-    module.strip_compile_only_metadata();
-    let providers = ProviderSources::new(module);
+    Ok(())
+}
+
+fn write_cache(input: WriteInput<'_>) -> VbcResult<List<u8>> {
     let mut serializer = Serializer::new(CompressionOptions::none());
-    serializer.serialize(module, Some(&providers))?;
+    serializer.serialize(input)?;
     Ok(serializer.finish().into())
 }
 
@@ -69,7 +79,7 @@ pub(super) struct ProviderSources<'a> {
 }
 
 impl<'a> ProviderSources<'a> {
-    fn new(module: &'a VbcModule) -> Self {
+    pub(super) fn new(module: &'a VbcModule) -> Self {
         let operations: Set<_> = module
             .types
             .iter()

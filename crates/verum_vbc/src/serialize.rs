@@ -70,7 +70,7 @@ pub fn serialize_module(module: &VbcModule) -> VbcResult<Vec<u8>> {
 pub fn serialize_archive_member(module: &VbcModule) -> VbcResult<Vec<u8>> {
     let mut serializer = Serializer::new(CompressionOptions::none());
     serializer.program_tables = false;
-    serializer.serialize(module, None)?;
+    serializer.serialize(WriteInput::Module(module))?;
     Ok(serializer.finish())
 }
 
@@ -100,8 +100,15 @@ pub fn serialize_module_compressed(
     options: CompressionOptions,
 ) -> VbcResult<Vec<u8>> {
     let mut serializer = Serializer::new(options);
-    serializer.serialize(module, None)?;
+    serializer.serialize(WriteInput::Module(module))?;
     Ok(serializer.finish())
+}
+
+/// Only the pruner can supply a projection checked after its final mutation.
+enum WriteInput<'a> {
+    Module(&'a VbcModule),
+    Cache(&'a VbcModule),
+    Pruned(&'a crate::cache_prune::CheckedProjection),
 }
 
 /// VBC module serializer.
@@ -139,15 +146,19 @@ impl Serializer {
     }
 
     /// Serializes a complete module.
-    fn serialize(
-        &mut self,
-        module: &VbcModule,
-        cache: Option<&cache::ProviderSources<'_>>,
-    ) -> VbcResult<()> {
-        crate::callable_identity::validate_module(module)
-            .map_err(|message| VbcError::Serialization(message.into_string()))?;
-        crate::declaration_bindings_codec::validate_module(module)
-            .map_err(|message| VbcError::Serialization(message.into_string()))?;
+    fn serialize(&mut self, input: WriteInput<'_>) -> VbcResult<()> {
+        let (module, executable) = match input {
+            WriteInput::Module(module) | WriteInput::Cache(module) => {
+                crate::callable_identity::validate_module(module)
+                    .map_err(|message| VbcError::Serialization(message.into_string()))?;
+                crate::declaration_bindings_codec::validate_module(module)
+                    .map_err(|message| VbcError::Serialization(message.into_string()))?;
+                (module, matches!(input, WriteInput::Cache(_)))
+            }
+            WriteInput::Pruned(checked) => (checked.module(), true),
+        };
+        let providers = executable.then(|| cache::ProviderSources::new(module));
+        let cache = providers.as_ref();
         let declarations = if cache.is_some() {
             crate::source_signature_codec::Format::Executable
         } else {

@@ -78,6 +78,21 @@ pub(crate) fn validate_for_interpreter(
     Validator::new(Input::Existing(module), &ValidationOptions::strict(), Unit::Executable, Some(contexts)).validate()
 }
 
+/// Resolve and immediately validate one freshly relocated executable.
+/// Binding supplies only the symbolic targets. The string table, callable
+/// identities and the bytecode still require every existing-module check.
+pub(crate) fn bind_and_validate_projection(
+    module: &mut VbcModule,
+    contexts: &mut crate::module::ContextIds,
+) -> VbcResult<()> {
+    let targets = module.bind_external_bands(|_, _, _| {});
+    let options = ValidationOptions::strict();
+    let mut validator =
+        Validator::new(Input::Existing(module), &options, Unit::Executable, Some(contexts));
+    validator.call_targets = targets;
+    validator.validate()
+}
+
 /// Only the decoder can supply this immutable, identity-checked input. Consume
 /// its facts before exposing a mutable module, including on archive loads.
 pub(crate) fn validate_decoded_module(
@@ -255,7 +270,7 @@ impl<'a> Validator<'a> {
     }
 
     /// Runs all validation checks.
-    fn validate(&mut self) -> VbcResult<()> {
+    fn validate(mut self) -> VbcResult<()> {
         // 1. Header validation
         self.validate_header()?;
         // Only an assembled module can request a retired feature level.
@@ -275,7 +290,10 @@ impl<'a> Validator<'a> {
         // Initialize verified external call targets BEFORE validating type
         // descriptors so `drop_fn`, `clone_fn`, and protocol method slots are
         // checked against the same declared binding authority (T2405).
-        let targets = if self.needs_declaration_checks && !self.module.external_function_names.is_empty() {
+        let targets = if self.needs_declaration_checks
+            && self.call_targets.is_empty()
+            && !self.module.external_function_names.is_empty()
+        {
             self.module.external_declaration_targets()
         } else {
             std::mem::take(&mut self.call_targets)

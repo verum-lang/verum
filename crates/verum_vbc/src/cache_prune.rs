@@ -22,7 +22,7 @@
 //!   string operands, including declaration owners and dependency names.
 //! - Re-seals `ValueUsePlan::body_hash` and `TypedExecutionFacts` digests against
 //!   the re-encoded bytecode, remaps `SourceMap` entries per instruction, and
-//!   runs strict fail-closed validation (`validate_for_interpreter`,
+//!   runs strict fail-closed validation (`bind_and_validate_projection`,
 //!   `callable_identity::validate_module`, `declaration_bindings_codec::validate_module`)
 //!   before returning the compacted module.
 
@@ -30,8 +30,8 @@ use crate::bytecode::{RelocationLayout, decode_instruction, decode_relocatable};
 use crate::bytecode_remap::{IdRemap, rewrite_instruction_ids, rewrite_named_operands};
 use crate::instruction::{Instruction, MemSubOpcode, SystemSubOpcode};
 use crate::module::{
-    ConstId, Constant, ContextIds, FunctionDescriptor, FunctionId, SourceMap, SourceMapEntry,
-    StringTable, VbcModule,
+    ConstId, Constant, ContextIds, ExternalTarget, FunctionDescriptor, FunctionId, SourceMap,
+    SourceMapEntry, StringTable, VbcModule,
 };
 use crate::types::{ProtocolId, StringId, TypeDescriptor, TypeId, TypeRef};
 use std::collections::VecDeque;
@@ -137,10 +137,7 @@ impl<'a> StringCompactor<'a> {
 /// module is too small, uses dynamic reflection/eval, cannot be pruned by at
 /// least 15%, or fails strict post-compaction validation.
 pub fn prune_for_interpreter_cache(module: &VbcModule) -> Option<VbcModule> {
-    if std::env::var_os("VERUM_NO_CACHE_PRUNE").is_some() {
-        return None;
-    }
-    prune_for_interpreter_cache_with_stats(module, DEFAULT_MIN_PRUNE_FUNCTIONS).map(|(m, _)| m)
+    checked_projection(module).map(|checked| checked.0)
 }
 
 /// Same as [`prune_for_interpreter_cache`], exposing a configurable minimum
@@ -149,6 +146,30 @@ pub fn prune_for_interpreter_cache_with_stats(
     module: &VbcModule,
     min_functions: usize,
 ) -> Option<(VbcModule, CachePruneStats)> {
+    project(module, min_functions).map(|(checked, stats)| (checked.0, stats))
+}
+
+/// The writer can borrow this exact projection but cannot construct or
+/// mutate it. Public pruning consumes the proof when returning a VbcModule.
+pub(crate) struct CheckedProjection(VbcModule);
+
+impl CheckedProjection {
+    pub(crate) fn module(&self) -> &VbcModule {
+        &self.0
+    }
+}
+
+pub(crate) fn checked_projection(module: &VbcModule) -> Option<CheckedProjection> {
+    if std::env::var_os("VERUM_NO_CACHE_PRUNE").is_some() {
+        return None;
+    }
+    project(module, DEFAULT_MIN_PRUNE_FUNCTIONS).map(|(checked, _)| checked)
+}
+
+fn project(
+    module: &VbcModule,
+    min_functions: usize,
+) -> Option<(CheckedProjection, CachePruneStats)> {
     if !module.header.is_magic_valid() || !module.header.is_version_compatible() {
         return None;
     }
@@ -178,7 +199,7 @@ pub fn prune_for_interpreter_cache_with_stats(
     }
     // Require dense consecutive FunctionIds and zero func_id_base.
     for (idx, f) in module.functions.iter().enumerate() {
-        if f.id.0 != idx as u32 || f.func_id_base != 0 {
+        if f.id.0 as usize != idx || f.func_id_base != 0 {
             return None;
         }
     }
@@ -267,9 +288,12 @@ pub fn prune_for_interpreter_cache_with_stats(
         }
     }
 
-    let reachable_ids = walk.reachable_ids;
-    let mut keep_types = walk.keep_types;
+    let external_targets = std::mem::take(&mut walk.external_targets);
+    let reachable_ids = std::mem::take(&mut walk.reachable_ids);
+    let mut keep_types = std::mem::take(&mut walk.keep_types);
     let mut fact_wire_bodies = walk.fact_wire_bodies;
+    // Release the dispatch indices before allocating relocation tables.
+    drop(walk);
     let closed_type_count = keep_types.len();
 
     // Close kept functions over lexical parent chains (`callable_identity` requires
@@ -425,6 +449,7 @@ pub fn prune_for_interpreter_cache_with_stats(
     // `StringId`/`ConstId` operands, and track instruction offsets for `SourceMap`.
     let mut new_bytecode: Vec<u8> = Vec::with_capacity(module.bytecode.len() / 8);
     let mut new_functions: List<FunctionDescriptor> = List::with_capacity(kept_fids.len());
+    let mut remapped_facts = crate::typed_facts::TypedExecutionFacts::new();
     let mut referenced_ext_fids: Set<u32> = Set::new();
     let mut layout = RelocationLayout::default();
     let has_source_map = module.source_map.is_some();
@@ -466,6 +491,7 @@ pub fn prune_for_interpreter_cache_with_stats(
             dv.name = str_compactor.map_lenient(dv.name);
         }
 
+        let mut fact = module.typed_facts.get(FunctionId(old_fid)).cloned();
         if desc.bytecode_length > 0 {
             let old_start = desc.bytecode_offset as usize;
             let old_end = old_start.checked_add(desc.bytecode_length as usize)?;
@@ -528,8 +554,28 @@ pub fn prune_for_interpreter_cache_with_stats(
             desc.bytecode_offset = new_start as u32;
             desc.bytecode_length = (new_end - new_start) as u32;
 
-            if let Some(plan) = &mut desc.value_uses {
-                plan.body_hash = *blake3::hash(new_slice).as_bytes();
+            // verify_against checked each input fact before relocation.
+            // A plan alone carries no such proof. Never repair a stale plan
+            // by stamping it with the new body's digest.
+            if fact.is_some() || desc.value_uses.is_some() {
+                let original = fact.as_ref().map_or_else(
+                    || *blake3::hash(orig_bytes).as_bytes(),
+                    |f| f.bytecode_digest,
+                );
+                let digest = if orig_bytes == new_slice {
+                    original
+                } else {
+                    *blake3::hash(new_slice).as_bytes()
+                };
+                if let Some(plan) = &mut desc.value_uses {
+                    if plan.body_hash != original {
+                        return None;
+                    }
+                    plan.body_hash = digest;
+                }
+                if let Some(fact) = &mut fact {
+                    fact.bytecode_digest = digest;
+                }
             }
 
             if has_source_map {
@@ -546,6 +592,11 @@ pub fn prune_for_interpreter_cache_with_stats(
         } else {
             desc.bytecode_offset = 0;
             desc.bytecode_length = 0;
+        }
+        if let Some(mut fact) = fact {
+            // Empty bodies retain their verified empty-slice digest.
+            fact.function_id = desc.id;
+            remapped_facts.insert(fact).ok()?;
         }
         new_functions.push(desc);
     }
@@ -617,7 +668,10 @@ pub fn prune_for_interpreter_cache_with_stats(
             let target = if (id as usize) < module.functions.len() {
                 id
             } else {
-                module.resolve_band_id(id)?.0
+                match external_targets.get(&id)? {
+                    ExternalTarget::Defined(slot) => *slot,
+                    ExternalTarget::Imported | ExternalTarget::Invalid => return None,
+                }
             };
             if !reachable_ids.contains(&target) || !old_to_new.contains_key(&target) {
                 if trace {
@@ -799,7 +853,7 @@ pub fn prune_for_interpreter_cache_with_stats(
         resolved_protocol_dispatch: Default::default(),
         clone_method_sid: None,
         type_identities: Default::default(),
-        typed_facts: crate::typed_facts::TypedExecutionFacts::new(),
+        typed_facts: remapped_facts,
     };
 
     // Prune `declaration_type_bindings` to owners referenced by surviving types
@@ -843,28 +897,9 @@ pub fn prune_for_interpreter_cache_with_stats(
         pruned.declaration_type_bindings = new_bindings;
     }
 
-    // Remap surviving `typed_facts` entries and re-stamp bytecode digests.
-    if !module.typed_facts.is_empty() {
-        let mut remapped_facts = crate::typed_facts::TypedExecutionFacts::new();
-        for (&old_fid, &new_fid) in &old_to_new {
-            if let Some(orig_fact) = module.typed_facts.get(FunctionId(old_fid)) {
-                let mut f = orig_fact.clone();
-                f.function_id = FunctionId(new_fid);
-                f.bytecode_digest = crate::typed_facts::TypedExecutionFacts::function_bytecode_digest(
-                    &pruned,
-                    f.function_id,
-                )
-                .ok()?;
-                remapped_facts.insert(f).ok()?;
-            }
-        }
-        pruned.typed_facts = remapped_facts;
-    }
-
     pruned.strip_compile_only_metadata();
     pruned.finalize_header();
     pruned.prepare_decoded_ids();
-    pruned.bind_external_bands(|_, _, _| {});
 
     // Fail-closed strict validation before admitting the pruned module.
     if let Err(err) = crate::declaration_bindings_codec::validate_module(&pruned) {
@@ -873,19 +908,29 @@ pub fn prune_for_interpreter_cache_with_stats(
         }
         return None;
     }
-    if let Err(err) = crate::callable_identity::validate_module(&pruned) {
+    let mut contexts = ContextIds::default();
+    // Input::Existing always checks callable identity in validate_functions,
+    // as well as the VBTF seals on the final relocated bodies. Keep this
+    // projection immutable from here through publication.
+    if let Err(err) = crate::validate::bind_and_validate_projection(&mut pruned, &mut contexts) {
         if trace {
-            eprintln!("[cache_prune] bail: callable_identity failed: {err}");
+            eprintln!("[cache_prune] bail: bind_and_validate_projection failed: {err}");
         }
         return None;
     }
-    let mut contexts = ContextIds::default();
-    // This includes the VBTF check on the final, relocated bodies.
-    if let Err(err) = crate::validate::validate_for_interpreter(&pruned, &mut contexts) {
-        if trace {
-            eprintln!("[cache_prune] bail: validate_for_interpreter failed: {err}");
+
+    // The strict check above rejected invalid rows and unbound call operands.
+    // Each surviving symbolic reference must still denote the same declaration.
+    for &(reference, _) in &pruned.external_function_names {
+        match (
+            external_targets.get(&reference.0),
+            pruned.resolve_band_id(reference.0),
+        ) {
+            (Some(ExternalTarget::Defined(old)), Some(new))
+                if old_to_new.get(old) == Some(&new.0) => {}
+            (Some(ExternalTarget::Imported), None) => {}
+            _ => return None,
         }
-        return None;
     }
 
     let stats = CachePruneStats {
@@ -896,7 +941,7 @@ pub fn prune_for_interpreter_cache_with_stats(
         bytecode_bytes_before: module.bytecode.len(),
         bytecode_bytes_after: pruned.bytecode.len(),
     };
-    Some((pruned, stats))
+    Some((CheckedProjection(pruned), stats))
 }
 
 #[cfg(test)]
@@ -922,10 +967,10 @@ enum MethodQuery<'a> {
 /// reachable through live `TypeDescriptor` fields/variants/aliases/protocols).
 struct ClosedWorldWalk<'a> {
     module: &'a VbcModule,
-    by_id: Map<u32, usize>,
+    external_targets: Map<u32, ExternalTarget>,
     type_by_id: Map<TypeId, usize>,
     type_ids_by_name: Map<Text, Vec<TypeId>>,
-    external_names: Map<u32, &'a str>,
+    import_names: Map<u32, &'a str>,
     funcs_by_type_and_bare: Map<(TypeId, &'a str), Vec<u32>>,
     always_live_by_bare: Map<&'a str, Vec<u32>>,
     deref_by_type: Map<TypeId, Vec<u32>>,
@@ -948,9 +993,24 @@ struct ClosedWorldWalk<'a> {
 
 impl<'a> ClosedWorldWalk<'a> {
     fn new(module: &'a VbcModule, entry_roots: &[u32]) -> Option<Self> {
-        let mut by_id: Map<u32, usize> = Map::with_capacity(module.functions.len());
-        for (pos, f) in module.functions.iter().enumerate() {
-            by_id.insert(f.id.0, pos);
+        // project checked dense IDs, so local calls need no index. Bind
+        // symbolic names against the full table before any candidate can
+        // disappear. The loader map alone cannot distinguish a missing
+        // definition from an ambiguous one, even for unused symbols.
+        let external_targets = module.external_declaration_targets();
+        if external_targets
+            .values()
+            .any(|t| *t == ExternalTarget::Invalid)
+        {
+            return None;
+        }
+        for (&id, &bound) in &module.resolved_band_map {
+            match external_targets.get(&id) {
+                Some(ExternalTarget::Defined(slot)) if *slot == bound.0 => {}
+                // Dynamic wrappers are reachability hints only.
+                Some(ExternalTarget::Imported) => {}
+                _ => return None,
+            }
         }
         let mut type_by_id: Map<TypeId, usize> = Map::with_capacity(module.types.len());
         let mut type_ids_by_name: Map<Text, Vec<TypeId>> = Map::new();
@@ -974,9 +1034,10 @@ impl<'a> ClosedWorldWalk<'a> {
                 }
             }
         }
-        let external_names: Map<u32, &'a str> = module
+        let import_names: Map<u32, &'a str> = module
             .external_function_names
             .iter()
+            .filter(|(fid, _)| matches!(external_targets.get(&fid.0), Some(ExternalTarget::Imported)))
             .filter_map(|(fid, sid)| module.strings.get(*sid).map(|s| (fid.0, s)))
             .collect();
 
@@ -1072,10 +1133,10 @@ impl<'a> ClosedWorldWalk<'a> {
 
         let mut walk = Self {
             module,
-            by_id,
+            external_targets,
             type_by_id,
             type_ids_by_name,
-            external_names,
+            import_names,
             funcs_by_type_and_bare,
             always_live_by_bare,
             deref_by_type,
@@ -1134,21 +1195,33 @@ impl<'a> ClosedWorldWalk<'a> {
     }
 
     fn resolve_fn(&self, id: u32) -> Option<u32> {
-        if self.by_id.contains_key(&id) {
+        if (id as usize) < self.module.functions.len() {
             return Some(id);
         }
-        if crate::stub_ranges::is_xmod_name_reference(id) || crate::stub_ranges::is_stub_id(id) {
-            if let Some(&name) = self.external_names.get(&id)
-                && let Some(fid) = self.module.resolve_carried_call(name)
-            {
-                return Some(fid.0);
-            }
+        match self.external_targets.get(&id)? {
+            ExternalTarget::Defined(slot) => Some(*slot),
+            ExternalTarget::Imported => self
+                .module
+                .resolve_carried_call(self.import_names.get(&id)?)
+                .map(|fid| fid.0),
+            ExternalTarget::Invalid => None,
         }
-        None
+    }
+
+    // Direct calls may already name a synthesized import wrapper. Retain
+    // that reachability edge without trusting it as a declaration.
+    fn resolve_call(&self, id: u32) -> Option<u32> {
+        if (id as usize) < self.module.functions.len() {
+            return Some(id);
+        }
+        self.module
+            .resolve_band_id(id)
+            .map(|target| target.0)
+            .or_else(|| self.resolve_fn(id))
     }
 
     fn enqueue_func(&mut self, id: u32) {
-        if self.by_id.contains_key(&id) && self.reachable_ids.insert(id) {
+        if (id as usize) < self.module.functions.len() && self.reachable_ids.insert(id) {
             self.func_queue.push_back(id);
         }
     }
@@ -1220,8 +1293,7 @@ impl<'a> ClosedWorldWalk<'a> {
             // Reject recursion inside pure ctor verification.
             return None;
         }
-        let &pos = self.by_id.get(&fid)?;
-        let desc = &self.module.functions[pos];
+        let desc = self.module.get_function(FunctionId(fid))?;
         if desc.bytecode_length == 0 {
             return None;
         }
@@ -1347,17 +1419,7 @@ impl<'a> ClosedWorldWalk<'a> {
                     }
                 }
                 Instruction::Call { func_id, .. } | Instruction::CallG { func_id, .. } => {
-                    let callee = if let Some(id) = self.module.resolve_band_id(*func_id) {
-                        id.0
-                    } else if crate::stub_ranges::is_stub_id(*func_id)
-                        || crate::stub_ranges::is_xmod_name_reference(*func_id)
-                    {
-                        self.resolve_fn(*func_id)?
-                    } else {
-                        func_id
-                            .checked_add(desc.func_id_base)
-                            .and_then(|raw| self.resolve_fn(raw))?
-                    };
+                    let callee = self.resolve_call(*func_id)?;
                     // Helpers invoked by a ctor must be strictly pure with zero
                     // static writes of their own.
                     self.verify_pure_ctor_body(callee, false, target_slot, visited, depth + 1)?;
@@ -1400,10 +1462,9 @@ impl<'a> ClosedWorldWalk<'a> {
     }
 
     fn matches_callm_arity(&self, fid: u32, bare: &str, ac: u8) -> bool {
-        let Some(&pos) = self.by_id.get(&fid) else {
+        let Some(f) = self.module.get_function(FunctionId(fid)) else {
             return false;
         };
-        let f = &self.module.functions[pos];
         let pc = f.params.len();
         let ac_usize = ac as usize;
         let exact_free = self.module.strings.get(f.name) == Some(bare);
@@ -1452,12 +1513,12 @@ impl<'a> ClosedWorldWalk<'a> {
                         continue;
                     }
                     if let Some(resolved) = self.resolve_fn(raw)
-                        && let Some(&fpos) = self.by_id.get(&resolved)
-                        && let Some(fname) = self.module.strings.get(self.module.functions[fpos].name)
+                        && let Some(function) = self.module.get_function(FunctionId(resolved))
+                        && let Some(fname) = self.module.strings.get(function.name)
                     {
                         let linkage = fname.rsplit('.').next().unwrap_or(fname);
                         let linkage = linkage.split("$mono$").next().unwrap_or(linkage);
-                        let src_match = self.module.functions[fpos]
+                        let src_match = function
                             .source_signature
                             .as_ref()
                             .is_some_and(|s| s.name.as_str() == bare);
@@ -1553,10 +1614,9 @@ impl<'a> ClosedWorldWalk<'a> {
     }
 
     fn visit_function(&mut self, fid: u32) -> bool {
-        let Some(&pos) = self.by_id.get(&fid) else {
+        let Some(desc) = self.module.get_function(FunctionId(fid)) else {
             return true;
         };
-        let desc = &self.module.functions[pos];
         if let Some(name) = self.module.strings.get(desc.name)
             && name.contains("script_engine_eval")
         {
@@ -1585,7 +1645,6 @@ impl<'a> ClosedWorldWalk<'a> {
         let Ok(instrs) = crate::bytecode::decode_instructions(bytes) else {
             return false;
         };
-        let func_base = desc.func_id_base;
 
         for (index, instr) in instrs.iter().enumerate() {
             if matches!(instr, Instruction::MetaReflect { .. }) {
@@ -1673,17 +1732,7 @@ impl<'a> ClosedWorldWalk<'a> {
                 | Instruction::CallG { func_id, .. }
                 | Instruction::GenCreate { func_id, .. }
                 | Instruction::Spawn { func_id, .. } => {
-                    if let Some(id) = self.module.resolve_band_id(*func_id) {
-                        self.enqueue_func(id.0);
-                    } else if crate::stub_ranges::is_stub_id(*func_id)
-                        || crate::stub_ranges::is_xmod_name_reference(*func_id)
-                    {
-                        if let Some(id) = self.resolve_fn(*func_id) {
-                            self.enqueue_func(id);
-                        }
-                    } else if let Some(id) =
-                        func_id.checked_add(func_base).and_then(|raw| self.resolve_fn(raw))
-                    {
+                    if let Some(id) = self.resolve_call(*func_id) {
                         self.enqueue_func(id);
                     }
                 }

@@ -1051,3 +1051,261 @@ fn dependency_names_reject_an_invalid_input_offset_even_on_cache_fallback() {
     ));
     assert_eq!(source.dependencies[0].name, StringId(u32::MAX));
 }
+
+#[test]
+fn compacted_body_seals_reuse_only_exact_verified_bytes() {
+    use verum_common::{
+        List,
+        value_use::{BindingId, ValueUseEvent, ValueUseId, ValueUseOperation, ValueUseSite},
+    };
+    use verum_vbc::{
+        typed_facts::{TypedExecutionFacts, TypedFactsError},
+        value_use::{ValueUsePlan, ValueUseReceipt},
+    };
+
+    let mut source = VbcModule::new("seals".into());
+    let leaf = [
+        Instruction::LoadI {
+            dst: Reg(0),
+            value: 17,
+        },
+        Instruction::Ret { value: Reg(0) },
+    ];
+    add_fn(&mut source, "unused0", 1, &leaf);
+    add_fn(&mut source, "unused1", 1, &leaf);
+    let helper = add_fn(&mut source, "helper", 1, &leaf);
+    let caller = [
+        Instruction::Call {
+            dst: Reg(0),
+            func_id: helper.0,
+            args: RegRange::new(Reg(0), 0),
+        },
+        Instruction::Ret { value: Reg(0) },
+    ];
+    let main = add_fn(&mut source, "main", 1, &caller);
+    let mut source = finalize(&source);
+    for (id, ops) in [(helper, &leaf), (main, &caller)] {
+        let mut uses = List::new();
+        uses.push(ValueUseReceipt {
+            event: ValueUseEvent {
+                id: ValueUseId(0),
+                binding: BindingId(0),
+                destination: None,
+                site: ValueUseSite::Return,
+                operation: ValueUseOperation::Unknown,
+            },
+            instruction: 1,
+            operand: Reg(0),
+            declaration_type: None,
+        });
+        let desc = &mut source.functions[id.0 as usize];
+        desc.value_uses = ValueUsePlan::new(ops, uses, desc);
+        assert!(source.value_use_receipts(id).is_some());
+    }
+    source.typed_facts = TypedExecutionFacts::derive_for_module(&source);
+    let before = serialize_module(&source).unwrap();
+    let (pruned, _) = prune_for_interpreter_cache_with_stats(&source, 4).unwrap();
+    assert_eq!(serialize_module(&source).unwrap(), before);
+    pruned.typed_facts.verify_against(&pruned).unwrap();
+    for (old, new) in [(helper, FunctionId(0)), (main, FunctionId(1))] {
+        let old_digest = source.typed_facts.get(old).unwrap().bytecode_digest;
+        let new_digest = pruned.typed_facts.get(new).unwrap().bytecode_digest;
+        // The helper moves without a byte change. The Call target 2 becomes 0.
+        assert_eq!(old_digest == new_digest, old == helper);
+        assert_eq!(
+            pruned.value_use_receipts(new),
+            source.value_use_receipts(old)
+        );
+    }
+
+    // Neither the destination stamp nor a still-current companion seal
+    // can repair a stale source receipt.
+    for with_facts in [true, false] {
+        let mut stale = source.clone();
+        if !with_facts {
+            stale.typed_facts = TypedExecutionFacts::new();
+            let (only_plans, _) = prune_for_interpreter_cache_with_stats(&stale, 4).unwrap();
+            assert!(only_plans.typed_facts.is_empty());
+            assert!(only_plans.value_use_receipts(FunctionId(1)).is_some());
+        }
+        stale.functions[main.0 as usize]
+            .value_uses
+            .as_mut()
+            .unwrap()
+            .body_hash[0] ^= 1;
+        assert!(stale.value_use_receipts(main).is_none());
+        assert!(prune_for_interpreter_cache_with_stats(&stale, 4).is_none());
+    }
+    // Verify the original facts even for functions about to disappear.
+    let mut stale = source;
+    let offset = stale.functions[0].bytecode_offset as usize;
+    stale.bytecode[offset] ^= 1;
+    assert!(matches!(
+        stale.typed_facts.verify_against(&stale),
+        Err(TypedFactsError::BytecodeDigestMismatch(FunctionId(0)))
+    ));
+    assert!(prune_for_interpreter_cache_with_stats(&stale, 4).is_none());
+}
+
+#[test]
+fn cache_writer_rechecks_a_projection_after_public_mutation() {
+    use verum_vbc::{
+        VbcError, module::CallableDeclarationIdentity,
+        serialize::serialize_pruned_interpreter_cache,
+    };
+
+    let mut source = dependency_program();
+    let (mut exposed, _) = prune_for_interpreter_cache_with_stats(&source, 4).unwrap();
+    let reference = serialize_interpreter_cache(&mut exposed).unwrap();
+    let bytes = serialize_pruned_interpreter_cache(&mut source).unwrap();
+    assert_eq!(bytes, reference);
+    assert_eq!(
+        InterpreterImage::decode_cache(&bytes)
+            .unwrap()
+            .module()
+            .functions
+            .len(),
+        1
+    );
+
+    // The same inconsistency must fail both during pruning and after
+    // ownership has escaped through the public, mutable module API.
+    for module in [&mut source, &mut exposed] {
+        let source_name = module.functions[0].name;
+        module.functions[0].declaration_identity = Some(CallableDeclarationIdentity {
+            source_name,
+            lexical_parent: None,
+        });
+        assert!(prune_for_interpreter_cache_with_stats(module, 4).is_none());
+        assert!(matches!(
+            serialize_pruned_interpreter_cache(module),
+            Err(VbcError::Serialization(message)) if message.contains("has no source signature")
+        ));
+        module.functions[0].declaration_identity = None;
+    }
+
+    exposed
+        .declaration_type_bindings
+        .insert(Default::default(), Default::default());
+    assert!(matches!(
+        serialize_interpreter_cache(&mut exposed),
+        Err(VbcError::Serialization(message)) if message.contains("empty declaration owner")
+    ));
+}
+
+#[test]
+fn pruning_cannot_disambiguate_a_symbolic_generic_call_by_dropping_a_candidate() {
+    use verum_vbc::{
+        cache_prune::DEFAULT_MIN_PRUNE_FUNCTIONS,
+        module::XMOD_CALL_ID_BAND_BASE as BAND,
+        serialize::serialize_pruned_interpreter_cache,
+        types::{TypeParamDescriptor, TypeParamId},
+    };
+
+    let mut source = VbcModule::new("bands".into());
+    let body = |value| {
+        [
+            Instruction::LoadI { dst: Reg(0), value },
+            Instruction::Ret { value: Reg(0) },
+        ]
+    };
+    for i in 0..DEFAULT_MIN_PRUNE_FUNCTIONS {
+        add_fn(&mut source, &format!("dead_{i}"), 1, &body(0));
+    }
+    let provider = add_fn(&mut source, "lib.choose", 1, &body(42));
+    let symbol = source.intern_string("lib.choose");
+    source
+        .external_function_names
+        .push((FunctionId(BAND), symbol));
+    let names = [source.intern_string("U"), source.intern_string("T")];
+    let desc = &mut source.functions[provider.0 as usize];
+    desc.is_generic = true;
+    for (id, name) in [(1, names[0]), (0, names[1])] {
+        desc.type_params.push(TypeParamDescriptor {
+            id: TypeParamId(id),
+            name,
+            ..Default::default()
+        });
+    }
+    add_fn(
+        &mut source,
+        "main",
+        1,
+        &[
+            Instruction::CallG {
+                dst: Reg(0),
+                func_id: BAND,
+                type_args: vec![
+                    TypeRef::Concrete(TypeId::INT),
+                    TypeRef::Concrete(TypeId::BOOL),
+                ],
+                args: RegRange::new(Reg(0), 0),
+            },
+            Instruction::Ret { value: Reg(0) },
+        ],
+    );
+    source.update_flags();
+    assert!(source.resolve_external_bands().is_empty());
+
+    let prior = serialize_interpreter_cache(&mut source.clone()).unwrap();
+    let full = InterpreterImage::decode_cache(&prior).unwrap();
+    assert_eq!(full.module().resolve_band_id(BAND), Some(provider));
+    let wire = serialize_pruned_interpreter_cache(&mut source).unwrap();
+    let compact = InterpreterImage::decode_cache(&wire).unwrap();
+    let projected = compact.module();
+    assert_eq!(projected.resolve_band_id(BAND), Some(FunctionId(0)));
+    for (slot, (id, spelling)) in [(1, "U"), (0, "T")].into_iter().enumerate() {
+        let parameter = &projected.functions[0].type_params[slot];
+        assert_eq!(parameter.id, TypeParamId(id));
+        assert_eq!(projected.get_string(parameter.name), Some(spelling));
+    }
+
+    // An unpopulated loader cache is harmless. An inconsistent, populated
+    // entry must not select a different slot for the reachability walk.
+    let mut uncached = source.clone();
+    uncached.resolved_band_map.clear();
+    let (rebuilt, _) = prune_for_interpreter_cache_with_stats(&uncached, 4).unwrap();
+    assert_eq!(rebuilt.resolve_band_id(BAND), Some(FunctionId(0)));
+    uncached.resolved_band_map.insert(BAND, FunctionId(0));
+    assert!(prune_for_interpreter_cache_with_stats(&uncached, 4).is_none());
+
+    // A ranked fallback can find a body under a shorter name. It cannot
+    // supply the declaration required for a direct symbolic CallG.
+    let mut imported = source.clone();
+    let alias = imported.intern_string("core.lib.choose");
+    imported.external_function_names[0].1 = alias;
+    assert!(!imported.resolve_external_bands().is_empty());
+    assert_eq!(
+        imported.resolve_carried_call("core.lib.choose"),
+        Some(provider)
+    );
+    assert!(prune_for_interpreter_cache_with_stats(&imported, 4).is_none());
+    let expected = serialize_interpreter_cache(&mut imported.clone()).unwrap();
+    let fallback = serialize_pruned_interpreter_cache(&mut imported).unwrap();
+    assert_eq!(fallback, expected);
+    assert!(InterpreterImage::decode_cache(&fallback).is_err());
+
+    // A second definition leaves the band unresolved. Ranked lookup
+    // would keep only the first, after which the projected table would
+    // misleadingly report a unique target.
+    add_fn(&mut source, "lib.choose", 1, &body(99));
+    assert!(!source.resolve_external_bands().is_empty());
+    assert_eq!(source.resolve_band_id(BAND), None);
+    let expected = serialize_interpreter_cache(&mut source.clone()).unwrap();
+    use verum_vbc::VbcError;
+    match InterpreterImage::decode_cache(&expected) {
+        Err(VbcError::InvalidFunctionId(BAND)) => {}
+        Err(VbcError::MultipleErrors(errors)) => {
+            assert!(
+                errors
+                    .iter()
+                    .any(|e| matches!(e, VbcError::InvalidFunctionId(BAND)))
+            );
+        }
+        _ => panic!("the full image must reject the ambiguous band"),
+    }
+    assert!(prune_for_interpreter_cache_with_stats(&source, 4).is_none());
+    let fallback = serialize_pruned_interpreter_cache(&mut source).unwrap();
+    assert_eq!(fallback, expected);
+    assert!(InterpreterImage::decode_cache(&fallback).is_err());
+}
