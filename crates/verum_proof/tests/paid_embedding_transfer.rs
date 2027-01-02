@@ -257,6 +257,70 @@ fn incomparable_embeddings_preserve_direction_before_rank_across_masks() {
 }
 
 #[test]
+fn same_bytes_in_two_axes_have_local_ordinals_and_never_commit_a_partial_roster() {
+    // All three words are eligible. [8,11) is the last in one raw axis
+    // and the first in another, so the same image has opposite diagnoses.
+    let texts = ["red red red?", "        red red red?"];
+    let paths = [0, 8, 16].map(|start| [Image { left: site(0), right: site(start) }]);
+    let masks: [&[usize]; 2] = [&[0], &[2]];
+    let files: [&[u8]; 2] = [b"0/0", b"0/2"];
+    let left = Scope {
+        mask: &[0],
+        counts: &[Count { word: "red", total: 1, selected: 1 }],
+        closed: true,
+    };
+    let right = [Count { word: "red", total: 3, selected: 1 }];
+    let make = |id, i: usize| {
+        let plan = Plan {
+            left: Sequence { owner: "L", text: "red?" },
+            right: Sequence { owner: "R", text: texts[i] },
+            relation: &[Cell::Allowed; 3],
+            closed: true,
+        };
+        let root = plan.pin().unwrap();
+        let plan_bytes = texts[i].as_bytes();
+        let slot = Slot {
+            id,
+            ppin: blake3::hash(plan_bytes).into(),
+            spin: blake3::hash(files[i]).into(),
+            root,
+            masks: [left.mask, masks[i]],
+            budget: 2,
+        };
+        let item = Submission {
+            id, plan_bytes, scope_bytes: files[i], plan,
+            scopes: [left, Scope { mask: masks[i], counts: &right, closed: true }],
+            evidence: Evidence {
+                pin: root, earliest: Full(&paths[i]), latest: Full(&paths[i + 1]),
+            },
+        };
+        (slot, item)
+    };
+    let [(a, x), (b, y), (c, z)] = [make(11, 0), make(22, 1), make(33, 0)];
+    let registry = Registry { slots: &[a, b, c], closed: true };
+    let mut items = [x, y, z];
+    let checked = verify(registry, &items).unwrap();
+    let image = paths[1][0];
+    assert_eq!(checked[0].transfer, Outcome::Counterexample {
+        direction: Direction::Latest, rank: 0, image, actual: 2, required: 0,
+    });
+    assert_eq!(checked[1].transfer, Outcome::Counterexample {
+        direction: Direction::Earliest, rank: 0, image, actual: 0, required: 2,
+    });
+    assert_eq!(checked[2].transfer, checked[0].transfer);
+    assert_eq!(checked[2].embedding.slot.id, 33);
+
+    items[2].evidence.latest = Full(&[]);
+    assert_eq!(verify(registry, &items), Err(slots::Failure::Replay(2, Failure::Incomplete)));
+    items[1].evidence.earliest = x.evidence.earliest;
+    assert_eq!(verify(registry, &items), Err(slots::Failure::Replay(
+        1, Failure::Mismatch(Direction::Earliest),
+    )));
+    items[2].scopes[1].mask = masks[1];
+    assert_eq!(verify(registry, &items), Err(slots::Failure::Mask { slot: 2, side: 1 }));
+}
+
+#[test]
 fn no_partial_transfer_if_later_slot_fails() {
     let plan = Plan {
         left: Sequence {
