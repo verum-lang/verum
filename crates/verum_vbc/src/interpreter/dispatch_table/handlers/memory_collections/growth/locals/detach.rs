@@ -1344,8 +1344,12 @@ impl Locals {
                 return Some(buf);
             }
         }
+        // The fast path above requires a UNIT slot receipt. A local
+        // append without a reader always owns a LIST backing, so check
+        // its continuation once, in arm_detach on the normal glue path.
         if depth == 1
             && detach.grant.is_none()
+            && state.transient.local_lists.observing_buffer()
             && let Some(last) = Self::peek_last_buffer(state, src, value)
             && let Some(g) = last.transfer(state, value)
             && let Some(buf) = check_grant(&g)

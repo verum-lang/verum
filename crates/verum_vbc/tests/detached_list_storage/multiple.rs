@@ -51,8 +51,8 @@ fn three_lists(copied: Maybe<Reg>, reverse: bool, verified: bool) -> (Interprete
     if let Some(src) = copied {
         ops.push(I::Mov { dst: Reg(16), src });
     }
-    // The third builder never hands off its backing. Its glue must
-    // suspend and restore both independent grants for the previous two.
+    // The last builder reaches its own drop directly. Its glue must
+    // preserve both independent reservations for the previous two.
     let order = if reverse { [11, 6, 1] } else { [11, 1, 6] };
     for slot in order {
         ops.push(I::DropTyped {
@@ -78,13 +78,13 @@ fn three_lists(copied: Maybe<Reg>, reverse: bool, verified: bool) -> (Interprete
 #[test]
 fn a_copy_revokes_only_its_own_previous_builder_on_every_entry() {
     for reverse in [false, true] {
-        for copied in [None, Some(Reg(1)), Some(Reg(6))] {
+        for copied in [None, Some(Reg(1)), Some(Reg(6)), Some(Reg(11))] {
             let [(mut ordinary, entry), (mut checked, checked_entry)] =
                 [false, true].map(|verified| three_lists(copied, reverse, verified));
             assert_eq!(entry, checked_entry);
             let mut retired = 0;
             let mut extra_frees = 0;
-            for &(root, cap) in &BUILDERS[..2] {
+            for &(root, cap) in &BUILDERS {
                 if copied != Some(Reg(root + 1)) {
                     retired += OBJECT_HEADER_SIZE + usize::from(cap) * size_of::<Value>();
                     extra_frees += 1;

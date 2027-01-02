@@ -112,6 +112,75 @@ fn a_cold_edge_bypassing_try_end_blocks_the_last_buffer_proof() {
 }
 
 #[test]
+fn direct_append_drop_requires_all_paths_and_a_closed_tail() {
+    use super::{DetachedSlots, FunctionId, I, Reg, RegRange, VbcModule, decode_instruction};
+    use crate::{
+        TypeId, TypeRef, bytecode::encode_instructions_with_fixup,
+        deserialize::deserialize_module_validated, module::FunctionDescriptor,
+        serialize::serialize_module,
+    };
+
+    let clear = I::LoadUnit { dst: Reg(2) };
+    let copy = |src| I::Mov { dst: Reg(5), src: Reg(src) };
+    for (cold, tail, allowed) in [
+        (clear.clone(), I::Nop, true),
+        (I::Nop, I::Nop, false),            // One edge leaves a live loan.
+        (copy(1), I::Nop, false),           // One edge copied the binding.
+        (copy(2), I::Nop, false),           // One edge copied the loan.
+        (clear.clone(), copy(0), false),    // Constructor read after drop.
+    ] {
+        let mut m = VbcModule::new("direct_drop".into());
+        let mut f = FunctionDescriptor::new(m.intern_string("run"));
+        f.has_source_body = true;
+        f.register_count = 6;
+        f.id = FunctionId(0);
+        let ops = [
+            I::LoadFalse { dst: Reg(4) },
+            I::NewList { dst: Reg(0), capacity_hint: 4 },
+            I::Mov { dst: Reg(1), src: Reg(0) },
+            I::LoadI { dst: Reg(3), value: 7 },
+            I::RefLocal { dst: Reg(2), src: Reg(1) },
+            I::CallM {
+                dst: Reg(5),
+                receiver: Reg(2),
+                method_id: m.intern_string("push").0,
+                args: RegRange::new(Reg(3), 1),
+            },
+            I::JmpIf { cond: Reg(4), offset: 2 },
+            clear.clone(),
+            I::Jmp { offset: 1 },
+            cold,
+            I::Len { dst: Reg(3), arr: Reg(1), type_hint: 1 },
+            I::DropTyped {
+                src: Reg(1),
+                type_ref: TypeRef::Instantiated {
+                    base: TypeId::LIST,
+                    args: vec![TypeRef::Concrete(TypeId::INT)],
+                },
+            },
+            tail,
+            I::RetV,
+        ];
+        f.bytecode_length = encode_instructions_with_fixup(&ops, &mut m.bytecode) as u32;
+        m.add_function(f);
+        m.header.function_table_count = 1;
+        let m = deserialize_module_validated(&serialize_module(&m).unwrap()).unwrap();
+        let (mut pc, mut last, mut drop_pc) = (0, 0, 0);
+        while pc < m.bytecode.len() {
+            match decode_instruction(&m.bytecode, &mut pc).unwrap() {
+                I::CallM { .. } => last = pc as u32,
+                I::DropTyped { .. } => drop_pc = pc as u32,
+                _ => {}
+            }
+        }
+        let proof = DetachedSlots::after_append(
+            &m, FunctionId(0), last, drop_pc, Reg(0), Reg(1), 0b111, None,
+        );
+        assert_eq!(proof.map(|(_, pc)| pc), allowed.then_some(drop_pc), "{ops:?}");
+    }
+}
+
+#[test]
 fn sealed_reader_group_must_be_disjoint_from_every_live_entry() {
     use super::{
         Allocation, Detach, DetachedSlots, FunctionId, Grant, Pending, Phase, ReaderSlots, Reg, Value,

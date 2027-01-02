@@ -152,17 +152,16 @@ fn only_the_completed_private_first_owner_retires_its_own_backing() {
             _ => 2,
         };
         assert_eq!(frees, owners, "{case:?}");
-        let private = matches!(case, Case::Private);
-        // Capacities differ. Retiring the second backing instead would
-        // give the same free count but a different live byte count.
-        let retired = if private {
-            OBJECT_HEADER_SIZE + 8 * size_of::<Value>()
-        } else {
-            0
-        };
+        // The second builder has no alias. Its drop precedes the first
+        // owner's drop, and only the fault exits before either drop.
+        // Different capacities distinguish the two retirement decisions.
+        let first = matches!(case, Case::Private);
+        let second = !matches!(case, Case::Fault);
+        let backing = |cap: usize| OBJECT_HEADER_SIZE + cap * size_of::<Value>();
+        let retired = usize::from(first) * backing(8) + usize::from(second) * backing(4);
         assert_eq!(
             checked,
-            (steps, frees + u64::from(private), bytes - retired),
+            (steps, frees + u64::from(first) + u64::from(second), bytes - retired),
             "{case:?}"
         );
     }

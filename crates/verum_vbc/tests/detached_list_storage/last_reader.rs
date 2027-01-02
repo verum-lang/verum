@@ -5,6 +5,7 @@ use super::*;
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Case {
     Private,
+    Direct { cold_copy: Maybe<Reg> },
     EndedCleanup,
     LiveCleanup,
     Shared,
@@ -83,6 +84,15 @@ pub(super) fn install(m: &mut VbcModule, caller: FunctionDescriptor, owner: &Typ
         });
         ops.push(I::LoadUnit { dst: Reg(7) });
     }
+    if let Case::Direct { cold_copy: Some(src) } = case {
+        // All executions take the same branch. Only the untaken edge
+        // can export the constructor, binding, or outstanding borrow.
+        ops.extend([
+            I::LoadFalse { dst: Reg(4) },
+            I::JmpNot { cond: Reg(4), offset: 1 },
+            I::Mov { dst: Reg(7), src },
+        ]);
+    }
     ops.push(I::LoadUnit { dst: Reg(2) });
     if matches!(case, Case::CopyBefore) {
         ops.push(I::Mov {
@@ -90,11 +100,15 @@ pub(super) fn install(m: &mut VbcModule, caller: FunctionDescriptor, owner: &Typ
             dst: Reg(7),
         });
     }
-    ops.push(I::CallM {
-        dst: Reg(5),
-        receiver: Reg(1),
-        method_id: m.intern_string("probe").0,
-        args: RegRange::new(Reg(3), 1),
+    ops.push(if matches!(case, Case::Direct { .. }) {
+        I::Len { dst: Reg(5), arr: Reg(1), type_hint: 1 }
+    } else {
+        I::CallM {
+            dst: Reg(5),
+            receiver: Reg(1),
+            method_id: m.intern_string("probe").0,
+            args: RegRange::new(Reg(3), 1),
+        }
     });
     if matches!(case, Case::CopyAfter) {
         ops.push(I::Mov {
@@ -422,6 +436,7 @@ pub(super) fn install_numeric(m: &mut VbcModule) {
 fn a_verified_last_reader_and_completed_resize_retire_the_final_buffer() {
     for case in [
         Case::Private,
+        Case::Direct { cold_copy: None },
         Case::EndedCleanup,
         Case::Shared,
         Case::SharedCursor,
@@ -455,6 +470,9 @@ fn a_verified_last_reader_and_completed_resize_retire_the_final_buffer() {
 fn ambiguous_last_readers_and_incomplete_ownership_transfers_keep_the_backing() {
     for case in [
         Case::LiveCleanup,
+        Case::Direct { cold_copy: Some(Reg(0)) },
+        Case::Direct { cold_copy: Some(Reg(1)) },
+        Case::Direct { cold_copy: Some(Reg(2)) },
         Case::CopyLoan,
         Case::HiddenArgument,
         Case::ColdMutable,

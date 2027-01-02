@@ -1130,6 +1130,100 @@ fn probe() -> Int {
     }
 }
 
+fn add_text_witnesses(units: &mut List<(&str, &str)>) {
+    units.push(("intrinsics/runtime/text.vr", "text_as_bytes text_fxhash text_eq_checked"));
+    units.push(("text/text.vr", concat!(
+        "Text Text.as_bytes PartialEq@Text.eq Eq@Text Hash@Text.hash Hash@Text.hash_value ",
+        "mount:text_as_bytes mount:text_fxhash mount:text_eq_checked",
+    )));
+}
+
+#[test]
+fn direct_methods_preserve_disjoint_list_growth() {
+    // Create the option before the list so only the independent consuming
+    // call lies between construction and the first append.
+    let client = [CLIENT, r#"
+fn probe() -> Int {
+    let bound: Maybe<Int> = Maybe.Some(17);
+    let mut names: List<Text> = List.new();
+    let count = bound.unwrap_or(0);
+    let mut i = 0;
+    while i < count {
+        names.push("v");
+        i = i + 1;
+    }
+    names.len()
+}
+"#].concat();
+    let mut units = List::from(RESOURCE_UNITS);
+    let (_, methods) = units.iter_mut().find(|(p, _)| *p == "base/maybe.vr").unwrap();
+    *methods = "Maybe Maybe<T>.unwrap_or mount:Result";
+    let module = compile_resources(&units, Some(&client)).unwrap();
+    check_disjoint_growth(module, 17);
+}
+
+fn check_disjoint_growth(module: VbcModule, expected: i64) {
+    use verum_vbc::interpreter::{InterpreterConfig, InterpreterImage};
+    let wire = verum_vbc::serialize::serialize_module(&module).unwrap();
+    let module = Shared::new(module).into_arc();
+    for (route, linked) in [("source", true), ("wire", false)] {
+        let mut steps = [0; 2];
+        for (index, limit) in [0, 1_000_000].into_iter().enumerate() {
+            // Operand validation alone leaves the assembled image without
+            // ownership authority. Exercise both checked execution images.
+            let image = if linked {
+                InterpreterImage::from_linked(module.clone())
+            } else {
+                InterpreterImage::decode(&wire)
+            }.unwrap();
+            let probe = image.module().find_function_by_name("explicit_copy.probe").unwrap();
+            let mut vm = image.instantiate(InterpreterConfig::default()).unwrap();
+            vm.run_global_ctors().unwrap();
+            vm.state.config.max_instructions = limit;
+            let live = |v: &Interpreter| (
+                v.state.heap.object_count(), v.state.heap.allocated(), v.state.cbgr_allocations.len(),
+            );
+            let baseline = live(&vm);
+            for _ in 0..3 {
+                assert_eq!(vm.execute_function(probe).unwrap().try_as_i64(), Some(expected));
+                assert_eq!(live(&vm), baseline, "{route} limit={limit}");
+            }
+            steps[index] = vm.state.global_instruction_count;
+        }
+        assert!(steps[0] < steps[1], "{route}: expected direct calls {steps:?}");
+    }
+}
+
+#[test]
+fn map_and_list_retire_all_temporary_owners() {
+    let client = [CLIENT, r#"
+fn probe() -> Int {
+    let mut counts: Map<Text, Int> = Map.new();
+    counts.insert("k", 7);
+    let mut names: List<Text> = List.new();
+    let mut sum = 0;
+    let mut i = 0;
+    while i < 65 {
+        let prior = counts.get("k").unwrap_or(0);
+        let old = counts.insert("k", prior + 1).unwrap();
+        sum = sum + old;
+        names.push("v");
+        i = i + 1;
+    }
+    sum + names.len()
+}
+"#].concat();
+    // Use the declared mutable receiver and element cleanup from the library.
+    let mut units = List::from(RESOURCE_UNITS);
+    let (_, methods) = units.iter_mut().find(|(path, _)| *path == "base/maybe.vr").unwrap();
+    *methods = "Maybe Maybe<T>.unwrap_or Maybe<T>.unwrap mount:Result";
+    add_text_witnesses(&mut units);
+    let mut modules = selected_modules(&units, Some(&client));
+    checked_stdlib::check_pure_declarations(&mut modules);
+    // Replacement returns each previous value, 7 through 71, plus 65 appends.
+    check_disjoint_growth(compile_selected(&modules).unwrap(), 2600);
+}
+
 #[test]
 fn equal_heap_text_owners_survive_map_reentry() {
     let client = [CLIENT, r#"
@@ -1164,11 +1258,7 @@ fn probe(mut values: Map<Text, Int>, name: Text, absent: Text) -> Int {
         "{methods} Map<K,V>.len Map<K,V>.remove Map<K,V>.remove_value_at Map<K,V>.remove_slot Map<K,V>.compact"
     );
     *methods = &selection;
-    units.push(("intrinsics/runtime/text.vr", "text_as_bytes text_fxhash text_eq_checked"));
-    units.push(("text/text.vr", concat!(
-        "Text Text.as_bytes PartialEq@Text.eq Eq@Text Hash@Text.hash Hash@Text.hash_value ",
-        "mount:text_as_bytes mount:text_fxhash mount:text_eq_checked",
-    )));
+    add_text_witnesses(&mut units);
     let mut modules = selected_modules(&units, Some(&client));
     checked_stdlib::check_pure_declarations(&mut modules);
     for (_, module) in images(compile_selected(&modules).unwrap()) {

@@ -1,4 +1,4 @@
-//! Transfer from a private append to one selected, read-only observer.
+//! Transfer from a private append to a selected reader, successor or typed drop.
 //! Validate the actual caller continuation and every possible instruction
 //! of the reader. Dynamic dispatch and raw address exports remain separate
 //! runtime obligations.
@@ -162,6 +162,12 @@ impl DetachedSlots {
             let mut pc = steps.get(i)?.pc;
             decode_instruction(body.wire, &mut pc).ok()
         };
+        // A non-method handoff is either a successor allocation or the
+        // binding's own typed drop. In the latter case, the actual exit
+        // must be reachable from the last successful append and no alias
+        // may survive it, even on a different incoming edge.
+        let direct = args.is_none()
+            && matches!(op(observer)?, I::DropTyped { src, .. } if src == binding);
         // Handler entry may occur from anywhere in the protected interval.
         // It must never rejoin the consumer or export a surviving operand.
         let mut budget = 2048usize;
@@ -203,7 +209,11 @@ impl DetachedSlots {
                 || step
                     .args
                     .is_some_and(|a| (0..u16::from(a.count)).any(|k| marked(Reg(a.start.0 + k))))
-                || i != observer && step.reads.iter().flatten().any(|r| marked(*r))
+                || i != observer
+                    && step.reads.iter().flatten().any(|r| marked(*r))
+                    // Len borrows only the descriptor and returns an integer.
+                    // A copy, element projection or escaped slot is different.
+                    && !(direct && matches!(instr, I::Len { arr, .. } if arr == binding))
             {
                 return None;
             }
@@ -263,11 +273,12 @@ impl DetachedSlots {
             return None;
         }
         if args.is_none() {
-            // The complete prefix up to the *next* constructor is sealed.
+            // The prefix ends at handoff or at the typed drop itself.
             // Require every temporary address to have been killed. Only the
             // old header slots can now denote the previous list.
             if marks[observer] != fixed
-                || !matches!(op(observer)?, I::NewList { dst, .. } if fixed & (1 << dst.0) == 0)
+                || !direct
+                    && !matches!(op(observer)?, I::NewList { dst, .. } if fixed & (1 << dst.0) == 0)
             {
                 return None;
             }
@@ -277,7 +288,8 @@ impl DetachedSlots {
                 ..Self::default()
             };
             slots.words[0] = fixed;
-            let drop_pc = slots.read_until_drop(&body, after, binding, false)?;
+            let first = if direct { observer } else { after };
+            let drop_pc = slots.read_until_drop(&body, first, binding, false)?;
             return Some((slots, drop_pc));
         }
         let mut mask = marks[observer] & !(1u64 << steps[observer].writes?.0);

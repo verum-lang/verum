@@ -1,7 +1,8 @@
 //! Independent reservation for a local in a sealed top-level invocation.
 //! Deeper builders retain their own normal return and detach permissions.
-//! Replaced buffers and the final buffer require distinct evidence. Only
-//! a checked last reader can transfer the latter to ordinary typed Drop.
+//! Replaced buffers and the final buffer require distinct evidence.
+//! The last append can reach typed Drop through a verified reader or
+//! a sealed continuation without an intervening method on the owner.
 use super::super::{detach::LastBuffer, slot_generation};
 use super::{
     Builder, FunctionId, InterpreterState, Locals, Maybe, OBJECT_HEADER_SIZE, Object, Reg, Value,
@@ -333,35 +334,69 @@ impl Locals {
         src: Reg,
         owner: Value,
     ) -> Maybe<LastBuffer> {
-        if !state.transient.local_lists.observing_buffer() {
-            return None;
-        }
-        let e = state.transient.local_lists.append.entry.as_ref()?;
-        let reader = e.reader.as_ref()?;
-        if e.ticket.binding != src
-            || reader.drop_pc != state.pc()
+        let ledger = &state.transient.local_lists.append;
+        let e = ledger.entry.as_ref()?;
+        let b = &e.ticket;
+        if b.binding != src
             || e.awaiting
             || e.suspended
-            || e.ticket.pending.is_some()
+            || b.pending.is_some()
             || state.current_exception.is_some()
             || state.transient.local_lists.text_origin() != Some(e.caller)
-            || !e.same_local(state, reader.root, owner)
-            || !private_slots(state, e.protected, e.receivers & !(1u64 << src.0))
-            || state.heap.projection_export_stamp()? != reader.exports
         {
             return None;
         }
-        let b = &e.ticket;
+        let (slots, exports) = if let Some(reader) = &e.reader {
+            // The previously proved shared call accounts for the implicit
+            // receiver on the binding. No live register can retain that loan.
+            if reader.drop_pc != state.pc()
+                || !e.same_local(state, reader.root, owner)
+                || !private_slots(state, e.protected, e.receivers & !(1u64 << src.0))
+                || state.heap.projection_export_stamp()? != reader.exports
+            {
+                return None;
+            }
+            (reader.slots, Some(reader.exports))
+        } else {
+            // No reader was entered. Require the full reservation through
+            // this exact drop, with no implicit loan or exported projection.
+            let &(caller, root, _) = ledger.cache.selected(b.site)?.0;
+            if caller != e.caller
+                || !eligible(state, caller)
+                || state.pending_call_witness.is_some()
+                || state.pending_deref_receiver.is_some()
+                || !e.same_local(state, root, owner)
+                || !private_slots(state, e.protected, e.receivers)
+                || state.heap.has_projections(b.owner.address)
+                || state.heap.has_projections(b.buffer.address)
+            {
+                return None;
+            }
+            let (slots, drop_pc) = DetachedSlots::after_append(
+                &state.module,
+                caller,
+                e.last_append?,
+                state.pc(),
+                root,
+                b.binding,
+                e.protected,
+                None,
+            )?;
+            if drop_pc != state.pc() {
+                return None;
+            }
+            (slots, None)
+        };
         Some(LastBuffer {
             caller: e.caller,
             output: src,
             generation: b.binding_slot,
-            slots: reader.slots,
+            slots,
             owner: b.owner,
             buffer: b.buffer,
             capacity: b.capacity,
             count: b.count,
-            exports: Some(reader.exports),
+            exports,
         })
     }
 
@@ -382,38 +417,15 @@ impl Locals {
         src: Reg,
         owner: Value,
     ) -> Maybe<LastBuffer> {
-        if !state.transient.local_lists.observing_buffer() {
+        let entry = state.transient.local_lists.append.entry.as_ref()?;
+        if entry.reader.is_none() && entry.ticket.binding != src {
             return None;
         }
-        let mut e = state.transient.local_lists.append.entry.take()?;
-        let reader = e.reader.take()?;
-        // The only new implicit receiver bit permitted is the just-proved
-        // shared call on binding. No surviving register may hold that loan.
-        if e.ticket.binding != src
-            || reader.drop_pc != state.pc()
-            || e.awaiting
-            || e.suspended
-            || e.ticket.pending.is_some()
-            || state.current_exception.is_some()
-            || state.transient.local_lists.text_origin() != Some(e.caller)
-            || !e.same_local(state, reader.root, owner)
-            || !private_slots(state, e.protected, e.receivers & !(1u64 << src.0))
-            || state.heap.projection_export_stamp()? != reader.exports
-        {
-            return None;
-        }
-        let b = &e.ticket;
-        Some(LastBuffer {
-            caller: e.caller,
-            output: src,
-            generation: b.binding_slot,
-            slots: reader.slots,
-            owner: b.owner,
-            buffer: b.buffer,
-            capacity: b.capacity,
-            count: b.count,
-            exports: Some(reader.exports),
-        })
+        // Consume this reservation even on refusal. A sibling's cleanup
+        // outside the reader window must leave the local builder intact.
+        let last = Self::peek_last_buffer(state, src, owner);
+        state.transient.local_lists.append.entry = None;
+        last
     }
 
     #[inline]
