@@ -562,6 +562,9 @@ pub struct InterpreterState {
     pub(super) conventions: super::dispatch_table::conventions::Conventions,
     /// Declaration-only cleanup plans. Carries no allocation authority.
     pub(super) drop_plans: Option<Box<super::dispatch_table::handlers::flat_drop::Plans>>,
+    /// Cached verification of canonical `core.collections.map.Map` + `Slot`
+    /// 4-word record layouts for the active linked image.
+    pub(super) canonical_map_layout: Option<(crate::types::TypeId, bool)>,
     /// Bounded monomorphic typed closure plans. No value or heap authority.
     pub(super) typed_call: Option<Box<super::dispatch_table::handlers::typed_calls::Plan>>,
     /// Single-use ownership evidence for locally consumed scalar sums.
@@ -841,7 +844,7 @@ pub struct InterpreterState {
 
     // Pure word results can share an immutable scalar carrier. No guest
     // address, intermediate hasher state or witness is a cache key.
-    pub(super) word_results: verum_common::Map<i64, Value>,
+    pub(super) word_results: super::AddrTable<i64, Value>,
 
     /// Captured stdout output (for test execution).
     pub stdout_buffer: String,
@@ -3111,6 +3114,7 @@ impl InterpreterState {
             baseline_jit: None,
             conventions: Default::default(),
             drop_plans: None,
+            canonical_map_layout: None,
             typed_call: None,
             direct_calls: Default::default(),
             transient: Default::default(),
@@ -3168,7 +3172,7 @@ impl InterpreterState {
             protocol_name_index,
             literal_cache: Vec::new(),
             text_literals: verum_common::Map::new(),
-            word_results: verum_common::Map::new(),
+            word_results: super::AddrTable::new(),
             stdout_buffer: String::new(),
             exception_handlers: ExceptionHandlerStack::new(),
             current_exception: None,
@@ -3358,6 +3362,7 @@ impl InterpreterState {
         self.bc_cache.invalidate();
         self.conventions = Default::default();
         self.drop_plans = None;
+        self.canonical_map_layout = None;
         self.typed_call = None;
         self.clear_resolution();
         self.clear_literal_cache();

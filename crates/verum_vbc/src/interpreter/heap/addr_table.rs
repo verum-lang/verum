@@ -30,6 +30,27 @@ impl AddrKey for u64 {
     }
 }
 
+impl AddrKey for u32 {
+    #[inline(always)]
+    fn as_u64(self) -> u64 {
+        u64::from(self)
+    }
+}
+
+impl AddrKey for i64 {
+    #[inline(always)]
+    fn as_u64(self) -> u64 {
+        self as u64
+    }
+}
+
+impl AddrKey for crate::module::FunctionId {
+    #[inline(always)]
+    fn as_u64(self) -> u64 {
+        u64::from(self.0)
+    }
+}
+
 #[derive(Clone)]
 struct Slot<K, V> {
     key: K,
@@ -114,6 +135,12 @@ impl<K: AddrKey, V> AddrTable<K, V> {
     #[inline(always)]
     pub fn is_empty(&self) -> bool {
         self.len == 0
+    }
+
+    /// Returns the number of allocated backing slots (`0` while never grown).
+    #[inline(always)]
+    pub fn capacity(&self) -> usize {
+        self.slots.capacity()
     }
 
     #[inline(always)]
@@ -313,6 +340,15 @@ impl<K: AddrKey, V> AddrTable<K, V> {
         self.slots
             .iter()
             .filter_map(|s| s.value.as_ref().map(|v| (&s.key, v)))
+    }
+}
+
+impl<K: AddrKey, V> std::ops::Index<&K> for AddrTable<K, V> {
+    type Output = V;
+
+    #[inline]
+    fn index(&self, key: &K) -> &Self::Output {
+        self.get(key).expect("no entry found for key")
     }
 }
 

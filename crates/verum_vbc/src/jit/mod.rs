@@ -827,7 +827,7 @@ impl OsrNormalExits {
 // One allocation for all writes. Distinct resume PCs can name the same
 // interval, including an empty interval when all loop writes are dead.
 struct OsrResumes {
-    rows: Map<u32, std::ops::Range<u32>>,
+    rows: crate::interpreter::AddrTable<u32, std::ops::Range<u32>>,
     writes: Box<[OsrWrite]>,
 }
 
@@ -837,7 +837,7 @@ impl OsrResumes {
     // retain both complete representations while growing the output.
     fn compile(osr: &mut VerifiedOsrLoop, pcs: &[u32]) -> Option<Self> {
         let region = &mut osr.region;
-        let mut rows = Map::with_capacity(pcs.len());
+        let mut rows = crate::interpreter::AddrTable::with_capacity(pcs.len());
         let mut writes = List::new();
         for &pc in pcs {
             if rows.contains_key(&pc) {

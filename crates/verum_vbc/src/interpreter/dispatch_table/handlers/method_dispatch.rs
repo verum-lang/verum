@@ -1286,6 +1286,135 @@ fn enter_method_frame(
                 return Ok(DispatchResult::Continue);
             }
         }
+    } else if shape == Receiver::Shared
+        && args.count == 1
+        && let Some([crate::types::TypeRef::Concrete(TypeId::TEXT), crate::types::TypeRef::Concrete(val_tid)]) =
+            witnesses.as_deref()
+        && super::map_probe::is_scalar_value_type(*val_tid)
+        && let Some((map_tid, maybe_tid)) = state.module.get_function(target).and_then(|f| {
+            if !f.has_definition()
+                || state.module.get_string(f.name) != Some("core.collections.map.Map.get")
+            {
+                return None;
+            }
+            let map_tid = f
+                .parent_type
+                .filter(|id| state.module.declared_runtime_carrier(*id) == Some(WKT::Map))?;
+            let maybe_tid = match &f.return_type {
+                crate::types::TypeRef::Instantiated { base, .. }
+                | crate::types::TypeRef::Concrete(base)
+                    if super::map_probe::is_canonical_maybe_sum(&state.module, *base) =>
+                {
+                    *base
+                }
+                _ => return None,
+            };
+            Some((map_tid, maybe_tid))
+        })
+    {
+        let place = resolve_receiver_place(state, receiver)?;
+        let base = state.reg_base();
+        let key_val = state.registers.get(base, args.start);
+        if let Some((found, key_freed)) =
+            super::map_probe::try_direct_map_get_text_scalar(state, place.value, key_val, map_tid)?
+        {
+            if key_freed {
+                super::cbgr::retire_register(&mut state.registers, base, args.start);
+            }
+            let result = match found {
+                Some(v) => alloc_variant_with_payload(
+                    state,
+                    maybe_tid,
+                    verum_common::well_known_types::maybe_success_tag(),
+                    v,
+                )?,
+                None => alloc_unit_variant(
+                    state,
+                    maybe_tid,
+                    verum_common::well_known_types::maybe_none_tag(),
+                )?,
+            };
+            state.set_reg(dst, result);
+            return Ok(DispatchResult::Continue);
+        }
+    } else if shape == Receiver::Mutable
+        && args.count == 2
+        && let Some([crate::types::TypeRef::Concrete(TypeId::TEXT), crate::types::TypeRef::Concrete(val_tid)]) =
+            witnesses.as_deref()
+        && super::map_probe::is_scalar_value_type(*val_tid)
+        && let Some((map_tid, maybe_tid)) = state.module.get_function(target).and_then(|f| {
+            if !f.has_definition()
+                || state.module.get_string(f.name) != Some("core.collections.map.Map.insert")
+            {
+                return None;
+            }
+            let map_tid = f
+                .parent_type
+                .filter(|id| state.module.declared_runtime_carrier(*id) == Some(WKT::Map))?;
+            let maybe_tid = match &f.return_type {
+                crate::types::TypeRef::Instantiated { base, .. }
+                | crate::types::TypeRef::Concrete(base)
+                    if super::map_probe::is_canonical_maybe_sum(&state.module, *base) =>
+                {
+                    *base
+                }
+                _ => return None,
+            };
+            Some((map_tid, maybe_tid))
+        })
+    {
+        let place = resolve_receiver_place(state, receiver)?;
+        place.require_write()?;
+        let base = state.reg_base();
+        let key_val = state.registers.get(base, args.start);
+        let new_val = state.registers.get(base, Reg(args.start.0 + 1));
+        if let Some((old_val, key_freed)) = super::map_probe::try_direct_map_insert_text_scalar_hit(
+            state,
+            place.value,
+            key_val,
+            new_val,
+            map_tid,
+        )? {
+            if key_freed {
+                super::cbgr::retire_register(&mut state.registers, base, args.start);
+            }
+            let result = alloc_variant_with_payload(
+                state,
+                maybe_tid,
+                verum_common::well_known_types::maybe_success_tag(),
+                old_val,
+            )?;
+            state.set_reg(dst, result);
+            return Ok(DispatchResult::Continue);
+        }
+    } else if shape == Receiver::Value
+        && args.count <= 1
+        && let Some([crate::types::TypeRef::Concrete(val_tid)]) = witnesses.as_deref()
+        && super::map_probe::is_scalar_value_type(*val_tid)
+        && let Some((maybe_tid, is_unwrap_or)) = state.module.get_function(target).and_then(|f| {
+            if !f.has_definition() {
+                return None;
+            }
+            let name = state.module.get_string(f.name)?;
+            let is_unwrap_or = match (args.count, name) {
+                (1, "core.base.maybe.Maybe.unwrap_or") => true,
+                (0, "core.base.maybe.Maybe.unwrap") => false,
+                _ => return None,
+            };
+            f.parent_type
+                .filter(|id| super::map_probe::is_canonical_maybe_sum(&state.module, *id))
+                .map(|id| (id, is_unwrap_or))
+        })
+    {
+        let base = state.reg_base();
+        let default_val = is_unwrap_or.then(|| state.registers.get(base, args.start));
+        if let Some(val) =
+            super::map_probe::try_direct_maybe_unwrap_scalar(state, receiver, default_val, maybe_tid)?
+        {
+            super::cbgr::retire_register(&mut state.registers, base, receiver_reg);
+            state.set_reg(dst, val);
+            return Ok(DispatchResult::Continue);
+        }
     }
     super::memory_collections::Locals::selected_detach(
         state, target, receiver_reg, receiver, args, shape == Receiver::Mutable,

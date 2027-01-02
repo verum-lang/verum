@@ -392,3 +392,243 @@ public fn test_replace_oob() -> Int {
     let e2 = vm.execute_function(find_fn(&oob_mod, "test_replace_oob")).unwrap_err();
     assert!(format!("{e2}").contains("outside the allocation"), "got {e2}");
 }
+
+#[test]
+fn direct_map_get_insert_and_maybe_unwrap_preserve_semantics_and_zero_leaks() {
+    let src = r#"
+module core.collections.map;
+
+type Slot<K, V> is { key: K, value: V, hash: Int, psl: Int };
+public type Map<K, V> is { len: Int, cap: Int, entries: *mut Slot<K, V>, tombstones: Int };
+public type Maybe<T> is None | Some(T);
+
+implement<T> Maybe<T> {
+    public fn unwrap_or(self, default: T) -> T {
+        match self {
+            Maybe.Some(v) => v,
+            Maybe.None => default,
+        }
+    }
+    public fn unwrap(self) -> T {
+        match self {
+            Maybe.Some(v) => v,
+            Maybe.None => panic("called unwrap on None"),
+        }
+    }
+}
+
+implement<K, V> Map<K, V> {
+    public fn get(&self, key: K) -> Maybe<V> {
+        let raw_hash: Int = @intrinsic("text_fxhash", &key) & 9223372036854775807;
+        let hash: Int = if raw_hash == 0 { 1 } else { raw_hash };
+        let idx: Int = @intrinsic("map_storage_probe_key", self, 0, hash, &key);
+        if idx >= 0 {
+            Maybe.Some(unsafe { @intrinsic("map_storage_read_value", self, idx) })
+        } else {
+            Maybe.None
+        }
+    }
+
+    public fn insert(&mut self, key: K, value: V) -> Maybe<V> {
+        let raw_hash: Int = @intrinsic("text_fxhash", &key) & 9223372036854775807;
+        let hash: Int = if raw_hash == 0 { 1 } else { raw_hash };
+        let idx: Int = @intrinsic("map_storage_probe_key", self, 0, hash, &key);
+        if idx >= 0 {
+            return Maybe.Some(unsafe { @intrinsic("map_storage_replace_value", self, idx, value) });
+        }
+        // Vacant insert fallback path (allocates initial cap=16 if empty).
+        if self.cap == 0 {
+            let raw = unsafe { @intrinsic("cbgr_allocate", 512, 8) };
+            self.entries = raw as *mut Slot<K, V>;
+            self.cap = 16;
+            let mut i = 0;
+            while i < 16 {
+                unsafe { @intrinsic("map_storage_clear_control", self, i, 0); }
+                i = i + 1;
+            }
+        }
+        let mask = self.cap - 1;
+        let mut pos = hash & mask;
+        let mut steps = 0;
+        while steps < self.cap {
+            let slot = unsafe { self.entries.offset(pos) };
+            if unsafe { (*slot).hash } == 0 {
+                unsafe {
+                    @intrinsic("map_storage_init", self, pos, Slot {
+                        key: key,
+                        value: value,
+                        hash: hash,
+                        psl: steps,
+                    });
+                }
+                self.len = self.len + 1;
+                return Maybe.None;
+            }
+            pos = (pos + 1) & mask;
+            steps = steps + 1;
+        }
+        Maybe.None
+    }
+}
+
+public fn exercise_direct_map_ops() -> Int {
+    let mut m: Map<Text, Int> = Map {
+        len: 0,
+        cap: 0,
+        entries: 0 as *mut Slot<Text, Int>,
+        tombstones: 0,
+    };
+    // Empty map miss with small and heap (>6 byte) keys.
+    let miss0 = m.get("a").unwrap_or(11);
+    let heap_miss_key: Text = "missing_" + "heap_key";
+    let miss1 = m.get(heap_miss_key).unwrap_or(22);
+
+    // Vacant inserts (miss path falls back cleanly to VBC body).
+    let _ = m.insert("a", 10);
+    let _ = m.insert("long_route_key_one", 100);
+    let _ = m.insert("long_route_key_two", 200);
+
+    // Hit lookups + hit replacements in a loop (tests owned heap Text key release & zero leaks).
+    let mut i = 0;
+    let mut acc = miss0 + miss1;
+    while i < 40 {
+        let k_small: Text = "a";
+        let prev_small = m.get(k_small).unwrap_or(0);
+        let old_small = m.insert("a", prev_small + 1).unwrap();
+        acc = acc + old_small;
+
+        let k_heap1: Text = "long_route_" + "key_one";
+        let prev_h1 = m.get(k_heap1).unwrap_or(0);
+        let k_heap2: Text = "long_route_" + "key_one";
+        let old_h1 = m.insert(k_heap2, prev_h1 + 2).unwrap();
+        acc = acc + old_h1;
+        i = i + 1;
+    }
+
+    let final_a = m.get("a").unwrap();
+    let final_h1 = m.get("long_route_key_one").unwrap();
+    let final_h2 = m.get("long_route_key_two").unwrap();
+    let final_miss = m.get("absent_long_key").unwrap_or(7);
+    acc + final_a + final_h1 + final_h2 + final_miss
+}
+
+public fn exercise_unwrap_none_panics() -> Int {
+    let m: Map<Text, Int> = Map {
+        len: 0,
+        cap: 0,
+        entries: 0 as *mut Slot<Text, Int>,
+        tombstones: 0,
+    };
+    m.get("missing_key_long").unwrap()
+}
+"#;
+    let module = Arc::new(compile("core.collections.map", src).unwrap());
+    let f_ok = find_fn(&module, "exercise_direct_map_ops");
+    let f_panic = find_fn(&module, "exercise_unwrap_none_panics");
+
+    // 1. Unmetered direct fast-path vs metered Tier-0 fallback must produce bit-identical results,
+    //    with the unmetered run executing drastically fewer VBC instructions.
+    let mut vm_fast = Interpreter::try_new_validated(module.clone()).unwrap();
+    vm_fast.state.config.max_instructions = 0;
+    let fast_res = vm_fast.execute_function(f_ok).unwrap().try_as_i64().unwrap();
+    let fast_insns = vm_fast.state.global_instruction_count;
+    let fast_res_2 = vm_fast.execute_function(f_ok).unwrap().try_as_i64().unwrap();
+    assert_eq!(fast_res, fast_res_2);
+
+    let mut vm_metered = Interpreter::try_new_validated(module.clone()).unwrap();
+    vm_metered.state.config.max_instructions = 200_000;
+    let metered_res = vm_metered.execute_function(f_ok).unwrap().try_as_i64().unwrap();
+    let metered_insns = vm_metered.state.global_instruction_count;
+    assert_eq!(fast_res, metered_res, "fast-path and metered Tier-0 must match exactly");
+    assert!(
+        fast_insns * 2 < metered_insns,
+        "direct Map.get/insert fast-path should cut VBC instructions sharply: fast={fast_insns} metered={metered_insns}"
+    );
+
+    // 2. Heap leak check: running exercise_direct_map_ops repeatedly leaks zero Text/Maybe heap objects
+    //    (each call only allocates its own cbgr_allocate table, never managed heap Text/Maybe leaks).
+    let heap_before = vm_fast.state.heap.object_count();
+    let _ = vm_fast.execute_function(f_ok).unwrap();
+    let heap_after_1 = vm_fast.state.heap.object_count();
+    let _ = vm_fast.execute_function(f_ok).unwrap();
+    let heap_after_2 = vm_fast.state.heap.object_count();
+    assert_eq!(
+        heap_after_2 - heap_after_1,
+        heap_after_1 - heap_before,
+        "repeated Map.get/insert must not accumulate extra heap objects"
+    );
+
+    // 3. Direct Maybe.{unwrap_or, unwrap}<Scalar> under canonical module core.base.maybe.
+    let maybe_src = r#"
+module core.base.maybe;
+
+public type Maybe<T> is None | Some(T);
+
+implement<T> Maybe<T> {
+    public fn unwrap_or(self, default: T) -> T {
+        match self {
+            Maybe.Some(v) => v,
+            Maybe.None => default,
+        }
+    }
+    public fn unwrap(self) -> T {
+        match self {
+            Maybe.Some(v) => v,
+            Maybe.None => panic("called unwrap on None"),
+        }
+    }
+}
+
+public fn exercise_maybe_direct() -> Int {
+    let mut i = 0;
+    let mut acc = 0;
+    while i < 60 {
+        let a: Maybe<Int> = Maybe.Some(i * 3);
+        let b: Maybe<Int> = Maybe.None;
+        let c: Maybe<Int> = Maybe.Some(i + 1);
+        acc = acc + a.unwrap_or(999) + b.unwrap_or(7) + c.unwrap();
+        i = i + 1;
+    }
+    acc
+}
+
+public fn exercise_maybe_unwrap_none_panics() -> Int {
+    let x: Maybe<Int> = Maybe.None;
+    x.unwrap()
+}
+"#;
+    let maybe_mod = Arc::new(compile("core.base.maybe", maybe_src).unwrap());
+    let f_m_ok = find_fn(&maybe_mod, "exercise_maybe_direct");
+    let f_m_panic = find_fn(&maybe_mod, "exercise_maybe_unwrap_none_panics");
+    let mut vm_m_fast = Interpreter::try_new_validated(maybe_mod.clone()).unwrap();
+    vm_m_fast.state.config.max_instructions = 0;
+    let m_fast = vm_m_fast.execute_function(f_m_ok).unwrap().try_as_i64().unwrap();
+    let m_fast_insns = vm_m_fast.state.global_instruction_count;
+    let m_heap_1 = vm_m_fast.state.heap.object_count();
+    let m_fast_2 = vm_m_fast.execute_function(f_m_ok).unwrap().try_as_i64().unwrap();
+    let m_heap_2 = vm_m_fast.state.heap.object_count();
+    assert_eq!(m_fast, m_fast_2);
+    assert_eq!(m_heap_1, m_heap_2, "direct Maybe unwrap must free Maybe allocation cleanly");
+
+    let mut vm_m_metered = Interpreter::try_new_validated(maybe_mod.clone()).unwrap();
+    vm_m_metered.state.config.max_instructions = 200_000;
+    let m_metered = vm_m_metered.execute_function(f_m_ok).unwrap().try_as_i64().unwrap();
+    let m_metered_insns = vm_m_metered.state.global_instruction_count;
+    assert_eq!(m_fast, m_metered);
+    assert!(
+        m_fast_insns + 1800 < m_metered_insns,
+        "direct Maybe unwrap fast-path should cut >10 VBC instructions per call: fast={m_fast_insns} metered={m_metered_insns}"
+    );
+
+    // 4. Negative controls: unwrap() on None must still panic cleanly on both Map and Maybe.
+    let err = vm_fast.execute_function(f_panic).unwrap_err();
+    assert!(
+        format!("{err}").contains("called unwrap on None"),
+        "expected unwrap None panic, got: {err}"
+    );
+    let err_m = vm_m_fast.execute_function(f_m_panic).unwrap_err();
+    assert!(
+        format!("{err_m}").contains("called unwrap on None"),
+        "expected Maybe unwrap None panic, got: {err_m}"
+    );
+}

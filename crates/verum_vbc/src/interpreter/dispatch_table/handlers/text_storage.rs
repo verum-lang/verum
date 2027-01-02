@@ -191,7 +191,7 @@ pub(super) fn append_reserved(
 
 /// Validated read-only byte view over a live Text value (SmallString or heap).
 /// Never exposes a guest pointer. Only non-moving allocations may intervene.
-enum CheckedTextBytes {
+pub(super) enum CheckedTextBytes {
     Small(crate::value::SmallString),
     Heap { ptr: *const u8, len: usize },
 }
@@ -225,7 +225,7 @@ impl CheckedTextBytes {
     }
 
     #[inline]
-    fn as_slice(&self) -> &[u8] {
+    pub(super) fn as_slice(&self) -> &[u8] {
         match self {
             Self::Small(small) => small.as_bytes(),
             Self::Heap { ptr, len } => {
@@ -242,7 +242,7 @@ impl CheckedTextBytes {
 
     /// A canonical Text renders directly from its bytes. Interior slots,
     /// byte views and legacy records keep their own formatter.
-    fn direct(state: &InterpreterState, v: Value) -> InterpreterResult<Maybe<Self>> {
+    pub(super) fn direct(state: &InterpreterState, v: Value) -> InterpreterResult<Maybe<Self>> {
         if v.is_small_string() {
             return Ok(Some(CheckedTextBytes::Small(v.as_small_string())));
         }

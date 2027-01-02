@@ -18,7 +18,7 @@ use crate::{
     types::TypeId,
 };
 use std::sync::Arc;
-use verum_common::{List, Map};
+use verum_common::List;
 
 pub(crate) enum Operation<'a> {
     Ref {
@@ -214,12 +214,12 @@ impl Group {
 pub(super) struct Body {
     // Structural eligibility only. Child admission and linking remain live checks.
     has_many: bool,
-    by_pc: Map<u32, u16>,
+    by_pc: crate::interpreter::AddrTable<u32, u16>,
     groups: List<Group>,
     steps: List<Wire>,
 }
 
-pub(super) type Plans = Map<FunctionId, Option<Box<Body>>>;
+pub(super) type Plans = crate::interpreter::AddrTable<FunctionId, Option<Box<Body>>>;
 
 struct Flow {
     receiver: Reg,
@@ -446,11 +446,10 @@ impl Body {
             return None;
         }
         // A lone reader has no native route. Keep its precise wire slice
-        // for preparation, without allocating a one-entry hash table.
+        // for preparation, without allocating a one-entry lookup table.
         if plan.groups.len() > 1 {
-            plan.by_pc.reserve(plan.groups.len());
-            plan.by_pc
-                .insert(plan.groups[0].entry(&plan.steps), 0);
+            plan.by_pc = crate::interpreter::AddrTable::with_capacity(plan.groups.len());
+            plan.by_pc.insert(plan.groups[0].entry(&plan.steps), 0);
         }
         // Only physically adjacent sites share one native invocation.
         // Across a gap the two sites reuse their own compiled entries,
@@ -459,8 +458,7 @@ impl Body {
             let (left, right) = plan.groups.as_mut_slice().split_at_mut(i);
             let previous = &mut left[i - 1];
             let next = &mut right[0];
-            plan.by_pc
-                .insert(next.entry(&plan.steps), i as u16);
+            plan.by_pc.insert(next.entry(&plan.steps), i as u16);
             if !previous.same_root(next) {
                 continue;
             }
@@ -478,13 +476,18 @@ impl Body {
         Some(Box::new(plan))
     }
 
+    #[inline]
+    fn lookup_pc(&self, pc: u32) -> Option<u16> {
+        self.by_pc.get(&pc).copied()
+    }
+
     // Only cold planning inspects an isolated call. Dispatch and linking
     // still require the image-local index of a possible multi-site body.
     fn wire_index(&self, pc: u32) -> Option<u16> {
         if let [only] = self.groups.as_slice() {
             return (only.entry(&self.steps) == pc).then_some(0);
         }
-        self.by_pc.get(&pc).copied()
+        self.lookup_pc(pc)
     }
 
     fn prepare(&mut self, module: &VbcModule, slots: &[JitSlot], pc: u32) -> bool {
@@ -694,7 +697,7 @@ impl JitCache {
             return Some(BorrowedRoute::Prepare);
         };
         let body = cached.as_deref()?;
-        let &start = body.by_pc.get(&pc)?;
+        let start = body.lookup_pc(pc)?;
         let head = &body.groups[usize::from(start)];
         if let Some(ready) = head.ready.as_deref() {
             return match ready {
@@ -726,10 +729,12 @@ impl JitCache {
         {
             return false;
         }
+        if !self.borrowed_plans.contains_key(&caller) {
+            self.borrowed_plans.insert(caller, Body::read(module, caller));
+        }
         self.borrowed_plans
-            .entry(caller)
-            .or_insert_with(|| Body::read(module, caller))
-            .as_deref_mut()
+            .get_mut(&caller)
+            .and_then(|cached| cached.as_deref_mut())
             .is_some_and(|body| body.prepare(module, self.slots.as_slice(), pc))
     }
 
@@ -755,7 +760,7 @@ impl JitCache {
 
     fn ready_borrowed_plan(&self, caller: FunctionId, pc: u32) -> Option<&Ready> {
         let body = self.borrowed_plans.get(&caller)?.as_deref()?;
-        let index = usize::from(*body.by_pc.get(&pc)?);
+        let index = usize::from(body.lookup_pc(pc)?);
         body.groups.get(index)?.ready.as_deref()
     }
 
@@ -778,7 +783,7 @@ impl JitCache {
         next: Ready,
     ) -> Option<(&mut Body, u16, &mut super::ExecCodeArena)> {
         let body = self.borrowed_plans.get_mut(&caller)?.as_deref_mut()?;
-        let &index = body.by_pc.get(&pc)?;
+        let index = body.lookup_pc(pc)?;
         let head = body.groups.get_mut(usize::from(index))?;
         let begin = usize::from(head.begin);
         let first = body.steps.get(begin)?;
@@ -828,7 +833,7 @@ impl JitCache {
         pc: u32,
     ) -> Option<&super::borrowed_run::Group> {
         let body = self.reader_body(caller)?;
-        body.native_at(pc, *body.by_pc.get(&pc)?)
+        body.native_at(pc, body.lookup_pc(pc)?)
     }
 
     #[cold]
