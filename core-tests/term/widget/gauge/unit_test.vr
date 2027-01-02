@@ -2,12 +2,14 @@
 // core-tests/term/widget/gauge/unit_test.vr
 // =============================================================================
 // Conformance tests for `core.term.widget.gauge`:
-//   * TermGauge.new, percent, ratio, label_text, use_unicode, Widget.render
+//   * TermGauge.new, percent/ratio clamping, default and custom labels
+//   * Unicode sub-cell precision vs non-Unicode fill and zero-area safety
 // =============================================================================
 
 mount core.prelude.*;
 mount core.term.layout.rect.Rect;
 mount core.term.render.buffer.Buffer;
+mount core.term.widget.paragraph.TextSpan;
 mount core.term.widget.protocol.Widget;
 mount core.term.widget.gauge.TermGauge;
 
@@ -22,9 +24,50 @@ fn test_term_gauge_render_percent_and_label() {
     let rows = buf.to_lines();
     assert_eq(rows.len(), 1);
     assert(rows[0].contains("50%"));
+    assert(rows[0].contains("█"));
+}
 
-    let g2 = TermGauge.new().ratio(0.25).use_unicode(false);
-    let mut buf2 = Buffer.new(16, 1);
-    g2.render(Rect.new(0, 0, 16, 1), &mut buf2);
-    assert_eq(buf2.to_lines().len(), 1);
+@test
+fn test_term_gauge_clamping_and_default_label() {
+    let under = TermGauge.new().percent(-25);
+    let mut buf_under = Buffer.new(12, 1);
+    under.render(Rect.new(0, 0, 12, 1), &mut buf_under);
+    let row_under = buf_under.to_lines()[0];
+    assert(row_under.contains("0%"));
+    assert(!row_under.contains("█"));
+
+    let over = TermGauge.new().percent(150);
+    let mut buf_over = Buffer.new(12, 1);
+    over.render(Rect.new(0, 0, 12, 1), &mut buf_over);
+    let row_over = buf_over.to_lines()[0];
+    assert(row_over.contains("100%"));
+    assert(row_over.contains("█"));
+}
+
+@test
+fn test_term_gauge_unicode_subcell_vs_ascii_and_zero_area() {
+    // Width 10 * 0.25 = 2.5 columns -> 2 full blocks + fill_chars[4] ("▋") in Unicode mode.
+    let g_uni = TermGauge.new()
+        .ratio(0.25)
+        .label(TextSpan.raw("".to_text()))
+        .use_unicode(true);
+    let mut buf_uni = Buffer.new(10, 1);
+    g_uni.render(Rect.new(0, 0, 10, 1), &mut buf_uni);
+    let row_uni = buf_uni.to_lines()[0];
+    assert(row_uni.contains("█"));
+    assert(row_uni.contains("▋"));
+
+    let g_plain = TermGauge.new()
+        .ratio(0.25)
+        .label(TextSpan.raw("".to_text()))
+        .use_unicode(false);
+    let mut buf_plain = Buffer.new(10, 1);
+    g_plain.render(Rect.new(0, 0, 10, 1), &mut buf_plain);
+    let row_plain = buf_plain.to_lines()[0];
+    assert(row_plain.contains("█"));
+    assert(!row_plain.contains("▋"));
+
+    let mut buf_zero = Buffer.new(10, 1);
+    g_uni.render(Rect.new(0, 0, 0, 1), &mut buf_zero);
+    assert(!buf_zero.to_lines()[0].contains("█"));
 }

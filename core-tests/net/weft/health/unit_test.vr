@@ -1,8 +1,9 @@
 // =============================================================================
 // net/weft/health/unit_test.vr
 // =============================================================================
-// Unit tests for core.net.weft.health — ReadinessFlag toggle/clone and
-// Readiness aggregator registration + shutdown-token binding.
+// Unit tests for core.net.weft.health — ReadinessFlag toggle/clone,
+// LivenessHandler / ReadinessHandler HTTP status + diagnostic body, and
+// shutdown-token draining override.
 // =============================================================================
 
 // @test: unit
@@ -10,22 +11,76 @@
 // @tags: net, weft, health
 
 mount core.async.cancellation.CancellationToken;
-mount core.net.weft.health.{ReadinessFlag, ReadinessCheck, Readiness};
+mount core.net.http.{Method, Headers, StatusCode};
+mount core.net.weft.handler.{WeftRequest, Handler};
+mount core.net.weft.health.{
+    ReadinessFlag,
+    ReadinessCheck,
+    Readiness,
+    health_handlers,
+};
+
+fn health_request(path: Text) -> WeftRequest {
+    WeftRequest.new(Method.Get, path, Maybe.None, Headers.new(), [])
+}
 
 @test
-fn test_weft_health_readiness_flag_and_aggregator() {
+async fn test_weft_health_readiness_flag_toggle_and_shared_clone() {
     let flag = ReadinessFlag.new("postgres".clone());
     assert_eq(flag.name(), "postgres");
+    assert(!flag.is_ready().await);
+
     let cloned = flag.clone_handle();
     assert_eq(cloned.name(), "postgres");
 
     flag.set(true);
+    assert(cloned.is_ready().await);
+
     cloned.set(false);
-    flag.set(true);
+    assert(!flag.is_ready().await);
+}
+
+@test
+async fn test_weft_health_liveness_and_readiness_handlers() {
+    let db = ReadinessFlag.new("postgres".clone());
+    let readiness = Readiness.new();
+    readiness.add(db.clone_handle());
+
+    let (live, ready) = health_handlers(readiness.clone_handle());
+
+    let live_resp = live.handle(health_request("/_health/live".to_text())).await.unwrap();
+    assert_eq(live_resp.status_code(), StatusCode.ok());
+    assert_eq(live_resp.body_text(), "ok");
+
+    // Unready dependency produces 503 with FAIL diagnostic line.
+    let unready_resp = ready.handle(health_request("/_health/ready".to_text())).await.unwrap();
+    assert_eq(unready_resp.status_code(), StatusCode.new(503));
+    assert(unready_resp.body_text().contains("FAIL postgres"));
+
+    // Flipping dependency ready switches readiness to 200 OK.
+    db.set(true);
+    let ok_resp = ready.handle(health_request("/_health/ready".to_text())).await.unwrap();
+    assert_eq(ok_resp.status_code(), StatusCode.ok());
+    assert(ok_resp.body_text().contains("ok   postgres"));
+}
+
+@test
+async fn test_weft_health_shutdown_draining_forces_503() {
+    let db = ReadinessFlag.new("postgres".clone());
+    db.set(true);
 
     let readiness = Readiness.new();
+    readiness.add(db.clone_handle());
     let token = CancellationToken.new();
     readiness.bind_to_shutdown(&token);
+
+    let (_, ready) = health_handlers(readiness.clone_handle());
     token.cancel();
     assert(token.is_cancelled());
+
+    let resp = ready.handle(health_request("/_health/ready".to_text())).await.unwrap();
+    assert_eq(resp.status_code(), StatusCode.new(503));
+    let body = resp.body_text();
+    assert(body.contains("draining=true"));
+    assert(body.contains("ok   postgres"));
 }

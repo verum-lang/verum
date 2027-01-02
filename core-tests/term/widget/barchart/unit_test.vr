@@ -2,29 +2,94 @@
 // core-tests/term/widget/barchart/unit_test.vr
 // =============================================================================
 // Conformance tests for `core.term.widget.barchart`:
-//   * Bar.new / label / text_value, BarGroup.new / labeled
-//   * BarChart.new / empty, Widget.render into off-screen Buffer
+//   * Bar / BarGroup builders, vertical & horizontal grouped rendering
+//   * Custom value_formatter, explicit max, fractional default formatting
+//   * Empty chart, zero max, and zero-area safety
 // =============================================================================
 
 mount core.prelude.*;
+mount core.term.layout.constraint.Direction;
 mount core.term.layout.rect.Rect;
 mount core.term.render.buffer.Buffer;
 mount core.term.widget.protocol.Widget;
 mount core.term.widget.barchart.{Bar, BarGroup, BarChart};
 
+fn join_rows(buf: &Buffer) -> Text {
+    let rows = buf.to_lines();
+    let mut out = "";
+    for r in rows.iter() {
+        out = out + r + "\n";
+    }
+    out
+}
+
 @test
-fn test_barchart_groups_and_render() {
+fn test_barchart_vertical_groups_labels_and_fill() {
     let b1 = Bar.new(4.0).label("A".to_text()).text_value("4".to_text());
     let b2 = Bar.new(8.0).label("B".to_text());
-    let grp = BarGroup.labeled("Q1".to_text(), List.from([b1, b2]));
-    let chart = BarChart.new(List.from([grp]));
+    let b3 = Bar.new(2.5).label("C".to_text());
+    let g1 = BarGroup.labeled("Q1".to_text(), List.from([b1, b2]));
+    let g2 = BarGroup.new(List.from([b3])).label("Q2".to_text());
+    let chart = BarChart.new(List.from([g1, g2]))
+        .bar_width(3)
+        .bar_gap(1)
+        .group_gap(2)
+        .direction(Direction.Vertical);
 
-    let mut buf = Buffer.new(20, 6);
-    chart.render(Rect.new(0, 0, 20, 6), &mut buf);
-    assert_eq(buf.to_lines().len(), 6);
+    let mut buf = Buffer.new(24, 6);
+    chart.render(Rect.new(0, 0, 24, 6), &mut buf);
+    let rows = buf.to_lines();
+    assert_eq(rows.len(), 6);
+    let text = join_rows(&buf);
+    assert(text.contains("4"));
+    assert(text.contains("8"));
+    assert(text.contains("2.5"));
+    assert(text.contains("A"));
+    assert(text.contains("B"));
+    assert(text.contains("C"));
+    assert(text.contains("█"));
+}
 
+fn fmt_percent(v: Float) -> Text {
+    f"{v as Int}%"
+}
+
+@test
+fn test_barchart_horizontal_max_and_custom_formatter() {
+    let b1 = Bar.new(5.0).label("cpu".to_text());
+    let b2 = Bar.new(10.0).label("mem".to_text());
+    let grp = BarGroup.new(List.from([b1, b2]));
+    let chart = BarChart.new(List.from([grp]))
+        .direction(Direction.Horizontal)
+        .bar_width(1)
+        .bar_gap(0)
+        .max(10.0)
+        .value_formatter(fmt_percent);
+
+    let mut buf = Buffer.new(24, 4);
+    chart.render(Rect.new(0, 0, 24, 4), &mut buf);
+    let text = join_rows(&buf);
+    assert(text.contains("cpu"));
+    assert(text.contains("mem"));
+    assert(text.contains("5%"));
+    assert(text.contains("10%"));
+    assert(text.contains("█"));
+}
+
+@test
+fn test_barchart_empty_zero_max_and_zero_area() {
     let empty = BarChart.empty();
-    let mut buf2 = Buffer.new(10, 4);
-    empty.render(Rect.new(0, 0, 10, 4), &mut buf2);
-    assert_eq(buf2.to_lines().len(), 4);
+    let mut buf_empty = Buffer.new(10, 4);
+    empty.render(Rect.new(0, 0, 10, 4), &mut buf_empty);
+    assert(!join_rows(&buf_empty).contains("█"));
+
+    let zero_bars = BarChart.new(List.from([BarGroup.new(List.from([Bar.new(0.0)]))]));
+    let mut buf_zero = Buffer.new(10, 4);
+    zero_bars.render(Rect.new(0, 0, 10, 4), &mut buf_zero);
+    assert(!join_rows(&buf_zero).contains("█"));
+
+    let nonempty = BarChart.new(List.from([BarGroup.new(List.from([Bar.new(5.0)]))]));
+    let mut buf_clip = Buffer.new(10, 4);
+    nonempty.render(Rect.new(0, 0, 0, 4), &mut buf_clip);
+    assert(!join_rows(&buf_clip).contains("█"));
 }

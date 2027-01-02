@@ -2,30 +2,91 @@
 // core-tests/net/tls13/keyschedule/derive_secret/unit_test.vr — RFC 8446 §7.1
 // =============================================================================
 
+mount core.hash.crypto.sha256.{Sha256};
+mount core.hash.crypto.sha384.{Sha384};
 mount core.net.tls13.cipher_suite.{HashKind};
 mount core.net.tls13.keyschedule.derive_secret.{
-    LABEL_DERIVED, LABEL_CLIENT_HS_TRAFFIC, LABEL_SERVER_HS_TRAFFIC,
+    LABEL_DERIVED, LABEL_EXT_BINDER, LABEL_RES_BINDER,
+    LABEL_CLIENT_EARLY_TRAFFIC, LABEL_EARLY_EXPORTER_MASTER,
+    LABEL_CLIENT_HS_TRAFFIC, LABEL_SERVER_HS_TRAFFIC,
+    LABEL_CLIENT_AP_TRAFFIC, LABEL_SERVER_AP_TRAFFIC,
+    LABEL_EXPORTER_MASTER, LABEL_RESUMPTION_MASTER,
+    LABEL_TRAFFIC_UPD, LABEL_FINISHED, LABEL_KEY, LABEL_IV, LABEL_RESUMPTION,
     derive_secret, derive_secret_with_empty_transcript,
 };
 
 @test
-fn test_tls13_derive_secret_sha256_and_sha384() {
+fn test_tls13_label_constants_rfc8446() {
     assert_eq(LABEL_DERIVED.len(), 7);
+    assert_eq(LABEL_DERIVED[0], 0x64_u8); // 'd'
+    assert_eq(LABEL_EXT_BINDER.len(), 10);
+    assert_eq(LABEL_RES_BINDER.len(), 10);
+    assert_eq(LABEL_CLIENT_EARLY_TRAFFIC.len(), 11);
+    assert_eq(LABEL_EARLY_EXPORTER_MASTER.len(), 12);
     assert_eq(LABEL_CLIENT_HS_TRAFFIC.len(), 12);
     assert_eq(LABEL_SERVER_HS_TRAFFIC.len(), 12);
+    assert_eq(LABEL_CLIENT_AP_TRAFFIC.len(), 12);
+    assert_eq(LABEL_SERVER_AP_TRAFFIC.len(), 12);
+    assert_eq(LABEL_EXPORTER_MASTER.len(), 10);
+    assert_eq(LABEL_RESUMPTION_MASTER.len(), 10);
+    assert_eq(LABEL_TRAFFIC_UPD.len(), 11);
+    assert_eq(LABEL_FINISHED.len(), 8);
+    assert_eq(LABEL_KEY.len(), 3);
+    assert_eq(LABEL_IV.len(), 2);
+    assert_eq(LABEL_RESUMPTION.len(), 10);
+    assert_eq(LABEL_KEY[0], 0x6B_u8); // 'k'
+    assert_eq(LABEL_IV[0], 0x69_u8);  // 'i'
+}
 
+@test
+fn test_tls13_derive_secret_determinism_and_domain_separation() {
     let secret256: [Byte; 32] = [0x44_u8; 32];
-    let hash256: [Byte; 32] = [0x55_u8; 32];
-    let c_hs = derive_secret(HashKind.Sha256, &secret256[..], &LABEL_CLIENT_HS_TRAFFIC[..], &hash256[..]).unwrap();
-    let s_hs = derive_secret(HashKind.Sha256, &secret256[..], &LABEL_SERVER_HS_TRAFFIC[..], &hash256[..]).unwrap();
-    assert_eq(c_hs.len(), 32);
+    let hash_a: [Byte; 32] = [0x55_u8; 32];
+    let mut hash_b: [Byte; 32] = [0x55_u8; 32];
+    hash_b[31] = 0x54_u8;
+
+    let c_hs1 = derive_secret(HashKind.Sha256, &secret256[..], &LABEL_CLIENT_HS_TRAFFIC[..], &hash_a[..]).unwrap();
+    let c_hs2 = derive_secret(HashKind.Sha256, &secret256[..], &LABEL_CLIENT_HS_TRAFFIC[..], &hash_a[..]).unwrap();
+    let s_hs = derive_secret(HashKind.Sha256, &secret256[..], &LABEL_SERVER_HS_TRAFFIC[..], &hash_a[..]).unwrap();
+    let c_hs_alt = derive_secret(HashKind.Sha256, &secret256[..], &LABEL_CLIENT_HS_TRAFFIC[..], &hash_b[..]).unwrap();
+
+    assert_eq(c_hs1.len(), 32);
     assert_eq(s_hs.len(), 32);
-    assert(c_hs[0] != s_hs[0] || c_hs[1] != s_hs[1]);
+    // Deterministic for identical inputs.
+    for i in 0..32 {
+        assert_eq(c_hs1[i], c_hs2[i]);
+    }
+    // Distinct labels and distinct transcript hashes produce distinct secrets.
+    assert(c_hs1[0] != s_hs[0] || c_hs1[1] != s_hs[1]);
+    assert(c_hs1[0] != c_hs_alt[0] || c_hs1[1] != c_hs_alt[1]);
 
-    let empty256 = derive_secret_with_empty_transcript(HashKind.Sha256, &secret256[..], &LABEL_DERIVED[..]).unwrap();
-    assert_eq(empty256.len(), 32);
-
+    // SHA-384 produces 48-byte outputs with domain separation.
     let secret384: [Byte; 48] = [0x66_u8; 48];
-    let empty384 = derive_secret_with_empty_transcript(HashKind.Sha384, &secret384[..], &LABEL_DERIVED[..]).unwrap();
-    assert_eq(empty384.len(), 48);
+    let hash384: [Byte; 48] = [0x77_u8; 48];
+    let ap_c = derive_secret(HashKind.Sha384, &secret384[..], &LABEL_CLIENT_AP_TRAFFIC[..], &hash384[..]).unwrap();
+    let ap_s = derive_secret(HashKind.Sha384, &secret384[..], &LABEL_SERVER_AP_TRAFFIC[..], &hash384[..]).unwrap();
+    assert_eq(ap_c.len(), 48);
+    assert_eq(ap_s.len(), 48);
+    assert(ap_c[0] != ap_s[0] || ap_c[1] != ap_s[1]);
+}
+
+@test
+fn test_tls13_derive_secret_empty_transcript_equivalence() {
+    let secret256: [Byte; 32] = [0x11_u8; 32];
+    let via_helper256 = derive_secret_with_empty_transcript(HashKind.Sha256, &secret256[..], &LABEL_DERIVED[..]).unwrap();
+    let empty_hash256 = Sha256.digest(&[]);
+    let explicit256 = derive_secret(HashKind.Sha256, &secret256[..], &LABEL_DERIVED[..], &empty_hash256[..]).unwrap();
+    assert_eq(via_helper256.len(), 32);
+    for i in 0..32 {
+        assert_eq(via_helper256[i], explicit256[i]);
+    }
+
+    let secret384: [Byte; 48] = [0x22_u8; 48];
+    let via_helper384 = derive_secret_with_empty_transcript(HashKind.Sha384, &secret384[..], &LABEL_DERIVED[..]).unwrap();
+    let empty_hash384 = Sha384.digest(&[]);
+    let explicit384 = derive_secret(HashKind.Sha384, &secret384[..], &LABEL_DERIVED[..], &empty_hash384[..]).unwrap();
+    assert_eq(via_helper384.len(), 48);
+    for i in 0..48 {
+        assert_eq(via_helper384[i], explicit384[i]);
+    }
 }

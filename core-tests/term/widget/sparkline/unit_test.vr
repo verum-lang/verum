@@ -2,7 +2,9 @@
 // core-tests/term/widget/sparkline/unit_test.vr
 // =============================================================================
 // Conformance tests for `core.term.widget.sparkline`:
-//   * Sparkline.new / empty, max, direction, bar_set, Widget.render
+//   * SparkDirection LeftToRight vs RightToLeft column ordering
+//   * Multi-row height scaling with auto-max vs explicit max
+//   * Empty data, all-zero values, BarSet variants, and zero-area safety
 // =============================================================================
 
 mount core.prelude.*;
@@ -12,20 +14,67 @@ mount core.term.widget.protocol.Widget;
 mount core.term.widget.sparkline.{Sparkline, SparkDirection, BarSet};
 
 @test
-fn test_sparkline_render_directions_and_bar_sets() {
-    let sp = Sparkline.new(List.from([0.0, 2.0, 4.0, 8.0, 6.0]))
+fn test_sparkline_ltr_vs_rtl_ordering() {
+    let data = List.from([1.0, 4.0, 8.0]);
+    let sp_ltr = Sparkline.new(data.clone())
         .max(8.0)
         .direction(SparkDirection.LeftToRight)
         .bar_set(BarSet.Full);
-    let mut buf = Buffer.new(10, 2);
-    sp.render(Rect.new(0, 0, 10, 2), &mut buf);
-    assert_eq(buf.to_lines().len(), 2);
+    let mut buf_ltr = Buffer.new(3, 1);
+    sp_ltr.render(Rect.new(0, 0, 3, 1), &mut buf_ltr);
+    let row_ltr = buf_ltr.to_lines()[0];
 
     let sp_rtl = Sparkline.empty()
-        .data(List.from([1.0, 3.0, 5.0]))
+        .data(data)
+        .max(8.0)
         .direction(SparkDirection.RightToLeft)
         .bar_set(BarSet.Half);
-    let mut buf2 = Buffer.new(6, 1);
-    sp_rtl.render(Rect.new(0, 0, 6, 1), &mut buf2);
-    assert_eq(buf2.to_lines().len(), 1);
+    let mut buf_rtl = Buffer.new(3, 1);
+    sp_rtl.render(Rect.new(0, 0, 3, 1), &mut buf_rtl);
+    let row_rtl = buf_rtl.to_lines()[0];
+
+    assert(row_ltr.contains("█"));
+    assert(row_rtl.contains("█"));
+    assert(row_ltr != row_rtl);
+}
+
+@test
+fn test_sparkline_multirow_auto_max_and_explicit_max() {
+    let data = List.from([0.0, 4.0, 8.0]);
+
+    // Auto-max = 8.0 -> rightmost column fills both rows with full blocks.
+    let sp_auto = Sparkline.new(data.clone());
+    let mut buf_auto = Buffer.new(3, 2);
+    sp_auto.render(Rect.new(0, 0, 3, 2), &mut buf_auto);
+    let rows_auto = buf_auto.to_lines();
+    assert_eq(rows_auto.len(), 2);
+    assert(rows_auto[0].contains("█"));
+    assert(rows_auto[1].contains("█"));
+
+    // Explicit max = 16.0 -> peak 8.0 reaches 50% (bottom row only; top row blank).
+    let sp_capped = Sparkline.new(data).max(16.0);
+    let mut buf_capped = Buffer.new(3, 2);
+    sp_capped.render(Rect.new(0, 0, 3, 2), &mut buf_capped);
+    let rows_capped = buf_capped.to_lines();
+    assert(!rows_capped[0].contains("█"));
+    assert(rows_capped[1].contains("█"));
+}
+
+@test
+fn test_sparkline_empty_all_zero_and_zero_area() {
+    let empty = Sparkline.empty().bar_set(BarSet.Braille);
+    let mut buf_empty = Buffer.new(6, 2);
+    empty.render(Rect.new(0, 0, 6, 2), &mut buf_empty);
+    assert(!buf_empty.to_lines()[0].contains("█"));
+    assert(!buf_empty.to_lines()[1].contains("█"));
+
+    let zeros = Sparkline.new(List.from([0.0, 0.0, 0.0]));
+    let mut buf_zeros = Buffer.new(6, 1);
+    zeros.render(Rect.new(0, 0, 6, 1), &mut buf_zeros);
+    assert(!buf_zeros.to_lines()[0].contains("█"));
+
+    let nonempty = Sparkline.new(List.from([5.0, 10.0]));
+    let mut buf_clip = Buffer.new(6, 2);
+    nonempty.render(Rect.new(0, 0, 0, 2), &mut buf_clip);
+    assert(!buf_clip.to_lines()[1].contains("█"));
 }

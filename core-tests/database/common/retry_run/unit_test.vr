@@ -1,10 +1,16 @@
 // =============================================================================
-// core-tests/database/common/retry_run/unit_test.vr — run_with_retry_sync
+// core-tests/database/common/retry_run/unit_test.vr — retry combinators
 // =============================================================================
 
+mount core.sync.atomic.{AtomicInt, MemoryOrdering};
 mount core.database.common.error.{DbError, TimeoutPhase};
-mount core.database.common.retry.{RetryPolicy};
-mount core.database.common.retry_run.{run_with_retry_sync};
+mount core.database.common.retry.{RetryPolicy, RetryAttemptInfo};
+mount core.database.common.retry_run.{
+    run_with_retry_sync,
+    run_with_retry_inspect_sync,
+    run_with_retry,
+    run_with_retry_inspect,
+};
 
 @test
 fn test_database_retry_run_sync_paths() {
@@ -14,12 +20,16 @@ fn test_database_retry_run_sync_paths() {
     assert_eq(ok_val, 77);
 
     // Non-retryable error returns immediately without retrying.
+    let calls = Shared.new(AtomicInt.new(0));
+    let calls_body = calls.clone();
     match run_with_retry_sync(RetryPolicy.default(), || -> Result<Int, DbError> {
+        calls_body.fetch_add(1, MemoryOrdering.SeqCst);
         Result.Err(DbError.Cancelled)
     }) {
         Result.Err(e) => assert(!e.is_retryable()),
         Result.Ok(_) => panic("expected Cancelled error"),
     }
+    assert_eq(calls.load(MemoryOrdering.SeqCst), 1);
 
     // Disabled policy executes once and returns retryable error without sleeping.
     match run_with_retry_sync(RetryPolicy.disabled(), || -> Result<Int, DbError> {
@@ -28,4 +38,61 @@ fn test_database_retry_run_sync_paths() {
         Result.Err(e) => assert(e.is_retryable()),
         Result.Ok(_) => panic("expected TimedOut error"),
     }
+}
+
+fn verify_retry_info(info: RetryAttemptInfo) {
+    assert(info.attempt >= 1);
+    assert(info.next_delay_ms >= 0);
+    assert(info.last_error != "");
+}
+
+@test
+fn test_database_retry_run_inspect_sync_transient_recovery() {
+    let calls = Shared.new(AtomicInt.new(0));
+    let calls_body = calls.clone();
+
+    let policy = RetryPolicy.default().with_seed(42);
+    let val = run_with_retry_inspect_sync(
+        policy,
+        || -> Result<Int, DbError> {
+            let prev = calls_body.fetch_add(1, MemoryOrdering.SeqCst);
+            if prev < 2 {
+                Result.Err(DbError.TimedOut { phase: TimeoutPhase.TpAcquire })
+            } else {
+                Result.Ok(99)
+            }
+        },
+        verify_retry_info,
+    ).unwrap();
+
+    assert_eq(val, 99);
+    assert_eq(calls.load(MemoryOrdering.SeqCst), 3);
+}
+
+@test
+async fn test_database_retry_run_async_recovery_and_inspect() {
+    let calls = Shared.new(AtomicInt.new(0));
+    let calls_body = calls.clone();
+
+    let policy = RetryPolicy.default().with_seed(7);
+    let val = run_with_retry_inspect(
+        policy,
+        || -> Result<Int, DbError> {
+            let prev = calls_body.fetch_add(1, MemoryOrdering.SeqCst);
+            if prev == 0 {
+                Result.Err(DbError.TimedOut { phase: TimeoutPhase.TpStatement })
+            } else {
+                Result.Ok(123)
+            }
+        },
+        verify_retry_info,
+    ).await.unwrap();
+
+    assert_eq(val, 123);
+    assert_eq(calls.load(MemoryOrdering.SeqCst), 2);
+
+    let immediate = run_with_retry(RetryPolicy.disabled(), || -> Result<Int, DbError> {
+        Result.Ok(5)
+    }).await.unwrap();
+    assert_eq(immediate, 5);
 }
