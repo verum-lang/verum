@@ -2,13 +2,14 @@
 //! dispatch leaves a forwarding frame. Record the non-publication of that
 //! first implicit reference, never a permission to release its referent.
 //! This is only useful with a separate proof excluding explicit aliases.
-use super::{FunctionId, InterpreterState, Locals, Maybe, Reg, Value, eligible};
+use super::{FunctionId, InterpreterState, LastWire, Locals, Maybe, Reg, Value, eligible};
 use crate::{bytecode::decode_instruction, instruction::Instruction as I};
 
 #[derive(Default)]
 pub(super) struct History {
     first: Maybe<(Reg, u32, FunctionId)>,
     pub(super) by_value: u64,
+    forwarder: LastWire<Forwarder, ()>,
 }
 
 impl History {
@@ -29,6 +30,35 @@ impl History {
                 self.first = Some((slot, pc, target));
             }
         }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Forwarder {
+    function: FunctionId,
+    width: u16,
+    resume: u32,
+    receiver: Reg,
+    output: Reg,
+}
+
+impl Forwarder {
+    fn prove(module: &crate::VbcModule, site: Self) -> Maybe<()> {
+        let desc = module.get_function(site.function)?;
+        if desc.id != site.function
+            || desc.params.len() != 1
+            || !desc.contexts.is_empty()
+            || desc.closure_capture_count.is_some()
+            || desc.is_generator
+            || site.width != desc.register_count
+        {
+            return None;
+        }
+        let start = desc.bytecode_offset as usize;
+        let body = module
+            .bytecode
+            .get(start..start.checked_add(desc.bytecode_length as usize)?)?;
+        forwards(body, site.width, site.resume, site.receiver, site.output).then_some(())
     }
 }
 
@@ -117,7 +147,7 @@ impl Locals {
     }
 
     fn forwards_value(
-        state: &InterpreterState,
+        state: &mut InterpreterState,
         slot: Reg,
         pc: u32,
         register: Reg,
@@ -126,7 +156,6 @@ impl Locals {
     ) -> Maybe<()> {
         let root = state.call_stack.parent()?;
         let f = state.call_stack.current()?;
-        let desc = state.module.get_function(f.function)?;
         let addr = state.registers.physical_slot(u32::from(slot.0));
         let arg = state.get_reg(register);
         if state.call_stack.depth() != 2
@@ -138,13 +167,7 @@ impl Locals {
             || f.caller_base != 0
             || f.reg_base != u32::from(root.reg_count)
             || !f.parameter_convention_checked
-            || desc.id != f.function
             || !eligible(state, f.function)
-            || desc.params.len() != 1
-            || !desc.contexts.is_empty()
-            || desc.closure_capture_count.is_some()
-            || desc.is_generator
-            || f.reg_count != desc.register_count
             || register.0 >= f.reg_count
             || !arg.is_cbgr_regref()
             || arg.cbgr_regref_is_mut()
@@ -155,12 +178,18 @@ impl Locals {
         {
             return None;
         }
-        let start = desc.bytecode_offset as usize;
-        let body = state
-            .module
-            .bytecode
-            .get(start..start.checked_add(desc.bytecode_length as usize)?)?;
-        forwards(body, f.reg_count, f.pc, register, dst).then_some(())
+        let site = Forwarder {
+            function: f.function,
+            width: f.reg_count,
+            resume: f.pc,
+            receiver: register,
+            output: dst,
+        };
+        state.transient.local_lists.receivers.forwarder.resolve(
+            &state.module,
+            site,
+            Forwarder::prove,
+        )
     }
 }
 

@@ -358,7 +358,17 @@ fn temporary_text_issue_does_not_survive_an_interruption_or_nested_dispatch() {
         0,
     );
     module.header.function_table_count = 1;
-    for action in ["interrupt", "callback", "slot", "readmit", "diagnostics"] {
+    for action in [
+        "interrupt",
+        "callback",
+        "slot",
+        "readmit",
+        "diagnostics",
+        "alias",
+        "stale_alias",
+        "resume",
+        "module",
+    ] {
         let mut vm = InterpreterImage::decode(&serialize_module(&module).unwrap())
             .unwrap()
             .instantiate(InterpreterConfig::default())
@@ -389,14 +399,33 @@ fn temporary_text_issue_does_not_survive_an_interruption_or_nested_dispatch() {
         let text = Value::from_ptr(s.heap.alloc_text(b"fresh inline body").unwrap().as_ptr());
         let result = wrap_in_variant(s, "Result", 0, &[text]).unwrap();
         let live = s.heap.object_count();
-        if action == "diagnostics" {
-            s.config.trace_enabled = true;
-        }
         assert!(caller(&s.module, FunctionId(0), s.pc()).is_some());
+        // Warm the static proof but discard the actual grant. Even the same
+        // publication in this frame must acquire a fresh permission.
+        Locals::fresh_text_variant(s, result, text);
+        assert!(s.transient.local_lists.text.active.take().is_some());
+        assert!(s.transient.local_lists.text.publication.0.is_some());
+        match action {
+            "diagnostics" => s.config.trace_enabled = true,
+            "alias" | "stale_alias" => {
+                let generation = s.registers.get_generation(5);
+                s.set_reg(Reg(7), Value::cbgr_regref(5, generation, false));
+                if action == "stale_alias" {
+                    s.registers.bump_generation(5);
+                }
+            }
+            "resume" => s.set_pc(s.pc() + 1),
+            "module" => {
+                // Alias the ids but change the bytecode in a distinct Arc.
+                s.module = std::sync::Arc::new(image(&[I::RetV], 0));
+                assert!(!super::super::eligible(s, FunctionId(0)));
+            }
+            _ => {}
+        }
         Locals::fresh_text_variant(s, result, text);
         assert_eq!(
             s.transient.local_lists.text.active.is_some(),
-            action != "diagnostics",
+            matches!(action, "interrupt" | "callback" | "readmit" | "slot"),
             "{action}"
         );
         match action {
@@ -405,7 +434,14 @@ fn temporary_text_issue_does_not_survive_an_interruption_or_nested_dispatch() {
                 let saved = s.transient.enter(1, &s.module);
                 s.transient.leave(saved);
             }
-            "readmit" => s.transient.admit(&s.module, s.module.functions.len()),
+            "readmit" => {
+                s.transient.admit(&s.module, s.module.functions.len());
+                assert!(s.transient.local_lists.text.publication.0.is_none());
+            }
+            "module" => {
+                s.bind_image();
+                assert!(s.transient.local_lists.text.publication.0.is_none());
+            }
             "slot" => {
                 s.registers.bump_generation(5);
                 let p = s.transient.local_lists.text.active.take().unwrap();

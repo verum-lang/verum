@@ -36,6 +36,7 @@ fn includes(args: RegRange, reg: Reg) -> bool {
         .is_some_and(|i| i < u16::from(args.count))
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct Site {
     pub variant: Reg,
     pub owner: Reg,

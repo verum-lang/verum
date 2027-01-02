@@ -78,6 +78,38 @@ impl PlanCache {
     }
 }
 
+// A root and its immediate forwarder have one active site per role.
+// Keep only the last wire answer, including rejection. No slot index
+// escapes this lookup, so eviction can only cause another proof. Replacing
+// or readmitting the image resets Locals. Callers must check eligibility
+// before lookup and acquire every dynamic permission on each visit.
+struct LastWire<K, P>(Maybe<(K, Maybe<P>)>);
+
+impl<K, P> Default for LastWire<K, P> {
+    fn default() -> Self {
+        Self(None)
+    }
+}
+
+impl<K: Copy + Eq, P: Copy> LastWire<K, P> {
+    #[inline]
+    fn resolve(
+        &mut self,
+        module: &crate::VbcModule,
+        key: K,
+        prove: fn(&crate::VbcModule, K) -> Maybe<P>,
+    ) -> Maybe<P> {
+        if let Some((saved, result)) = self.0
+            && saved == key
+        {
+            return result;
+        }
+        let result = prove(module, key);
+        self.0 = Some((key, result));
+        result
+    }
+}
+
 // Single-use evidence for the immediate NewList store. The previous
 // receiver loan was fully checked, destroyed and its slot invalidated.
 pub(in crate::interpreter) struct RetiredLoan {

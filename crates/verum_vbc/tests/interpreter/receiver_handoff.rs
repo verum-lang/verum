@@ -87,3 +87,64 @@ fn a_tail_transfer_cannot_authenticate_a_replacement_frame() {
     h.next_call();
     assert!(h.first.is_none());
 }
+
+#[test]
+fn receiver_wire_reuses_only_the_exact_positive_or_negative_site() {
+    use crate::{
+        VbcModule,
+        module::{FunctionDescriptor, ParamDescriptor},
+    };
+    let (body, resume) = wrapper(&[], &[I::Ret { value: Reg(1) }]);
+    let mut m = VbcModule::new("receiver".into());
+    let mut f = FunctionDescriptor::new(m.intern_string("forward"));
+    f.id = FunctionId(0);
+    f.register_count = 3;
+    f.params.push(ParamDescriptor::default());
+    f.bytecode_length = body.len() as u32;
+    m.bytecode = body.into();
+    m.add_function(f);
+    let site = Forwarder {
+        function: FunctionId(0),
+        width: 3,
+        resume,
+        receiver: Reg(0),
+        output: Reg(1),
+    };
+    let mut h = History::default();
+    for wrong in [
+        Forwarder {
+            function: FunctionId(1),
+            ..site
+        },
+        Forwarder { width: 4, ..site },
+        Forwarder {
+            resume: resume + 1,
+            ..site
+        },
+        Forwarder {
+            receiver: Reg(1),
+            ..site
+        },
+        Forwarder {
+            output: Reg(2),
+            ..site
+        },
+    ] {
+        assert_eq!(h.forwarder.resolve(&m, site, Forwarder::prove), Some(()));
+        h.grant(Reg(2), Some(site.function), 8);
+        h.resume(0);
+        assert!(h.first.is_none());
+        assert_eq!(h.by_value, 0);
+        assert_eq!(
+            h.forwarder
+                .resolve(&m, site, |_, _| panic!("reproved forwarder")),
+            Some(())
+        );
+        assert_eq!(h.forwarder.resolve(&m, wrong, Forwarder::prove), None);
+        assert_eq!(
+            h.forwarder
+                .resolve(&m, wrong, |_, _| panic!("retried rejection")),
+            None
+        );
+    }
+}

@@ -3,8 +3,8 @@
 //! descriptor proof. Any missing edge, suspension, error or nested dispatch
 //! loses the permission. No cleanup is inferred from a return type.
 use super::{
-    Allocation, FunctionId, InterpreterState, Locals, Maybe, OBJECT_HEADER_SIZE, Reg, Value,
-    eligible, slot_generation,
+    Allocation, FunctionId, InterpreterState, LastWire, Locals, Maybe, OBJECT_HEADER_SIZE, Reg,
+    Value, eligible, slot_generation,
 };
 use crate::{
     TypeId,
@@ -22,6 +22,8 @@ use proof::{Role, Site};
 pub(super) struct Owners {
     origin: Maybe<FunctionId>,
     active: Maybe<Loan>,
+    publication: LastWire<(FunctionId, u32), Site>,
+    projection: LastWire<FunctionId, u32>,
     bodies: ProofSlots<(FunctionId, Role), (), 32>,
 }
 
@@ -86,7 +88,7 @@ impl Owners {
 }
 
 impl Loan {
-    fn issue(state: &InterpreterState, wrapper: Value, text: Value) -> Maybe<Self> {
+    fn issue(state: &mut InterpreterState, wrapper: Value, text: Value) -> Maybe<Self> {
         let frame = state.call_stack.current()?;
         if state.call_stack.depth() != 1
             || frame.reg_base != 0
@@ -95,20 +97,30 @@ impl Loan {
             || frame.operand_end != u32::MAX
             || state.transient.local_lists.text_origin() != Some(frame.function)
             || state.registers.top() != usize::from(frame.reg_count)
-            || !matches!(
-                crate::drop_plan::build(&state.module, &crate::TypeRef::Concrete(TypeId::TEXT)),
-                Ok(crate::drop_plan::DropPlan::Text)
-            )
             || !wrapper.is_regular_ptr()
             || !text.is_regular_ptr()
         {
             return None;
         }
-        let site = proof::caller(&state.module, frame.function, frame.pc)?;
+        let site = state.transient.local_lists.text.publication.resolve(
+            &state.module,
+            (frame.function, frame.pc),
+            |module, (id, pc)| {
+                let crate::drop_plan::DropPlan::Text =
+                    crate::drop_plan::build(module, &crate::TypeRef::Concrete(TypeId::TEXT))
+                        .ok()?
+                else {
+                    return None;
+                };
+                proof::caller(module, id, pc)
+            },
+        )?;
         if site.owner.0 >= frame.reg_count
             || !state.get_reg(site.owner).is_unit()
             || frame.receiver_may_be_borrowed(site.owner)
-            || !state.registers.no_slot_refs(frame.reg_base, [site.owner, site.variant])
+            || !state
+                .registers
+                .no_slot_refs(frame.reg_base, [site.owner, site.variant])
         {
             return None;
         }
@@ -177,7 +189,7 @@ impl Loan {
 
     fn selected(
         &mut self,
-        state: &InterpreterState,
+        state: &mut InterpreterState,
         target: FunctionId,
         shape: Receiver,
         reg: Reg,
@@ -214,7 +226,12 @@ impl Loan {
                 {
                     return None;
                 }
-                self.phase = Phase::Moving(target, proof::projection(&state.module, target)?);
+                let resume = state.transient.local_lists.text.projection.resolve(
+                    &state.module,
+                    target,
+                    proof::projection,
+                )?;
+                self.phase = Phase::Moving(target, resume);
             }
             (Phase::Extracted, 1)
                 if f.function == self.caller
@@ -443,7 +460,7 @@ impl Locals {
     // Synchronous argument evaluation may run a nested VM *before*
     // the allocation exists. Retain only the history of the suspended
     // frame, never an issued loan, a reachability result or a drop right.
-    // The producer still checks the full prefix, slots and roots again.
+    // The producer still requires the exact prefix and rechecks slots and roots.
     pub(in crate::interpreter) fn suspended_origin(
         state: &InterpreterState,
         depth: usize,
