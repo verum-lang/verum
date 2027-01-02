@@ -40,6 +40,15 @@ pub(super) struct ReaderGuard {
 }
 
 impl ReaderGuard {
+    // Caller and producer have independent discovery bounds, but use one
+    // verified prefix of the same image. Preserve the caller of every site,
+    // including calls at the same operand PC in different functions.
+    pub(super) fn with_producer(mut self, producer: Self) -> Maybe<Self> {
+        self.highest = Some(FunctionId(self.highest?.0.max(producer.highest?.0)));
+        self.observed.extend(producer.observed);
+        Some(self)
+    }
+
     pub(super) fn permitted(&self, state: &InterpreterState) -> bool {
         self.permitted_with(state, verified_entry)
     }

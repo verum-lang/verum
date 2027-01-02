@@ -345,6 +345,55 @@ fn a_cold_non_forwarding_call_must_still_be_inside_the_verified_prefix() {
 }
 
 #[test]
+fn return_guard_joins_prefixes_without_merging_equal_pcs_across_frames() {
+    use crate::interpreter::transient::verified_return;
+    let mut module = fixture();
+    let first = reader(&mut module, Mutability::Immutable, &[I::RetV]);
+    let second = reader(&mut module, Mutability::Immutable, &[I::RetV]);
+    let mut state = InterpreterState::new(std::sync::Arc::new(module));
+    state.registers.prepare_entry();
+    let guard = |id, observed| {
+        let mut checks = RecordReaders::default();
+        checks.require_verified(id);
+        if observed {
+            checks.require_observed(id, 17).unwrap();
+        }
+        checks.finish().unwrap()
+    };
+    for (caller, producer) in [(first, second), (second, first)] {
+        let pair = |observed| {
+            guard(caller, observed)
+                .with_producer(guard(producer, observed))
+                .unwrap()
+        };
+        let direct = pair(false);
+        let unresolved = pair(true);
+        assert_eq!(
+            unresolved.observed.as_slice(),
+            &[(caller, 17), (producer, 17)]
+        );
+        for (verified, expected) in [(1, false), (2, true), (0, false)] {
+            state.transient.admit(&state.module, verified);
+            let previous = state.transient.enter(0, &state.module);
+            assert_eq!(direct.permitted_with(&state, verified_return), expected);
+            assert!(!unresolved.permitted_with(&state, verified_return));
+            state.transient.leave(previous);
+            assert!(!direct.permitted_with(&state, verified_return));
+        }
+    }
+    assert!(
+        guard(first, false)
+            .with_producer(ReaderGuard::default())
+            .is_none()
+    );
+    assert!(
+        ReaderGuard::default()
+            .with_producer(guard(first, false))
+            .is_none()
+    );
+}
+
+#[test]
 fn failed_reader_does_not_raise_a_previously_proved_prefix() {
     let mut module = fixture();
     let mode = Mutability::Immutable;

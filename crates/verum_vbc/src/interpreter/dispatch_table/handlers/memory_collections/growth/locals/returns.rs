@@ -97,8 +97,9 @@ impl Locals {
             output: frame.return_reg,
         };
         if *length > capacity as u64
-            || !eligible(state, site.producer)
-            || !eligible(state, site.caller)
+            // The verified function IDs form a dense prefix. Check both
+            // frames before accessing the cache, then the full plan below.
+            || !eligible(state, FunctionId(site.producer.0.max(site.caller.0)))
             || !frame.parameter_convention_checked
             || !parent.parameter_convention_checked
             || frame.operand_end != u32::MAX

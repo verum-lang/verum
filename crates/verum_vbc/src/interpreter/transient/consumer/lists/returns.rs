@@ -19,15 +19,13 @@ pub(in crate::interpreter) struct ReturnPlan {
     pub after_ret: u32,
     pub after_cleanup: Maybe<u32>,
     pub length: usize,
-    producer_calls: ReaderGuard,
-    caller_calls: ReaderGuard,
+    calls: ReaderGuard,
 }
 
 impl ReturnPlan {
     pub fn permitted(&self, state: &InterpreterState) -> bool {
         use crate::interpreter::transient::verified_return;
-        self.caller_calls.permitted_with(state, verified_return)
-            && self.producer_calls.permitted_with(state, verified_return)
+        self.calls.permitted_with(state, verified_return)
     }
 
     pub fn prove(
@@ -209,21 +207,25 @@ impl ReturnPlan {
             covers_reads(consume, start, binding, ty, Some(store))?;
             confined_reader(consume, store, [output, binding, slot])?;
         }
-        drop_seen.then_some(Self {
+        if !drop_seen {
+            return None;
+        }
+        let producer_calls = private_calls(module, producer, &make)?;
+        Some(Self {
             producer_local,
             binding,
             reader: reader.map(|(slot, _)| slot),
             after_ret,
             after_cleanup: consume.terminal_cleanup(output),
             length: *length as usize,
-            producer_calls: private_calls(module, producer, &make)?,
-            caller_calls: call_guard(
+            calls: call_guard(
                 module,
                 caller,
                 consume,
                 &caller_history(consume, start)?,
                 Some((call.pc + 1).try_into().ok()?),
-            )?,
+            )?
+            .with_producer(producer_calls)?,
         })
     }
 }
