@@ -2,7 +2,7 @@
 // core-tests/hash/fast/murmur3/unit_test.vr — MurmurHash3 32-bit & 128-bit
 // =============================================================================
 
-mount core.hash.fast.murmur3.{murmur3_32, murmur3_128};
+mount core.hash.fast.murmur3.{Murmur3Hash128, murmur3_32, murmur3_128};
 
 @test
 fn test_murmur3_32_and_128_determinism_and_seeds() {
@@ -21,4 +21,42 @@ fn test_murmur3_32_and_128_determinism_and_seeds() {
     assert_eq(h128_a.low(), h128_b.low());
     assert_eq(h128_a.high(), h128_b.high());
     assert(h128_a.low() != h128_c.low() || h128_a.high() != h128_c.high());
+}
+
+@test
+fn test_murmur3_32_canonical_vectors_and_all_tail_lengths() {
+    // Reference MurmurHash3_x86_32 vectors covering tail lengths 0, 1, 2, 3 and multi-block bodies.
+    assert_eq(murmur3_32(&[], 0_u32), 0x00000000_u32);
+    assert_eq(murmur3_32(&[], 1_u32), 0x514E28B7_u32);
+    assert_eq(murmur3_32(b"a", 0_u32), 0x3C2569B2_u32);
+    assert_eq(murmur3_32(b"ab", 0_u32), 0x9BBFD75F_u32);
+    assert_eq(murmur3_32(b"abc", 0_u32), 0xB3DD93FA_u32);
+    assert_eq(murmur3_32(b"abcd", 0_u32), 0x43ED676A_u32);
+    assert_eq(murmur3_32(b"hello", 0_u32), 0x248BFA47_u32);
+    assert_eq(murmur3_32(b"hello, world!", 0x9747B28C_u32), 0x3287AFC8_u32);
+
+    // Single-bit flip sensitivity.
+    assert(murmur3_32(b"hello", 0_u32) != murmur3_32(b"helln", 0_u32));
+}
+
+@test
+fn test_murmur3_128_all_tail_lengths_clone_and_eq() {
+    let empty0 = murmur3_128(&[], 0_u64);
+    assert_eq(empty0.low(), 0_u64);
+    assert_eq(empty0.high(), 0_u64);
+
+    // Exercise every remainder length 0..15 plus multi-block 16..18 bytes.
+    let mut buf: List<Byte> = [];
+    let mut prev: Murmur3Hash128 = empty0.clone();
+    assert(prev == empty0);
+    let mut len: Int = 1;
+    while len <= 18 {
+        buf.push((0x40 + len) as Byte);
+        let cur = murmur3_128(buf.as_slice(), 0x12345678_u64);
+        let cur_copy = cur.clone();
+        assert(cur == cur_copy);
+        assert(cur != prev);
+        prev = cur;
+        len = len + 1;
+    }
 }

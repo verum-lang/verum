@@ -21,3 +21,57 @@ fn test_crc32c_castagnoli_check_value_and_continue() {
     h.update(b"456789");
     assert_eq(h.finalize(), 0xE3069283_u32);
 }
+
+@test
+fn test_crc32c_rfc3720_canonical_vectors_and_chunk_invariance() {
+    // RFC 3720 §B.4 test vectors.
+    let zeros: [Byte; 32] = [0_u8; 32];
+    assert_eq(crc32c(&zeros[..]), 0x8A9136AA_u32);
+
+    let ones: [Byte; 32] = [0xFF_u8; 32];
+    assert_eq(crc32c(&ones[..]), 0x62A8AB43_u32);
+
+    let mut asc: List<Byte> = [];
+    let mut desc: List<Byte> = [];
+    let mut i: Int = 0;
+    while i < 32 {
+        asc.push(i as Byte);
+        desc.push((31 - i) as Byte);
+        i = i + 1;
+    }
+    assert_eq(crc32c(asc.as_slice()), 0x46DD794E_u32);
+    assert_eq(crc32c(desc.as_slice()), 0x113FDB5C_u32);
+
+    // Byte-by-byte streaming must match one-shot exactly.
+    let mut byte_by_byte = Crc32c.new();
+    let mut j: Int = 0;
+    while j < 32 {
+        let single: [Byte; 1] = [asc[j]];
+        byte_by_byte.update(&single[..]);
+        j = j + 1;
+    }
+    assert_eq(byte_by_byte.finalize(), 0x46DD794E_u32);
+}
+
+@test
+fn test_crc32c_peek_clone_from_state_default_and_finalize_into() {
+    let mut h = Crc32c.default();
+    assert_eq(h.peek(), 0x00000000_u32);
+    h.update(b"1234");
+    let mid = h.peek();
+    assert_eq(mid, crc32c(b"1234"));
+
+    // Clone and from_state must diverge cleanly after independent updates.
+    let mut cloned = h.clone();
+    assert(h == cloned);
+    let mut restored = Crc32c.from_state(h.state);
+    assert(h == restored);
+
+    h.update(b"56789");
+    cloned.update(b"XXXX");
+    restored.update(b"56789");
+    assert(h != cloned);
+    assert(h == restored);
+    assert_eq(h.finalize_into(), 0xE3069283_u32);
+    assert_eq(restored.finalize(), 0xE3069283_u32);
+}

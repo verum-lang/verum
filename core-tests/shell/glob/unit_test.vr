@@ -7,17 +7,88 @@
 // =============================================================================
 
 mount core.prelude.*;
-mount core.io.path.PathBuf;
+mount core.io.fs.{create_dir_all, remove_dir_all, write_str};
+mount core.io.path.{Path, PathBuf};
 mount core.shell.glob.glob_in;
+mount core.shell.result.ShellError;
 
 @test
 fn test_glob_in_invalid_pattern_and_missing_dir() {
     let base = PathBuf.from_str(".");
     let bad = "[unclosed".to_text();
-    assert(glob_in(&base, &bad, false).is_err());
+    match glob_in(&base, &bad, false) {
+        Result.Err(ShellError.SpawnFailed { command, reason }) => {
+            assert(command.contains("glob("));
+            assert(reason.contains("invalid pattern"));
+        },
+        _ => panic("expected SpawnFailed for unclosed bracket glob"),
+    }
 
     let missing = PathBuf.from_str("/nonexistent/verum_shell_glob_test_dir_99999");
     let pat = "*.vr".to_text();
     let found = glob_in(&missing, &pat, false).unwrap();
     assert_eq(found.len(), 0);
+}
+
+@test
+fn test_glob_in_sorted_and_hidden_filtering() {
+    let root = "/tmp/verum_shell_glob_sorted_t7037";
+    let _ = remove_dir_all(&Path.from_str(root));
+    create_dir_all(&Path.from_str(root)).unwrap();
+    write_str(&Path.from_str("/tmp/verum_shell_glob_sorted_t7037/beta.vr"), &"".to_text()).unwrap();
+    write_str(&Path.from_str("/tmp/verum_shell_glob_sorted_t7037/alpha.vr"), &"".to_text()).unwrap();
+    write_str(&Path.from_str("/tmp/verum_shell_glob_sorted_t7037/gamma.txt"), &"".to_text()).unwrap();
+    write_str(&Path.from_str("/tmp/verum_shell_glob_sorted_t7037/.secret.vr"), &"".to_text()).unwrap();
+
+    let base = PathBuf.from_str(root);
+    let pat = "*.vr".to_text();
+
+    // Hidden files excluded by default; results sorted lexicographically.
+    let visible = glob_in(&base, &pat, false).unwrap();
+    assert_eq(visible.len(), 2);
+    assert(visible[0].to_str().ends_with("alpha.vr"));
+    assert(visible[1].to_str().ends_with("beta.vr"));
+
+    // Hidden files included when `include_hidden == true`.
+    let with_hidden = glob_in(&base, &pat, true).unwrap();
+    assert_eq(with_hidden.len(), 3);
+    assert(with_hidden[0].to_str().ends_with(".secret.vr"));
+    assert(with_hidden[1].to_str().ends_with("alpha.vr"));
+    assert(with_hidden[2].to_str().ends_with("beta.vr"));
+
+    let _ = remove_dir_all(&Path.from_str(root));
+}
+
+@test
+fn test_glob_in_wildcards_char_classes_and_nested() {
+    let root = "/tmp/verum_shell_glob_wild_t7037";
+    let _ = remove_dir_all(&Path.from_str(root));
+    create_dir_all(&Path.from_str("/tmp/verum_shell_glob_wild_t7037/sub/deep")).unwrap();
+    write_str(&Path.from_str("/tmp/verum_shell_glob_wild_t7037/a1.vr"), &"".to_text()).unwrap();
+    write_str(&Path.from_str("/tmp/verum_shell_glob_wild_t7037/b2.vr"), &"".to_text()).unwrap();
+    write_str(&Path.from_str("/tmp/verum_shell_glob_wild_t7037/c33.vr"), &"".to_text()).unwrap();
+    write_str(&Path.from_str("/tmp/verum_shell_glob_wild_t7037/sub/mid.vr"), &"".to_text()).unwrap();
+    write_str(&Path.from_str("/tmp/verum_shell_glob_wild_t7037/sub/deep/leaf.vr"), &"".to_text()).unwrap();
+
+    let base = PathBuf.from_str(root);
+
+    // Single-character wildcard `?`.
+    let q_pat = "a?.vr".to_text();
+    let q_matches = glob_in(&base, &q_pat, false).unwrap();
+    assert_eq(q_matches.len(), 1);
+    assert(q_matches[0].to_str().ends_with("a1.vr"));
+
+    // Character class `[ab]*.vr`.
+    let cls_pat = "[ab]*.vr".to_text();
+    let cls_matches = glob_in(&base, &cls_pat, false).unwrap();
+    assert_eq(cls_matches.len(), 2);
+    assert(cls_matches[0].to_str().ends_with("a1.vr"));
+    assert(cls_matches[1].to_str().ends_with("b2.vr"));
+
+    // Recursive `**/*.vr` collects nested files across sub/ and sub/deep/.
+    let rec_pat = "**/*.vr".to_text();
+    let rec_matches = glob_in(&base, &rec_pat, false).unwrap();
+    assert_eq(rec_matches.len(), 5);
+
+    let _ = remove_dir_all(&Path.from_str(root));
 }

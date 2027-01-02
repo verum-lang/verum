@@ -2,7 +2,17 @@
 // core-tests/database/mysql/decimal_codec/unit_test.vr — MySQL DECIMAL widths
 // =============================================================================
 
-mount core.database.mysql.decimal_codec.{mysql_decimal_byte_length};
+mount core.database.common.arena.SpindleArena;
+mount core.database.common.error.DbError;
+mount core.database.common.types.ArenaWireBuf;
+mount core.database.mysql.decimal_codec.{
+    mysql_decimal_byte_length,
+    encode_mysql_decimal,
+    decode_mysql_decimal,
+    encode_mysql_decimal_from_bigdecimal,
+    decode_mysql_decimal_to_bigdecimal,
+};
+mount core.text.numeric.{parse_decimal, parse_bigdecimal};
 
 @test
 fn test_mysql_decimal_byte_length_bounds() {
@@ -14,6 +24,8 @@ fn test_mysql_decimal_byte_length_bounds() {
     assert_eq(mysql_decimal_byte_length(1, 0), 1);
     // DECIMAL(5, 2): intg=3 (2B) + frac=2 (1B) = 3 bytes.
     assert_eq(mysql_decimal_byte_length(5, 2), 3);
+    // DECIMAL(65, 30): intg=35 (3*4 + 4 = 16B) + frac=30 (3*4 + 2 = 14B) = 30 bytes.
+    assert_eq(mysql_decimal_byte_length(65, 30), 30);
 
     // Invalid precision/scale declarations yield 0.
     assert_eq(mysql_decimal_byte_length(0, 0), 0);
@@ -21,4 +33,62 @@ fn test_mysql_decimal_byte_length_bounds() {
     assert_eq(mysql_decimal_byte_length(10, 11), 0);
     assert_eq(mysql_decimal_byte_length(10, -1), 0);
     assert_eq(mysql_decimal_byte_length(40, 31), 0);
+}
+
+fn round_trip_decimal(src: &Text, precision: Int, scale: Int) -> Text {
+    let val = parse_decimal(src).unwrap();
+    let mut arena = SpindleArena.new_connection(1);
+    let mut buf = ArenaWireBuf.with_arena(&mut arena, 64);
+    assert(encode_mysql_decimal(&mut buf, &mut arena, &val, precision, scale));
+    let wire = buf.as_slice().to_owned(&arena).unwrap();
+    assert_eq(wire.len(), mysql_decimal_byte_length(precision, scale));
+    let decoded = decode_mysql_decimal(wire.as_slice(), precision, scale).unwrap();
+    decoded.to_text()
+}
+
+@test
+fn test_mysql_decimal_encode_decode_round_trip() {
+    assert_eq(round_trip_decimal(&"12345.67".to_text(), 10, 2), "12345.67");
+    assert_eq(round_trip_decimal(&"-9876.54".to_text(), 10, 2), "-9876.54");
+    assert_eq(round_trip_decimal(&"0.00".to_text(), 10, 2), "0.00");
+    assert_eq(round_trip_decimal(&"0.05".to_text(), 6, 2), "0.05");
+    assert_eq(round_trip_decimal(&"-0.05".to_text(), 6, 2), "-0.05");
+    // Negative value whose magnitude truncates to zero at target scale encodes as positive zero.
+    assert_eq(round_trip_decimal(&"-0.001".to_text(), 6, 2), "0.00");
+    // Zero-scale integer DECIMAL.
+    assert_eq(round_trip_decimal(&"42".to_text(), 5, 0), "42");
+    assert_eq(round_trip_decimal(&"-42".to_text(), 5, 0), "-42");
+}
+
+@test
+fn test_mysql_decimal_bigdecimal_and_error_paths() {
+    // High-precision BigDecimal round-trip beyond 64-bit Int range.
+    let pos_text = "12345678901234567890.12345".to_text();
+    let pos = parse_bigdecimal(&pos_text).unwrap();
+    let mut arena = SpindleArena.new_connection(2);
+    let mut buf = ArenaWireBuf.with_arena(&mut arena, 128);
+    assert(encode_mysql_decimal_from_bigdecimal(&mut buf, &mut arena, &pos, 30, 5));
+    let wire = buf.as_slice().to_owned(&arena).unwrap();
+    let decoded = decode_mysql_decimal_to_bigdecimal(wire.as_slice(), 30, 5).unwrap();
+    assert_eq(decoded.to_text(), pos_text);
+
+    // Negative BigDecimal round-trip.
+    let neg_text = "-99999999999999999999.99".to_text();
+    let neg = parse_bigdecimal(&neg_text).unwrap();
+    let mut buf2 = ArenaWireBuf.with_arena(&mut arena, 128);
+    assert(encode_mysql_decimal_from_bigdecimal(&mut buf2, &mut arena, &neg, 24, 2));
+    let wire2 = buf2.as_slice().to_owned(&arena).unwrap();
+    let decoded2 = decode_mysql_decimal_to_bigdecimal(wire2.as_slice(), 24, 2).unwrap();
+    assert_eq(decoded2.to_text(), neg_text);
+
+    // Overflow: "1000.00" needs 4 integer digits, exceeds DECIMAL(5, 2) (3 integer digits).
+    let too_big = parse_decimal(&"1000.00".to_text()).unwrap();
+    let mut buf3 = ArenaWireBuf.with_arena(&mut arena, 64);
+    assert(!encode_mysql_decimal(&mut buf3, &mut arena, &too_big, 5, 2));
+
+    // Invalid column declaration returns false on encode and Err(DecodeFailed) on decode.
+    assert(!encode_mysql_decimal(&mut buf3, &mut arena, &too_big, 0, 0));
+    let short_bytes: [Byte; 2] = [0x80_u8, 0x00_u8];
+    assert(decode_mysql_decimal(&short_bytes[..], 10, 2) is Result.Err(DbError.DecodeFailed { .. }));
+    assert(decode_mysql_decimal(&short_bytes[..], 0, 0) is Result.Err(DbError.DecodeFailed { .. }));
 }

@@ -4,6 +4,10 @@
 
 mount core.database.postgres.composite_registry.{
     CompositeSchema, CompositeRegistry, field_index_by_name,
+    field_by_name, field_value_by_name,
+};
+mount core.database.postgres.wire.typed.{
+    TypedComposite, TypedField, TypedValue,
 };
 
 @test
@@ -20,6 +24,74 @@ fn test_postgres_composite_schema_and_registry() {
     assert(schema.field_index(&"missing").is_none());
     assert_eq(field_index_by_name(&schema, &"currency"), Maybe.Some(1));
 
+    let cloned = schema.clone();
+    assert_eq(cloned.type_oid(), 16401);
+    assert_eq(*cloned.name(), "money_pair");
+    assert_eq(cloned.arity(), 2);
+    assert_eq(cloned.field_index(&"amount"), Maybe.Some(0));
+
     let _reg = CompositeRegistry.new();
     assert(true);
+}
+
+@test
+fn test_field_by_name_and_value_with_nulls() {
+    let schema = CompositeSchema.new(16402, "order_row")
+        .with_field("id", 20)
+        .with_field("label", 25)
+        .with_field("note", 25);
+
+    let comp = TypedComposite {
+        fields: [
+            TypedField { type_oid: 20, value: Maybe.Some(TypedValue.TvInt8(4200)) },
+            TypedField { type_oid: 25, value: Maybe.Some(TypedValue.TvText("EUR".to_text())) },
+            TypedField { type_oid: 25, value: Maybe.None },
+        ],
+    };
+
+    match field_by_name(&comp, &schema, &"id".to_text()) {
+        Maybe.Some(f) => assert_eq(f.type_oid(), 20),
+        Maybe.None => panic("expected id field"),
+    }
+    match field_value_by_name(&comp, &schema, &"id".to_text()) {
+        Maybe.Some(Maybe.Some(TypedValue.TvInt8(n))) => assert_eq(*n, 4200),
+        _ => panic("expected TvInt8(4200)"),
+    }
+    match field_value_by_name(&comp, &schema, &"label".to_text()) {
+        Maybe.Some(Maybe.Some(TypedValue.TvText(s))) => assert_eq(*s, "EUR"),
+        _ => panic("expected TvText(EUR)"),
+    }
+    // Present-but-NULL field yields Maybe.Some(&Maybe.None).
+    match field_value_by_name(&comp, &schema, &"note".to_text()) {
+        Maybe.Some(v) => assert(v.is_none()),
+        Maybe.None => panic("expected present NULL note field"),
+    }
+    assert(field_by_name(&comp, &schema, &"unknown".to_text()).is_none());
+    assert(field_value_by_name(&comp, &schema, &"unknown".to_text()).is_none());
+}
+
+@test
+fn test_field_by_name_rejects_arity_and_oid_mismatches() {
+    let schema = CompositeSchema.new(16403, "pair")
+        .with_field("a", 20)
+        .with_field("b", 25);
+
+    // Arity mismatch: composite has only 1 field vs schema arity 2.
+    let short_comp = TypedComposite {
+        fields: [
+            TypedField { type_oid: 20, value: Maybe.Some(TypedValue.TvInt8(1)) },
+        ],
+    };
+    assert(field_by_name(&short_comp, &schema, &"a".to_text()).is_none());
+
+    // Wire OID mismatch: field 1 carries OID 23 (INT4) instead of declared 25 (TEXT).
+    let bad_oid_comp = TypedComposite {
+        fields: [
+            TypedField { type_oid: 20, value: Maybe.Some(TypedValue.TvInt8(1)) },
+            TypedField { type_oid: 23, value: Maybe.Some(TypedValue.TvInt4(9)) },
+        ],
+    };
+    assert(field_by_name(&bad_oid_comp, &schema, &"a".to_text()).is_some());
+    assert(field_by_name(&bad_oid_comp, &schema, &"b".to_text()).is_none());
+    assert(field_value_by_name(&bad_oid_comp, &schema, &"b".to_text()).is_none());
 }

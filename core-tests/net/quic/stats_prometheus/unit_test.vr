@@ -6,19 +6,61 @@
 // =============================================================================
 
 mount core.prelude.*;
-mount core.net.quic.stats.{QuicCounter, QuicStats, EndpointCounter, EndpointStats};
+mount core.net.quic.stats.{
+    QuicCounter, QuicGauge, QuicStats, EndpointCounter, EndpointStats,
+};
 mount core.net.quic.stats_prometheus.{render_connection, render_endpoint};
 
 @test
-fn test_prometheus_stats_rendering() {
+fn test_prometheus_connection_counters_gauges_and_headers() {
     let mut s = QuicStats.new();
     s.set_counter(QuicCounter.DatagramsSent, 7_u64);
-    let conn_out = render_connection(&s, &"conn-1".to_text());
-    assert(conn_out.len() > 0);
-    assert(conn_out.contains("conn-1"));
+    s.set_counter(QuicCounter.BytesReceived, 4096_u64);
+    s.set_counter(QuicCounter.PacketsLost, 3_u64);
+    s.set_counter(QuicCounter.KeyUpdatesInitiated, 2_u64);
+    s.set_gauge(QuicGauge.CongestionWindowBytes, 65536_u64);
+    s.set_gauge(QuicGauge.RttSmoothedUs, 12500_u64);
+
+    let out = render_connection(&s, &"conn-1".to_text());
+    assert(out.contains("# HELP verum_quic_datagrams_sent_total "));
+    assert(out.contains("# TYPE verum_quic_datagrams_sent_total counter\n"));
+    assert(out.contains("verum_quic_datagrams_sent_total{conn=\"conn-1\"} 7\n"));
+    assert(out.contains("verum_quic_bytes_recv_total{conn=\"conn-1\"} 4096\n"));
+    assert(out.contains("verum_quic_packets_lost_total{conn=\"conn-1\"} 3\n"));
+    assert(out.contains("verum_quic_key_updates_initiated_total{conn=\"conn-1\"} 2\n"));
+    assert(out.contains("# TYPE verum_quic_congestion_window_bytes gauge\n"));
+    assert(out.contains("verum_quic_congestion_window_bytes{conn=\"conn-1\"} 65536\n"));
+    assert(out.contains("verum_quic_rtt_smoothed_microseconds{conn=\"conn-1\"} 12500\n"));
+}
+
+@test
+fn test_prometheus_label_escaping() {
+    let mut s = QuicStats.new();
+    s.set_counter(QuicCounter.DatagramsSent, 1_u64);
+    let raw_label = "a\"b\\c\nd".to_text();
+    let out = render_connection(&s, &raw_label);
+    assert(out.contains("verum_quic_datagrams_sent_total{conn=\"a\\\"b\\\\c\\nd\"} 1\n"));
+}
+
+@test
+fn test_prometheus_endpoint_and_aggregate() {
+    let mut conn = QuicStats.new();
+    conn.set_counter(QuicCounter.DatagramsSent, 11_u64);
+    conn.set_counter(QuicCounter.StreamBytesSent, 2048_u64);
 
     let mut ep = EndpointStats.new();
-    ep.set_counter(EndpointCounter.ConnectionsOpened, 2_u64);
+    ep.set_counter(EndpointCounter.ConnectionsOpened, 5_u64);
+    ep.set_counter(EndpointCounter.ConnectionsClosed, 2_u64);
+    ep.set_counter(EndpointCounter.RetriesEmitted, 4_u64);
+    ep.set_active_connections(3_u64);
+    ep.merge_connection(&conn);
+
     let ep_out = render_endpoint(&ep);
-    assert(ep_out.len() > 0);
+    assert(ep_out.contains("verum_quic_endpoint_connections_opened_total 5\n"));
+    assert(ep_out.contains("verum_quic_endpoint_connections_closed_total 2\n"));
+    assert(ep_out.contains("verum_quic_endpoint_retries_emitted_total 4\n"));
+    assert(ep_out.contains("# TYPE verum_quic_endpoint_connections_active gauge\n"));
+    assert(ep_out.contains("verum_quic_endpoint_connections_active 3\n"));
+    assert(ep_out.contains("verum_quic_datagrams_sent_total{conn=\"aggregate\"} 11\n"));
+    assert(ep_out.contains("verum_quic_stream_bytes_sent_total{conn=\"aggregate\"} 2048\n"));
 }
