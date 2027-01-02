@@ -40,12 +40,12 @@ pub(super) struct ReaderGuard {
 }
 
 impl ReaderGuard {
-    // Caller and producer have independent discovery bounds, but use one
-    // verified prefix of the same image. Preserve the caller of every site,
-    // including calls at the same operand PC in different functions.
-    pub(super) fn with_producer(mut self, producer: Self) -> Maybe<Self> {
-        self.highest = Some(FunctionId(self.highest?.0.max(producer.highest?.0)));
-        self.observed.extend(producer.observed);
+    // The caller and callee have independent discovery bounds, but use one
+    // verified prefix of the same image. Keep every dynamic site linked to
+    // its own function, including equal operand PCs in different frames.
+    pub(super) fn with_callee(mut self, callee: Self) -> Maybe<Self> {
+        self.highest = Some(FunctionId(self.highest?.0.max(callee.highest?.0)));
+        self.observed.extend(callee.observed);
         Some(self)
     }
 

@@ -16,7 +16,7 @@ pub(in crate::interpreter) struct ListPlan {
     pub(in crate::interpreter) binding: Reg,
     length: u64,
     calls: ReaderGuard,
-    borrowed: Maybe<Box<borrowed::Reader>>,
+    borrowed: Maybe<borrowed::Reader>,
 }
 
 // A caller may hold a local array, an outstanding loan and an array
@@ -69,7 +69,9 @@ fn call_guard(
 
 impl ListPlan {
     pub(in crate::interpreter) fn loan(&self) -> Maybe<(Reg, Maybe<u32>)> {
-        self.borrowed.as_ref().map(|b| (b.argument, b.after_cleanup))
+        self.borrowed
+            .as_ref()
+            .map(|b| (b.argument, b.after_cleanup.map(u32::from)))
     }
 
     pub(in crate::interpreter) fn permitted(
@@ -82,7 +84,7 @@ impl ListPlan {
             && self
                 .borrowed
                 .as_ref()
-                .is_none_or(|reader| reader.permitted(state, caller))
+                .is_none_or(|reader| reader.caller == caller)
             && self.calls.permitted(state)
     }
 

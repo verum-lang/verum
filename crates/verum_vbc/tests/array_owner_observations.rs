@@ -3384,6 +3384,23 @@ fn a_cold_nested_call_needs_an_exact_route_for_both_arrays() {
 }
 
 #[test]
+fn a_warm_reader_cannot_authorize_retirement_on_a_replacement_image() {
+    for mut vm in borrowed_loop(BorrowUse::Read).into_iter().skip(1) {
+        assert_eq!(vm.execute_function(ID).unwrap().try_as_i64(), Some(2));
+        let warm = vm.state.heap.stats().total_frees;
+        assert_eq!(vm.execute_function(ID).unwrap().try_as_i64(), Some(2));
+        assert_eq!(vm.state.heap.stats().total_frees - warm, 12);
+
+        // Keep even the bytecode and every local ID identical. A host
+        // replacement is not an admission of the new image.
+        vm.state.module = std::sync::Arc::new((*vm.state.module).clone());
+        let before = vm.state.heap.stats().total_frees;
+        assert_eq!(vm.execute_function(ID).unwrap().try_as_i64(), Some(2));
+        assert_eq!(vm.state.heap.stats().total_frees, before);
+    }
+}
+
+#[test]
 fn repeated_loan_fill_preserves_peak_and_skips_only_covered_reservations() {
     for covered in [false, true] {
         for mut vm in borrowed_loop(BorrowUse::Read).into_iter().skip(1) {

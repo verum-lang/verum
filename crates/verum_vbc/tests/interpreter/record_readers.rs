@@ -363,7 +363,7 @@ fn return_guard_joins_prefixes_without_merging_equal_pcs_across_frames() {
     for (caller, producer) in [(first, second), (second, first)] {
         let pair = |observed| {
             guard(caller, observed)
-                .with_producer(guard(producer, observed))
+                .with_callee(guard(producer, observed))
                 .unwrap()
         };
         let direct = pair(false);
@@ -377,18 +377,29 @@ fn return_guard_joins_prefixes_without_merging_equal_pcs_across_frames() {
             let previous = state.transient.enter(0, &state.module);
             assert_eq!(direct.permitted_with(&state, verified_return), expected);
             assert!(!unresolved.permitted_with(&state, verified_return));
+            let visits = std::cell::Cell::new(0);
+            assert_eq!(
+                direct.permitted_with(&state, |vm, id| {
+                    visits.set(visits.get() + 1);
+                    assert_eq!(id, second);
+                    verified_entry(vm, id)
+                }),
+                expected
+            );
+            assert_eq!(visits.get(), 1);
+            assert!(!unresolved.permitted(&state));
             state.transient.leave(previous);
             assert!(!direct.permitted_with(&state, verified_return));
         }
     }
     assert!(
         guard(first, false)
-            .with_producer(ReaderGuard::default())
+            .with_callee(ReaderGuard::default())
             .is_none()
     );
     assert!(
         ReaderGuard::default()
-            .with_producer(guard(first, false))
+            .with_callee(guard(first, false))
             .is_none()
     );
 }

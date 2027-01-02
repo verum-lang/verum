@@ -2,22 +2,18 @@
 //! entire wire, including earlier slot lifetimes, back edges and handlers.
 //! No inference from the declared parameter or result type alone.
 use super::{
-    Body, FunctionId, I, InterpreterState, ListPlan, Maybe, ReaderGuard, Reg, TypeRef, VbcModule,
-    call_guard, decode_instruction,
+    Body, FunctionId, I, ListPlan, Maybe, Reg, TypeRef, VbcModule, call_guard, decode_instruction,
 };
 use crate::types::{CbgrTier, Mutability};
 
+// Body::read_with bounds every instruction PC. Store only the edge
+// metadata inline. The verified prefix belongs to the whole array plan.
+const _: () = assert!(super::super::MAX_BYTES <= u16::MAX as usize);
+
 pub(super) struct Reader {
     pub(super) argument: Reg,
-    pub(super) after_cleanup: Maybe<u32>,
-    caller: FunctionId,
-    guard: ReaderGuard,
-}
-
-impl Reader {
-    pub(super) fn permitted(&self, state: &InterpreterState, caller: FunctionId) -> bool {
-        self.caller == caller && self.guard.permitted(state)
-    }
+    pub(super) after_cleanup: Maybe<u16>,
+    pub(super) caller: FunctionId,
 }
 
 // Collect every direct site, including cold paths. Bound methods must
@@ -204,15 +200,25 @@ pub(super) fn prove(
             used = true;
         }
     }
-    used.then_some(ListPlan {
+    if !used {
+        return None;
+    }
+    // The handoff still requires ordinary execution at its exact PC.
+    // Check the union of both sets of observations on every issuance.
+    let caller_calls = call_guard(module, caller, body, &calls::<48>(body, true)?, Some(handoff))?;
+    let reader_calls = super::private_calls(module, callee, &reader)?;
+    Some(ListPlan {
         binding,
         length,
-        calls: super::private_calls(module, callee, &reader)?,
-        borrowed: Some(Box::new(Reader {
+        calls: caller_calls.with_callee(reader_calls)?,
+        borrowed: Some(Reader {
             argument,
-            after_cleanup: body.terminal_cleanup(root),
+            after_cleanup: body
+                .terminal_cleanup(root)
+                .map(u16::try_from)
+                .transpose()
+                .ok()?,
             caller,
-            guard: call_guard(module, caller, body, &calls::<48>(body, true)?, Some(handoff))?,
-        })),
+        }),
     })
 }

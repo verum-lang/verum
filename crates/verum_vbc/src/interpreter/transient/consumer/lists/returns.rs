@@ -225,7 +225,7 @@ impl ReturnPlan {
                 &caller_history(consume, start)?,
                 Some((call.pc + 1).try_into().ok()?),
             )?
-            .with_producer(producer_calls)?,
+            .with_callee(producer_calls)?,
         })
     }
 }
