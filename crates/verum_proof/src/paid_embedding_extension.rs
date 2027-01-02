@@ -1,8 +1,8 @@
 //! Check one predeclared extension on two observed ASCII widths. No answers
 //! enter the registration. No inference of masks or future-width applicability.
 use crate::{
-    paid_embedding as path, paid_embedding_relation as relation, paid_embedding_slots as slots,
-    paid_provenance::renaming::Atom,
+    paid_embedding as path, paid_embedding_relation as relation, paid_embedding_scope::WIDTH,
+    paid_embedding_slots as slots, paid_provenance::renaming::Atom,
 };
 
 pub const PROFILE: &str = "verum-ascii-embedding-extension/1";
@@ -113,7 +113,7 @@ pub fn verify(
     }
     // A single closed slot (pin() checked its mask limits). The derived
     // relation already checked both scopes on this exact immutable input.
-    let input =
+    let (input, groups) =
         relation::checked_input(prior.slot, item.plan, item.scopes).map_err(Error::Relation)?;
     let mut bytes = crate::admission::MAX_BYTES;
     slots::check_files(0, &prior.slot, &item, &mut bytes).map_err(Error::Replay)?;
@@ -129,7 +129,7 @@ pub fn verify(
     };
     let [left, right] = input.axes().each_ref().map(|axis| axis.words());
     let e = prior.embedding;
-    let [small, large] = prior.slot.masks;
+    let small = prior.slot.masks[0];
     if e.len() != left.len()
         || prior.pattern.len() != left.len()
         || prior.expanded.len() != right.len()
@@ -138,21 +138,34 @@ pub fn verify(
         return Err(Error::Length);
     }
     // Identity is physical, even for two occurrences of the exact same word.
+    // Both tables store LEFT positions. Only retained images enter the right
+    // table, including those that follow an insertion of the same spelling.
+    let mut first_left = [u8::MAX; WIDTH];
+    let mut first_right = [u8::MAX; WIDTH];
     for (i, &j) in e.iter().enumerate() {
         let word = right.get(j).ok_or(Error::Address(i))?;
         if images[i].right != word.span {
             return Err(Error::Address(i));
         }
+        let (a, b) = (groups.left_group(i), groups.right_group(j));
+        // i < left.len() <= WIDTH == 128, established by checked_input.
+        first_left[a] = first_left[a].min(i as u8);
+        first_right[b] = first_right[b].min(i as u8);
     }
-    let inserted: Box<[_]> = (0..right.len()).filter(|j| !e.contains(j)).collect();
+    // Every address matched the checked strictly increasing path.
+    let mut retained = e.iter().copied().peekable();
+    let inserted: Box<[_]> = (0..right.len())
+        .filter(|j| retained.next_if_eq(j).is_none())
+        .collect();
     for &j in &inserted {
-        if !large.contains(&j) {
+        if !groups.right_selected(j) {
             return Err(Error::Insertion(j));
         }
-        if let Some(&k) = e.iter().find(|&&k| right[k].text == right[j].text) {
+        let first = first_right[groups.right_group(j)];
+        if first != u8::MAX {
             return Err(Error::Alias {
                 inserted: j,
-                retained: k,
+                retained: e[usize::from(first)],
             });
         }
         if !same(prior.expanded[j], Atom::Literal(right[j].text)) {
@@ -160,24 +173,19 @@ pub fn verify(
         }
     }
     for (i, &j) in e.iter().enumerate() {
-        // Equality and inequality of all word classes must survive. A shared
-        // spelling is fixed by relation::check, so every changed class is
-        // wholly fresh and selected. Its first occurrence names the variable.
-        for k in 0..i {
-            if (left[k].text == left[i].text) != (right[e[k]].text == right[j].text) {
-                return Err(Error::Equality {
-                    first: k,
-                    second: i,
-                });
-            }
+        // By induction the partitions of 0..i agree. Equal representatives
+        // extend the same class. Otherwise the smaller is the first mismatch.
+        let first = usize::from(first_left[groups.left_group(i)]);
+        let other = usize::from(first_right[groups.right_group(j)]);
+        if first != other {
+            return Err(Error::Equality {
+                first: first.min(other),
+                second: i,
+            });
         }
         let (a, b) = if left[i].text == right[j].text {
             (Atom::Literal(left[i].text), Atom::Literal(right[j].text))
         } else {
-            let first = left[..i]
-                .iter()
-                .position(|word| word.text == left[i].text)
-                .unwrap_or(i);
             (Atom::Variable(first), Atom::Variable(e[first]))
         };
         if !same(prior.pattern[i], a) {

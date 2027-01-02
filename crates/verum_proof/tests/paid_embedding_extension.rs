@@ -288,6 +288,50 @@ fn distinct_classes_must_not_merge_even_without_inserted_aliases() {
 }
 
 #[test]
+fn first_conflicting_class_is_symmetric_across_a_shifted_image() {
+    // Landmarks M, N, P force the same path for all four partitions.
+    // At position 4 both classes already exist, with representatives 0 and 2.
+    let bounds = [&[1, 2, 3, 4, 5, 6, 7][..]; 2];
+    for (a, first, last) in [("A M B N A P B?", 0, 2), ("A M B N B P A?", 2, 0)] {
+        for (b, x, y) in [("Z X M Y N X P Y?", 1, 3), ("Z X M Y N Y P X?", 3, 1)] {
+            let claim = Claim {
+                embedding: bounds[0],
+                short: &[V(0), L("M"), V(2), L("N"), V(first), L("P"), V(last)],
+                long: &[L("Z"), V(1), L("M"), V(3), L("N"), V(x), L("P"), V(y)],
+                projected: &[1, 3, 5, 7],
+            };
+            let axes = [(a, &[0, 2, 4, 6][..]), (b, &[0, 1, 3, 5, 7][..])];
+            let got = replay(axes, bounds, claim, None);
+            if first + 1 == x {
+                assert_eq!(&*got.unwrap().inserted, &[0]);
+            } else {
+                assert_eq!(got, Err(Error::Equality { first: 0, second: 4 }));
+            }
+        }
+    }
+}
+
+#[test]
+fn an_inserted_alias_can_precede_its_first_retained_occurrence() {
+    let axes = [
+        ("S A M A N?", &[1, 3][..]),
+        ("X S X M Y N Y?", &[0, 2, 4, 6][..]),
+    ];
+    let bounds = [&[1, 2, 3, 4, 5][..]; 2];
+    let claim = Claim {
+        embedding: bounds[0],
+        short: &[L("S"), V(1), L("M"), V(1), L("N")],
+        long: &[L("X"), L("S"), V(2), L("M"), V(2), L("N"), L("Y")],
+        projected: &[2, 4],
+    };
+    // The earlier insertion error must win over both the later alias and split.
+    assert_eq!(
+        replay(axes, bounds, claim, None),
+        Err(Error::Alias { inserted: 0, retained: 2 })
+    );
+}
+
+#[test]
 fn gaps_preserve_absolute_references_and_selected_order() {
     let questions = [
         ("A M A?", &[0, 2][..]),
@@ -332,4 +376,99 @@ fn gaps_preserve_absolute_references_and_selected_order() {
         replay(questions, [bounds[0], &[3, 4]], claim, None),
         Err(Error::Replay(_))
     ));
+}
+
+#[test]
+fn repeated_variable_partitions_match_the_pairwise_oracle() {
+    // All partitions of six sites into three pairs, up to renaming.
+    let pairs = (0..729usize)
+        .map(|mut code| {
+            std::array::from_fn::<_, 6, _>(|_| {
+                let x = code % 3;
+                code /= 3;
+                x
+            })
+        })
+        .filter(|p| {
+            p[0] == 0
+                && p.iter().find(|&&x| x != 0) == Some(&1)
+                && (0..3).all(|k| p.iter().filter(|&&x| x == k).count() == 2)
+        })
+        .collect::<Box<[_]>>();
+    assert_eq!(pairs.len(), 15);
+    let mut accepted = 0;
+    for (p, &a) in pairs.iter().enumerate() {
+        for (q, &b) in pairs.iter().enumerate() {
+            // A singleton literal cannot match a doubled variable. Rotate its
+            // location through every gap, including both ends.
+            let gap = (p + q) % 7;
+            let e = std::array::from_fn::<_, 6, _>(|i| i + usize::from(i >= gap));
+            let left = a.map(|x| ["A", "B", "C"][x]).join(" ");
+            let mut right = ["Z"; 7];
+            let mut short = [V(0); 6];
+            let mut long = [L("Z"); 7];
+            for i in 0..6 {
+                right[e[i]] = ["X", "Y", "W"][b[i]];
+                short[i] = V((0..=i).find(|&k| a[i] == a[k]).unwrap());
+                long[e[i]] = V(e[(0..=i).find(|&k| b[i] == b[k]).unwrap()]);
+            }
+            let right = right.join(" ");
+            let claim = Claim { embedding: &e, short: &short, long: &long, projected: &e };
+            let axes = [
+                (left.as_str(), &[0, 1, 2, 3, 4, 5][..]),
+                (right.as_str(), &[0, 1, 2, 3, 4, 5, 6][..]),
+            ];
+            let got = replay(axes, [&e; 2], claim, None);
+            // Compare all previous physical pairs in the original error order.
+            let conflict = (0..6).find_map(|i| {
+                (0..i)
+                    .find(|&k| (a[k] == a[i]) != (b[k] == b[i]))
+                    .map(|k| Error::Equality { first: k, second: i })
+            });
+            if let Some(why) = conflict {
+                assert_eq!(got, Err(why), "a={a:?}, b={b:?}, gap={gap}");
+            } else {
+                assert_eq!(&*got.unwrap().inserted, &[gap]);
+                accepted += 1;
+            }
+        }
+    }
+    assert_eq!(accepted, 15);
+}
+
+#[test]
+fn final_variable_at_full_width_requires_the_absolute_site_and_unique_order() {
+    let names = std::array::from_fn::<_, 126, _>(|i| {
+        format!("{}{}", char::from(b'a' + (i / 26) as u8), char::from(b'a' + (i % 26) as u8))
+    });
+    let prefix = names.join(" ");
+    let left = format!("{prefix} A?");
+    let right = format!("Z {prefix} X?");
+    let axes = [(left.as_str(), &[126][..]), (right.as_str(), &[0, 127][..])];
+    let e = std::array::from_fn::<_, 127, _>(|i| i + 1);
+    let mut short = [V(126); 127];
+    let mut long = [V(127); 128];
+    long[0] = L("Z");
+    for (i, name) in names.iter().enumerate() {
+        short[i] = L(name);
+        long[i + 1] = L(name);
+    }
+    let claim = Claim { embedding: &e, short: &short, long: &long, projected: &[127] };
+    assert_eq!(&*replay(axes, [&e; 2], claim, None).unwrap().inserted, &[0]);
+    let mut wrong = long;
+    wrong[127] = V(126);
+    assert_eq!(
+        replay(axes, [&e; 2], Claim { long: &wrong, ..claim }, None),
+        Err(Error::Expanded(127))
+    );
+    // Moving Z past all landmarks lets either final position carry the variable.
+    let ambiguous = format!("{prefix} Z X?");
+    let axes = [axes[0], (ambiguous.as_str(), &[126, 127][..])];
+    let lo = std::array::from_fn::<_, 127, _>(|i| i);
+    let mut hi = lo;
+    hi[126] = 127;
+    let mut proposal = [L("X"); 128];
+    proposal[..127].copy_from_slice(&short);
+    let earliest = Claim { embedding: &lo, short: &short, long: &proposal, projected: &[126] };
+    assert_eq!(replay(axes, [&lo, &hi], earliest, None), Err(Error::Ambiguous));
 }

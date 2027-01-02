@@ -30,6 +30,8 @@ pub struct Relation {
 }
 
 struct Site {
+    // Exact spelling on this axis, including groups absent on the other one.
+    local: u8,
     // Shared groups use the index in the left inventory. A missing group
     // means this spelling is absent from the entire opposite axis.
     shared: Option<u8>,
@@ -37,12 +39,24 @@ struct Site {
     total: usize,
 }
 
-struct Matrix {
+pub(crate) struct Matrix {
     left: Box<[Site]>,
     right: Box<[Site]>,
 }
 
 impl Matrix {
+    pub(crate) fn left_group(&self, i: usize) -> usize {
+        usize::from(self.left[i].local)
+    }
+
+    pub(crate) fn right_group(&self, j: usize) -> usize {
+        usize::from(self.right[j].local)
+    }
+
+    pub(crate) fn right_selected(&self, j: usize) -> bool {
+        self.right[j].selected
+    }
+
     fn cells(&self) -> impl Iterator<Item = Cell> + '_ {
         let right = self.right.as_ref();
         self.left.iter().flat_map(move |x| {
@@ -69,6 +83,7 @@ fn sites(
     positions
         .iter()
         .map(|&(group, selected)| Site {
+            local: group,
             shared: shared[usize::from(group)],
             selected,
             total: scope.counts[usize::from(group)].total,
@@ -154,7 +169,7 @@ pub(crate) fn checked_input<'a>(
     slot: Slot<'_>,
     plan: path::Plan<'a>,
     scopes: [scope::Scope<'_>; 2],
-) -> Result<path::Input<'a>, Error> {
+) -> Result<(path::Input<'a>, Matrix), Error> {
     let input = plan.input().map_err(Error::Plan)?;
     bounds([plan.left, plan.right], scopes)?;
     let expected = matrix(input.axes(), scopes)?;
@@ -182,5 +197,5 @@ pub(crate) fn checked_input<'a>(
     if let Some(error) = mismatch {
         return Err(error);
     }
-    Ok(input)
+    Ok((input, expected))
 }
