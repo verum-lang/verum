@@ -29,13 +29,20 @@ enum Case {
     NoForwardEdge,
     LongArm,
     SideReturn(Reg),
+    TailOnly,
+    MultipleSides,
+    Addressed(Option<bool>),
 }
 
 fn image(case: Case) -> (Arc<VbcModule>, List<u32>) {
     let mut m = VbcModule::new("guarded_join".into());
     let mut f = FunctionDescriptor::new(m.intern_string("twice"));
     f.id = ENTRY;
-    f.return_type = TypeRef::Concrete(TypeId::FLOAT);
+    f.return_type = TypeRef::Concrete(if matches!(case, Case::TailOnly) {
+        TypeId::INT
+    } else {
+        TypeId::FLOAT
+    });
     f.register_count = 9;
     for (name, ty) in [
         ("n", TypeId::INT),
@@ -82,6 +89,16 @@ fn image(case: Case) -> (Arc<VbcModule>, List<u32>) {
             });
             code.push(match case {
                 Case::SideReturn(value) => I::Ret { value },
+                Case::TailOnly => I::Ret { value: N },
+                Case::Addressed(None) => I::Ref {
+                    dst: Reg(8),
+                    src: N,
+                },
+                Case::Addressed(Some(mutable)) => I::RefChecked {
+                    dst: Reg(8),
+                    src: N,
+                    mutable,
+                },
                 _ => I::UnaryF {
                     op: UnaryFloatOp::Neg,
                     dst: SUM,
@@ -95,6 +112,11 @@ fn image(case: Case) -> (Arc<VbcModule>, List<u32>) {
                 code.push(I::RethrowException);
             }
             code.push(match case {
+                Case::MultipleSides => I::JmpIf {
+                    cond: COND,
+                    offset: 2,
+                },
+                Case::TailOnly | Case::Addressed(_) => I::LoadI { dst: N, value: 2 },
                 Case::ReplaceOwner => I::Mov {
                     dst: CELLS,
                     src: Reg(8),
@@ -160,7 +182,13 @@ fn image(case: Case) -> (Arc<VbcModule>, List<u32>) {
         });
         code.push(I::Jmp { offset: -4 - extra });
     }
-    code.push(I::Ret { value: SUM });
+    code.push(I::Ret {
+        value: if matches!(case, Case::TailOnly) {
+            N
+        } else {
+            SUM
+        },
+    });
     f.bytecode_length = encode_instructions_with_fixup(&code, &mut m.bytecode) as u32;
     m.add_function(f);
     m.header.function_table_count = 1;
@@ -185,6 +213,10 @@ fn only_a_stable_shared_view_and_one_private_lifetime_can_cross() {
         Case::ReuseDrop,
         Case::NoForwardEdge,
         Case::SideReturn(SUM),
+        Case::MultipleSides,
+        Case::Addressed(None),
+        Case::Addressed(Some(false)),
+        Case::Addressed(Some(true)),
         Case::SideReturn(Reg(9)), // outside this frame, even on the deopt edge
     ] {
         let (m, pc) = image(case);
@@ -205,6 +237,9 @@ fn only_a_stable_shared_view_and_one_private_lifetime_can_cross() {
             .unwrap()
             .verify(&m, &mut chains, &mut |_| CalleeResolution::Unavailable);
         assert_eq!(loops.len(), 2, "{case:?}");
+        if matches!(case, Case::MultipleSides | Case::Addressed(_)) {
+            assert!(chains.is_empty(), "{case:?}");
+        }
         let contract = chains.first().and_then(|joined| {
             verify::guarded_join::Contract::link(joined, loops[0].exit_pcs[0], loops[1].entry_pc)
         });
@@ -233,6 +268,85 @@ fn only_a_stable_shared_view_and_one_private_lifetime_can_cross() {
                 long.live_in_scalars
                     .contains(&(GATE.0, ScalarSlotKind::Int))
             );
+        }
+    }
+}
+
+#[test]
+fn side_exit_keeps_inherited_values_and_normal_exit_restores_tail_writes() {
+    let (m, pc) = image(Case::TailOnly);
+    let mut pending = None;
+    assert!(
+        verify::verify_resolved_region(&m, ENTRY, &m.typed_facts, true, &mut pending, &mut |_| {
+            CalleeResolution::Unavailable
+        },)
+        .is_err()
+    );
+    let mut chains = List::new();
+    let loops = pending
+        .unwrap()
+        .verify(&m, &mut chains, &mut |_| CalleeResolution::Unavailable);
+    assert_eq!((loops.len(), chains.len()), (2, 1));
+    let mut joined = chains.pop().unwrap();
+    assert!(joined.live_in_scalars.contains(&(N.0, ScalarSlotKind::Int)));
+    assert!(joined.written_regs.contains(&N.0));
+    // Only the side row can keep N in place. A stop on the tail
+    // backedge, a fault at GetE and a clean return all need its new value.
+    let resume = OsrResumes::compile(&mut joined, &[pc[11], pc[14], pc[15], pc[19]]).unwrap();
+    assert!(!resume.at(pc[11]).unwrap().contains(&OsrWrite::Int(N)));
+    for i in [14, 15, 19] {
+        assert!(resume.at(pc[i]).unwrap().contains(&OsrWrite::Int(N)), "{i}");
+    }
+
+    for policy in [JitPolicy::Disabled, JitPolicy::AllowNative] {
+        for limit in [0, 128] {
+            let mut vm = InterpreterImage::from_linked(Arc::clone(&m))
+                .unwrap()
+                .instantiate(InterpreterConfig {
+                    jit_policy: policy,
+                    max_instructions: limit,
+                    timeout_ms: 0,
+                    count_instructions: false,
+                    cbgr_enabled: true,
+                    ..Default::default()
+                })
+                .unwrap();
+            let cells = vm.alloc_list(&[Value::from_f64(3.0); 2]).unwrap();
+            for (gate, expected) in [(0, 1), (1, 2), (0, 1)] {
+                let result = vm
+                    .execute_function_with_args(
+                        ENTRY,
+                        &[
+                            Value::from_i64(1),
+                            Value::from_i64(gate),
+                            Value::from_f64(2.5),
+                            cells,
+                        ],
+                    )
+                    .unwrap();
+                assert_eq!(result.try_as_i64(), Some(expected));
+            }
+            if policy == JitPolicy::AllowNative && host_supports_native_jit() {
+                assert_eq!(vm.state.baseline_jit().unwrap().joined_osr_exits(), 1);
+            }
+            // The head stays in bounds. Only the tail advances to index 1.
+            let short = vm.alloc_list(&[Value::from_f64(3.0)]).unwrap();
+            let fault = vm.execute_function_with_args(
+                ENTRY,
+                &[
+                    Value::from_i64(1),
+                    Value::from_i64(1),
+                    Value::from_f64(2.5),
+                    short,
+                ],
+            );
+            assert!(matches!(
+                fault,
+                Err(InterpreterError::IndexOutOfBounds {
+                    index: 1,
+                    length: 1
+                })
+            ));
         }
     }
 }

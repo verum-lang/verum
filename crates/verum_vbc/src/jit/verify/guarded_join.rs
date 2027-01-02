@@ -39,6 +39,9 @@ impl Span {
         {
             return false;
         }
+        if !region.has_calls && !region.has_runtime_ops && !region.has_inline_ref_deref {
+            omit_tail_only_stores(ops.as_mut_slice(), first, target);
+        }
         let dead = first + 1..target;
         if dead.is_empty() {
             return true;
@@ -128,6 +131,52 @@ impl Span {
         }
         joined.live_in_scalars = scalars;
         true
+    }
+}
+
+// The head, bridge and tail passed the same address-independence test.
+// Until the split only the head and the prefix can modify a scalar. In
+// particular, a live-in later assigned by the tail still has its original
+// value in the VM on the side exit. Keep that exact Value, including any
+// wide-integer box. The normal exit and every fault keep their own rows.
+fn omit_tail_only_stores(ops: &mut [VerifiedInstruction], side: usize, take: usize) {
+    let (prefix, rest) = ops.split_at_mut(side);
+    let (stubs, tail) = rest.split_at_mut(take - side);
+    if tail
+        .iter()
+        .any(|op| op.branch_target.is_some_and(|(dst, _, _)| dst < take))
+    {
+        return;
+    }
+    let mut modified = RegisterSet::default();
+    for op in prefix.iter().filter(|op| !op.deopt_to_tier0) {
+        let reg = match &op.instr {
+            I::Nop | I::Jmp { .. } | I::JmpIf { .. } | I::JmpNot { .. } | I::JmpCmp { .. } => {
+                continue;
+            }
+            I::DropTyped { src, .. } => *src,
+            other => {
+                let Some(dst) = osr_instr_def(other) else {
+                    return;
+                };
+                dst
+            }
+        };
+        modified.insert(usize::from(reg.0));
+    }
+    let row = &mut stubs[0].in_slot_kinds;
+    for op in tail.iter().filter(|op| !op.deopt_to_tier0) {
+        if let Some(dst) = osr_instr_def(&op.instr) {
+            let r = usize::from(dst.0);
+            if !modified.contains(r)
+                && matches!(
+                    row[r],
+                    ScalarSlotKind::Int | ScalarSlotKind::Float | ScalarSlotKind::Bool
+                )
+            {
+                row[r] = ScalarSlotKind::Unknown;
+            }
+        }
     }
 }
 
