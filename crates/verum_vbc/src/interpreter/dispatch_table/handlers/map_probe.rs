@@ -26,6 +26,10 @@ use std::mem::align_of;
 
 mod projection;
 
+#[cfg(test)]
+#[path = "../../../../tests/interpreter/map_direct_owners.rs"]
+mod map_direct_owners;
+
 fn invalid(message: impl Into<verum_common::Text>) -> InterpreterError {
     InterpreterError::InvalidOperand {
         message: message.into().into_string(),
@@ -873,55 +877,50 @@ fn read_canonical_map_header(
     map_val: Value,
     map_tid: TypeId,
 ) -> Option<(usize, Value)> {
-    if !has_canonical_map_layout(state, map_tid)
-        || !map_val.is_regular_ptr()
-        || map_val.is_nil()
-        || !state.heap.contains(map_val.as_ptr())
-    {
+    if !has_canonical_map_layout(state, map_tid) || !map_val.is_regular_ptr() {
         return None;
     }
-    let ptr = map_val.as_ptr::<super::super::super::heap::ObjectHeader>();
-    // SAFETY: `state.heap.contains(ptr)` proved a live managed allocation.
+    let backing = state.heap.exact_backing(map_val.as_ptr())?;
+    let ptr = backing.owner?.cast::<super::super::super::heap::ObjectHeader>();
+    // SAFETY: exact_backing supplied the live allocation's header.
     let header = unsafe { &*ptr };
     if !header.is_valid()
+        || header.generation == 0
         || header.type_id != map_tid
-        || header
-            .flags
-            .contains(super::super::super::heap::ObjectFlags::VARIANT)
+        || !header.has_capability(Capabilities::READ)
+        || header.flags.contains(super::super::super::heap::ObjectFlags::VARIANT)
         || header.size as usize != CANONICAL_MAP_RECORD_SIZE
+        || backing.payload_size? != CANONICAL_MAP_RECORD_SIZE
     {
         return None;
     }
-    // SAFETY: validated 4-Value record payload `[len, cap, entries, tombstones]`.
-    let fields = unsafe {
-        map_val
-            .as_ptr::<u8>()
-            .add(super::super::super::heap::OBJECT_HEADER_SIZE)
-            .cast::<Value>()
-    };
+    // SAFETY: both declared and allocated extents cover the four Value
+    // fields. Read through the allocator's original pointer.
+    let fields = backing.data.cast::<Value>();
     let (len_v, cap_v, entries_v) = unsafe { (*fields, *fields.add(1), *fields.add(2)) };
-    let len_i = exact_int(len_v)?;
-    let cap_i = exact_int(cap_v)?;
-    if len_i < 0 || cap_i < 0 || (cap_i != 0 && (cap_i & (cap_i - 1)) != 0) {
+    let len = usize::try_from(exact_int(len_v)?).ok()?;
+    let cap = usize::try_from(exact_int(cap_v)?).ok()?;
+    if len > cap || (cap != 0 && !cap.is_power_of_two()) {
         return None;
     }
-    Some((cap_i as usize, entries_v))
+    Some((cap, entries_v))
 }
 
 fn validate_owned_text_key(
     state: &InterpreterState,
     key_val: Value,
 ) -> InterpreterResult<Option<(text_storage::CheckedTextBytes, Option<text_storage::TextStorage>)>> {
-    if key_val.is_cbgr_regref() {
-        return Ok(None);
-    }
-    let Some((view, heap_storage)) = text_storage::CheckedTextBytes::direct_with_storage(state, key_val)? else {
+    // direct_with_storage only admits inline strings and regular pointers.
+    // Its read_extent already validates the producer's release receipt,
+    // including the owned CBGR extent. No guest code has run since.
+    let Some((view, heap_storage)) =
+        text_storage::CheckedTextBytes::direct_with_storage(state, key_val)?
+    else {
         return Ok(None);
     };
     let Some(storage) = heap_storage else {
         return Ok(Some((view, None)));
     };
-    storage.validate_release(state)?;
     let owned = if storage
         .object
         .header()
@@ -930,7 +929,7 @@ fn validate_owned_text_key(
     {
         None
     } else {
-        let addr = key_val.as_ptr::<u8>() as usize;
+        let addr = storage.object.as_ptr().addr();
         if state.heap.has_projections(addr) {
             return Ok(None);
         }
