@@ -574,6 +574,12 @@ impl<'heap, 'plan> OwnedElements<'heap, 'plan> {
             drop_plan,
             types::{TypeId, TypeRef},
         };
+        // Reject unrelated declarations before touching the allocator.
+        // Keep a malformed List witness pending until the runtime carrier
+        // is known. A source-layout record must still take its own glue.
+        let Some(element) = plan.list_element(&state.module).transpose() else {
+            return Ok(None);
+        };
         if !value.is_regular_ptr() || !state.heap.contains(value.as_ptr()) {
             return Ok(None);
         }
@@ -582,9 +588,7 @@ impl<'heap, 'plan> OwnedElements<'heap, 'plan> {
         if !header.type_id.is_list_like() {
             return Ok(None);
         }
-        let Some(element) = plan.list_element(&state.module).map_err(invalid)? else {
-            return Ok(None);
-        };
+        let element = element.map_err(invalid)?;
         if !header.is_valid()
             || header.flags.contains(heap::ObjectFlags::VARIANT)
             || header.size as usize != 3 * std::mem::size_of::<Value>()

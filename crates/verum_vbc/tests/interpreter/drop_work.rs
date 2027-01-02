@@ -27,6 +27,72 @@ fn choice() -> CleanupPlan {
 }
 
 #[test]
+fn a_list_witness_error_only_applies_to_a_list_carrier() {
+    use super::super::list_storage::OwnedElements;
+    use verum_common::well_known_types::WellKnownType;
+    let mut state = InterpreterState::new(Arc::new(VbcModule::new("carrier".into())));
+    let plan = CleanupPlan::Record {
+        owner: TypeId(TypeId::FIRST_USER),
+        standard_record: Some(WellKnownType::List),
+        owner_args: Default::default(),
+        fields: Default::default(),
+    };
+    let record = state.heap.alloc(TypeId(TypeId::FIRST_USER), 8).unwrap();
+    let list = state.heap.alloc(TypeId::LIST, 24).unwrap();
+    let source = Value::from_ptr(record.as_ptr());
+    let native = Value::from_ptr(list.as_ptr());
+    assert!(OwnedElements::resolve(&state, source, &plan).unwrap().is_none());
+    assert!(matches!(
+        OwnedElements::resolve(&state, native, &plan),
+        Err(InterpreterError::Panic { message }) if message.contains("declared element witness")
+    ));
+    assert!(state.heap.contains(record.as_ptr()));
+    assert!(state.heap.contains(list.as_ptr()));
+}
+
+#[test]
+fn map_bucket_plan_keeps_exact_fuel_and_order_without_inert_queue_items() {
+    use super::BucketDrop;
+    use CleanupPlan::{Ignore, Text};
+    fn check<const REVERSE: bool>(pair: [CleanupPlan; 2], expected: &[i64]) {
+        let plan = BucketDrop::prepare(pair);
+        let mut work = DropStack::new();
+        let words = [Value::from_i64(11), Value::from_i64(22)];
+        let mut short = 1;
+        assert!(matches!(
+            plan.queue::<REVERSE>(&mut work, &mut short, words),
+            Err(InterpreterError::InvalidOperand { .. })
+        ));
+        assert_eq!(short, 1);
+        assert!(work.is_empty());
+        let mut budget = 48;
+        for _ in 0..24 {
+            plan.queue::<REVERSE>(&mut work, &mut budget, words).unwrap();
+        }
+        assert_eq!(budget, 0);
+        assert_eq!(work.len(), 24 * expected.len());
+        if expected.is_empty() {
+            assert!(!work.spilled());
+        }
+        for &word in expected.iter().cycle().take(work.len()) {
+            let Some(DropWork::Value(value, action)) = work.pop() else {
+                panic!("expected a scheduled bucket slot")
+            };
+            assert!(matches!(action.plan(), CleanupPlan::Text));
+            assert_eq!(value.try_as_i64(), Some(word));
+        }
+        assert!(work.is_empty());
+    }
+    check::<false>([Ignore, Ignore], &[]);
+    check::<false>([Ignore, Text], &[22]);
+    check::<false>([Text, Ignore], &[11]);
+    check::<true>([Ignore, Text], &[22]);
+    check::<true>([Text, Ignore], &[11]);
+    check::<false>([Text, Text], &[22, 11]);
+    check::<true>([Text, Text], &[11, 22]);
+}
+
+#[test]
 fn borrowed_fields_keep_declaration_identity_and_do_not_spill_a_single_child() {
     let sequence = CleanupPlan::SequenceStorage {
         fixed_length: None,

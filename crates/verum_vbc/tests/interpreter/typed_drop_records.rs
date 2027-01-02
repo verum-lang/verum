@@ -174,6 +174,62 @@ fn flat_map_queues_its_own_header_after_the_last_payload() {
 }
 
 #[test]
+fn warm_map_drop_keeps_borrows_on_refusal_and_needs_the_exact_image() {
+    use super::super::{empty_collection::Storage, flat_map};
+    let mut f = Fixture::new();
+    let map = declared_map(&mut f, TypeRef::Concrete(TypeId::TEXT));
+    f.prepare_typed_drop(Value::unit(), map.clone());
+    let first = Storage::Map.construct(&mut f.state, 4).unwrap();
+    run(&mut f, first, 2).unwrap();
+    let (owner, buckets) = Storage::Map.allocate(&mut f.state, 4).unwrap();
+    let address = owner.as_ptr() as usize;
+    let value = Value::from_ptr(owner.as_ptr());
+    let text = f.state.heap.alloc_text(b"live across interruption").unwrap();
+    let payload = Value::from_ptr(text.as_ptr());
+    let flat_map::Insertion::Inserted(slot) =
+        flat_map::insert(&mut f.state, value, Value::from_i64(7), payload, true).unwrap()
+    else {
+        panic!("fresh bucket")
+    };
+    flat_map::borrow_slot(
+        &mut f.state,
+        value,
+        slot,
+        crate::value::Capabilities::READ_ONLY,
+    )
+    .unwrap();
+    f.state.current_exception = Some(PendingException::Thrown(Value::from_i64(73)));
+    budget_error(run(&mut f, value, 3));
+    // Exercise the execution-side guard independently of validation.
+    let plan = crate::drop_plan::build(&f.state.module, &map).unwrap();
+    budget_error(super::super::cbgr::execute_typed_drop(&mut f.state, value, &plan));
+    assert!(f.state.heap.has_projections(address));
+
+    // The same opcode, nominal ID, name and carrier cannot authorize a
+    // different declaration. Keep the old image live during replacement.
+    let original = Arc::clone(&f.state.module);
+    let module = Arc::make_mut(&mut f.state.module);
+    let origin = module.intern_string("user.collections");
+    let desc = module.types.iter_mut().find(|ty| ty.id == RECORD).unwrap();
+    desc.origin_module = Some(origin);
+    assert_eq!(original.bytecode, f.state.module.bytecode);
+    assert!(matches!(
+        run(&mut f, value, 4),
+        Err(InterpreterError::Panic { message }) if message.contains("nominal owner mismatch")
+    ));
+    assert!(f.state.heap.has_projections(address));
+    for object in [&owner, &buckets, &text] {
+        assert!(f.state.heap.contains(object.as_ptr()));
+    }
+    f.state.module = original;
+    run(&mut f, value, 4).unwrap();
+    assert!(!f.state.heap.has_projections(address));
+    for object in [&owner, &buckets, &text] {
+        assert!(!f.state.heap.contains(object.as_ptr()));
+    }
+}
+
+#[test]
 fn flat_map_repeated_typed_text_copies_release_only_their_own_storage() {
     use super::super::{copy_typed, empty_collection::Storage, flat_map};
     let mut f = Fixture::new();
@@ -467,6 +523,155 @@ fn nested_list_map_drop_charges_each_owner_and_payload_before_consuming() {
         assert!(f.state.heap.contains(buckets.as_ptr()));
         run(&mut f, value, 8).unwrap();
         assert_eq!(live(&f), baseline);
+    }
+}
+
+// Physical record and native table coexist under the same Map<K,V> witness.
+// The table stores V in a bucket, the source representation in its only field.
+#[test]
+fn mixed_map_representations_keep_every_nested_owner_until_the_full_drop_is_funded() {
+    use super::super::{empty_collection::Storage, flat_map, list_storage::OwnedElements};
+    use crate::value::Capabilities;
+
+    fn list(f: &mut Fixture, values: &[Value]) -> Value {
+        let address =
+            super::cbgr_user_allocate(&mut f.state, std::mem::size_of_val(values) as i64, 8);
+        assert!(address > 0);
+        // SAFETY: the fresh aligned extent covers exactly these initialized Value slots.
+        unsafe {
+            std::ptr::copy_nonoverlapping(values.as_ptr(), address as *mut Value, values.len())
+        };
+        let n = Value::from_i64(values.len() as i64);
+        Value::from_ptr(
+            f.object(TypeId::LIST, &[n, n, Value::from_i64(address)])
+                .as_ptr(),
+        )
+    }
+
+    let mut f = Fixture::new();
+    let texts = TypeRef::Instantiated {
+        base: TypeId::LIST,
+        args: [TypeRef::Concrete(TypeId::TEXT)].into(),
+    };
+    let map = declared_map(&mut f, texts.clone());
+    let module = Arc::make_mut(&mut f.state.module);
+    let name = module.intern_string("items");
+    let descriptor = module.types.iter_mut().find(|ty| ty.id == RECORD).unwrap();
+    descriptor.size = VALUE_BYTES as u32;
+    descriptor.alignment = VALUE_BYTES as u32;
+    let item = TypeRef::Generic(TypeParamId(1));
+    descriptor.fields.push(FieldDescriptor {
+        name,
+        offset: 0,
+        type_ref: item.clone(),
+        declaration_type: Some(item),
+        ..Default::default()
+    });
+    let outer_type = TypeRef::Instantiated {
+        base: TypeId::LIST,
+        args: [map].into(),
+    };
+    let outer_plan = crate::drop_plan::build(module, &outer_type).unwrap();
+    let text_plan = crate::drop_plan::build(module, &texts).unwrap();
+    f.prepare_typed_drop(Value::unit(), outer_type);
+    let live = |f: &Fixture| {
+        (
+            f.state.heap.object_count(),
+            f.state.heap.allocated(),
+            f.state.cbgr_allocations.len(),
+            f.state.cbgr_bridge_extents.len(),
+        )
+    };
+    let baseline = live(&f);
+    let mut retired = None;
+
+    // Five owners each need a visit and release. The scalar key and all
+    // three Text slots (including the vacant slot) cost one each.
+    const WORK: usize = 2 * 5 + 1 + 3;
+    for storage in [Storage::Map, Storage::MethodMap] {
+        for (native_first, unwinding) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
+            let a = f.state.heap.alloc_text(b"inside source record").unwrap();
+            let b = f.state.heap.alloc_text(b"inside native table").unwrap();
+            let source_words = [Value::from_ptr(a.as_ptr()), Value::unit()];
+            let native_words = [Value::from_ptr(b.as_ptr())];
+            let left = list(&mut f, &source_words);
+            let right = list(&mut f, &native_words);
+            let source = f.object(RECORD, &[left]);
+            let (table, buckets) = storage.allocate(&mut f.state, 4).unwrap();
+            let native = Value::from_ptr(table.as_ptr());
+            let key = Value::from_i64(9);
+            let mut owners = [Value::from_ptr(source.as_ptr()), native];
+            if native_first {
+                owners.reverse();
+            }
+            let outer = list(&mut f, &owners);
+            f.state.current_exception =
+                unwinding.then(|| PendingException::Thrown(Value::from_i64(73)));
+
+            // Give the same nested List to both representations. Neither
+            // may be detached when the second claim is discovered.
+            let flat_map::Insertion::Inserted(slot) =
+                flat_map::insert(&mut f.state, native, key, left, true).unwrap()
+            else {
+                panic!("new entry")
+            };
+            let alias =
+                flat_map::borrow_slot(&mut f.state, native, slot, Capabilities::READ_ONLY).unwrap();
+            let before = live(&f);
+            let error = run(&mut f, outer, 2 * WORK).unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    InterpreterError::InvalidOperand { ref message }
+                        if message.contains("two exclusive owners refer to one List")
+                ),
+                "{error:?}"
+            );
+            assert_eq!(live(&f), before);
+            assert_eq!(f.state.heap.read_projected_element(alias).unwrap(), left);
+
+            // Repair just the ownership conflict, keeping the bytecode, frame,
+            // table, source record and List allocations for all retries.
+            let repaired = flat_map::insert(&mut f.state, native, key, right, true).unwrap();
+            assert!(matches!(repaired, flat_map::Insertion::Replaced(old) if old == left));
+            assert!(f.state.heap.read_projected_element(alias).is_err());
+            let ticket =
+                flat_map::borrow_slot(&mut f.state, native, slot, Capabilities::READ_ONLY).unwrap();
+            if let Some(previous) = retired {
+                assert!(f.state.heap.read_projected_element(previous).is_err());
+            }
+            for work in 0..WORK {
+                budget_error(run(&mut f, outer, work));
+                assert_eq!(live(&f), before);
+                assert_eq!(f.state.heap.read_projected_element(ticket).unwrap(), right);
+                assert!(f.state.heap.contains(source.as_ptr()));
+                assert_eq!(source.data_slice(), &left.to_bits().to_ne_bytes());
+                assert!(
+                    flat_map::FlatMap::checked(&f.state, native)
+                        .unwrap()
+                        .occupied()
+                        .eq([[key, right]])
+                );
+                for (value, plan, expected) in [
+                    (outer, &outer_plan, owners.as_slice()),
+                    (left, &text_plan, source_words.as_slice()),
+                    (right, &text_plan, native_words.as_slice()),
+                ] {
+                    let prefix = OwnedElements::resolve(&f.state, value, plan)
+                        .unwrap()
+                        .unwrap();
+                    assert!(prefix.values().eq(expected.iter().copied()));
+                }
+            }
+            run(&mut f, outer, WORK).unwrap();
+            assert_eq!(live(&f), baseline);
+            assert!(f.state.heap.read_projected_element(ticket).is_err());
+            assert!(!f.state.heap.contains(buckets.as_ptr()));
+            retired = Some(ticket);
+            f.state.current_exception = None;
+        }
     }
 }
 

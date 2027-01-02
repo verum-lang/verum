@@ -333,12 +333,14 @@ pub(super) fn entry_plans(
     value: Value,
     plan: &DropPlan,
 ) -> InterpreterResult<Option<[DropPlan; 2]>> {
-    if !FlatMap::is_carrier(state, value) {
-        return Ok(None);
-    }
+    // Exclude unrelated declarations before probing the live heap. A Map
+    // declaration alone cannot distinguish a native table from source layout.
     let Some(args) = plan.standard_record_arguments(&state.module, WellKnownType::Map) else {
         return Ok(None);
     };
+    if !FlatMap::is_carrier(state, value) {
+        return Ok(None);
+    }
     let [key, value] = args else {
         return Err(InterpreterError::Panic {
             message: "Map carrier requires its declared key and value witnesses".into(),

@@ -2164,6 +2164,60 @@ fn push_drop_work<'a>(work: &mut DropStack<'a>, item: DropWork<'a>, budget: &mut
     Ok(())
 }
 
+// A Map repeats the same two declarations in every occupied bucket.
+// Compile the pair once per walk. Ignore consumes fuel but cannot invoke
+// user code, observe a sibling or require a queue slot. No addresses,
+// slot values or ownership permissions survive the walk.
+enum BucketDrop<'a> {
+    Empty,
+    One { index: usize, action: WorkPlan<'a> },
+    Both([WorkPlan<'a>; 2]),
+}
+
+// One local discriminant at most over the old two-plan workspace.
+const _: () = assert!(
+    size_of::<BucketDrop<'static>>() <= size_of::<[WorkPlan<'static>; 2]>() + size_of::<usize>()
+);
+
+impl<'a> BucketDrop<'a> {
+    fn prepare(pair: [CleanupPlan; 2]) -> Self {
+        use CleanupPlan::Ignore;
+        match pair {
+            [Ignore, Ignore] => Self::Empty,
+            [key, Ignore] => Self::One { index: 0, action: WorkPlan::generated(key) },
+            [Ignore, value] => Self::One { index: 1, action: WorkPlan::generated(value) },
+            both => Self::Both(both.map(WorkPlan::generated)),
+        }
+    }
+
+    #[inline]
+    fn queue<const REVERSE: bool>(
+        &self,
+        work: &mut DropStack<'a>,
+        budget: &mut usize,
+        pair: [Value; 2],
+    ) -> InterpreterResult<()> {
+        let remaining = remaining_drop_work(*budget, 2)?;
+        match self {
+            Self::Empty => {}
+            Self::One { index, action } => {
+                reserve_drop_slots(work, 1)?;
+                work.push(DropWork::Value(pair[*index], action.clone()));
+            }
+            Self::Both(actions) => {
+                reserve_drop_slots(work, 2)?;
+                // Validation pushes key first. Execution pushes in reverse
+                // order so a key destructor still precedes its value.
+                for i in if REVERSE { [1, 0] } else { [0, 1] } {
+                    work.push(DropWork::Value(pair[i], actions[i].clone()));
+                }
+            }
+        }
+        *budget = remaining;
+        Ok(())
+    }
+}
+
 fn validate_list_elements<'a>(
     state: &InterpreterState,
     work: &mut DropStack<'a>,
@@ -2337,11 +2391,9 @@ pub(super) fn validate_typed_drop(state: &InterpreterState, value: Value, plan: 
             // The detached table still owns a header after the final entry.
             budget = remaining_drop_work(budget, 1)?;
             let mut occupied = 0;
-            let entry = entry.map(WorkPlan::generated);
+            let entry = BucketDrop::prepare(entry);
             for pair in table.occupied() {
-                for (element, declared) in pair.into_iter().zip(entry.iter()) {
-                    push_drop_work(&mut work, DropWork::Value(element, declared.clone()), &mut budget)?;
-                }
+                entry.queue::<false>(&mut work, &mut budget, pair)?;
                 occupied += 1;
             }
             if occupied != table.len {
@@ -2497,15 +2549,14 @@ fn execute_drop_plan(
             continue;
         }
         if let Some(entry) = super::flat_map::entry_plans(state, value, plan)? {
-            let retain = entry.iter().any(|plan| !matches!(plan, DropPlan::Ignore));
             super::flat_map::take_entries(state, value, |receipt, table| {
                 push_drop_work(&mut work, DropWork::FreeMap(receipt), &mut budget)?;
-                if retain {
-                    let entry = entry.map(WorkPlan::generated);
+                let entry = BucketDrop::prepare(entry);
+                // Preserve the existing execution shortcut for a completely
+                // inert table. Validation still counted every occupied pair.
+                if !matches!(entry, BucketDrop::Empty) {
                     for pair in table.occupied().rev() {
-                        for (element, declared) in pair.into_iter().zip(entry.iter()).rev() {
-                            push_drop_work(&mut work, DropWork::Value(element, declared.clone()), &mut budget)?;
-                        }
+                        entry.queue::<true>(&mut work, &mut budget, pair)?;
                     }
                 }
                 Ok(())
