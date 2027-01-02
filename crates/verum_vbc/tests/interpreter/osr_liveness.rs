@@ -199,6 +199,81 @@ fn scalar_reference(
 }
 
 #[test]
+fn borrowed_loop_edges_match_dense_rows_and_liveness_inputs() {
+    use super::LoopGraph;
+
+    // The dense builder packed a lone branch into the first free slot.
+    // Worklists consume its flattened order; Flow needs a canonical pair.
+    fn dense(
+        i: usize,
+        start: usize,
+        len: usize,
+        fall: bool,
+        target: Option<usize>,
+        cold: bool,
+    ) -> [Option<usize>; 2] {
+        let mut row = [None; 2];
+        if !cold {
+            let falls = fall && i + 1 < len;
+            if falls {
+                row[0] = Some(i + 1);
+            }
+            if let Some(t) = target
+                && (start..start + len).contains(&t)
+                && row[0] != Some(t - start)
+            {
+                row[usize::from(falls)] = Some(t - start);
+            }
+        }
+        row
+    }
+
+    // Rotate targets so each row sees every local destination, no branch
+    // and either external edge when present. PCs need not be contiguous.
+    for len in 1..=6 {
+        let last = MAX_JIT_INSTRUCTIONS - len;
+        for start in [0, 1, last - 1, last] {
+            let end = start + len;
+            let first = start.saturating_sub(1);
+            let limit = (end + 1).min(MAX_JIT_INSTRUCTIONS);
+            let choices = limit - first + 1;
+            for phase in 0..2 * choices {
+                let dest = |i: usize| {
+                    let t = first + (phase / 2 + i) % choices;
+                    (t < limit).then_some(t)
+                };
+                let fall = |i: usize| (phase + i) & 1 == 0;
+                let targets: List<_> = (0..len).map(|i| dest(i).and_then(FullIndex::new)).collect();
+                let body: List<_> = (0..len)
+                    .map(|i| {
+                        let pc = 5 * (start + i) as u32;
+                        let next = pc + 2;
+                        let op = match (fall(i), dest(i).map(|t| 5 * t as i32 - next as i32)) {
+                            (true, None) => I::Nop,
+                            (false, None) => I::Ret { value: Reg(0) },
+                            (true, Some(offset)) => I::JmpIf { cond: Reg(0), offset },
+                            (false, Some(offset)) => I::Jmp { offset },
+                        };
+                        (pc, next, op)
+                    })
+                    .collect();
+                for mask in 0..1usize << len {
+                    let deopt: List<_> = (0..len).map(|i| mask & (1 << i) != 0).collect();
+                    let graph = LoopGraph { start, body: &body, targets: &targets, deopt: &deopt };
+                    for i in 0..len {
+                        let old = dense(i, start, len, fall(i), dest(i), deopt[i]);
+                        let new = graph.successors(i);
+                        assert!(new.into_iter().flatten().eq(old.into_iter().flatten()));
+                        let expected = if old[0] == Some(i + 1) { old } else { [None, old[0]] };
+                        assert_eq!(new, expected, "start={start} len={len} i={i} phase={phase} mask={mask}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn packed_liveness_matches_boolean_fixed_point_across_word_boundaries() {
     let succs = [
         [Some(1), Some(6)],
@@ -281,7 +356,8 @@ fn packed_liveness_matches_boolean_fixed_point_across_word_boundaries() {
             let mut reachable = [true; 7];
             reachable[4] = !cold;
             let expected = scalar_reference(&body, &succs, &deopt, width);
-            let header = loop_header_liveness(&body, &succs, &reachable, &deopt, width);
+            let graph = super::LoopGraph { start: 0, body: &body, targets: &targets, deopt: &deopt };
+            let header = loop_header_liveness(&graph, &reachable, width);
             for r in 0..width {
                 assert_eq!(
                     header.contains(r),

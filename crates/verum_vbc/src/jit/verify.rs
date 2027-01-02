@@ -4133,19 +4133,51 @@ fn solve_live_rows(flow: super::liveness::Flow, live: &mut [RegisterSet]) {
     });
 }
 
+// A borrowed interval over the final decoded body. Portable trimming has
+// already reindexed the branch map, and all deopt barriers are now fixed.
+struct LoopGraph<'a> {
+    start: usize,
+    body: &'a [(u32, u32, Instruction)],
+    targets: &'a [Option<FullIndex>],
+    deopt: &'a [bool],
+}
+
+impl LoopGraph<'_> {
+    // Canonical order for both Flow and the OSR worklists: fallthrough,
+    // then a distinct in-range jump. A jump to the next instruction is
+    // exactly one edge, even for an unconditional jump.
+    #[inline]
+    fn successors(&self, at: usize) -> [Option<usize>; 2] {
+        if self.deopt[at] {
+            return [None; 2];
+        }
+        let next = at + 1;
+        let jump = self.targets[at]
+            .and_then(|target| target.get().checked_sub(self.start))
+            .filter(|&to| to < self.body.len());
+        if jump == Some(next) {
+            return [Some(next), None];
+        }
+        let falls = next < self.body.len()
+            && !matches!(
+                self.body[at].2,
+                Instruction::Jmp { .. } | Instruction::Ret { .. }
+            );
+        [falls.then_some(next), jump]
+    }
+}
+
 /// Only the header row is needed after the native subgraph converges.
 /// Cold exits are handled by whole-function liveness at their resume PC.
 fn loop_header_liveness(
-    body: &[(u32, u32, Instruction)],
-    succs: &[[Option<usize>; 2]],
+    graph: &LoopGraph<'_>,
     reachable: &[bool],
-    deopt: &[bool],
     n_regs: usize,
 ) -> RegisterSet {
-    let mut live = List::from_elem(RegisterSet::default(), body.len());
-    let mut flow = super::liveness::Flow::new(body.len());
-    for (i, (_, _, instr)) in body.iter().enumerate() {
-        if !reachable[i] || deopt[i] {
+    let mut live = List::from_elem(RegisterSet::default(), graph.body.len());
+    let mut flow = super::liveness::Flow::new(graph.body.len());
+    for (i, (_, _, instr)) in graph.body.iter().enumerate() {
+        if !reachable[i] || graph.deopt[i] {
             continue;
         }
         let def = osr_instr_flow(instr, |r| {
@@ -4155,15 +4187,8 @@ fn loop_header_liveness(
         })
         .map(|r| r.0)
         .filter(|&r| usize::from(r) < n_regs);
-        let [first, second] = succs[i];
-        let next = Some(i + 1);
-        let (fall, jump) = if first == next {
-            (true, second)
-        } else {
-            debug_assert!(first.is_none() || second.is_none() || second == next);
-            (second == next, first.or(second))
-        };
-        flow.set(i, def, fall, jump);
+        let [fall, jump] = graph.successors(i);
+        flow.set(i, def, fall.is_some(), jump);
     }
     solve_live_rows(flow, &mut live);
     live[0]
@@ -5800,39 +5825,19 @@ fn verify_loop_regions(
         }
         has_cold_deopt |= sites.demote(start_idx, &mut loop_deopt);
 
-        // Compute internal CFG successors over active (non-deopt) instructions;
-        // cold deopt barriers exit straight to Tier-0 with no native successors.
-        let mut succs: Vec<[Option<usize>; 2]> = vec![[None, None]; body_len];
-        for rel in 0..body_len {
-            if loop_deopt[rel] {
-                continue;
-            }
-            let full_idx = start_idx + rel;
-            let instr = &decoded[full_idx].2;
-            let mut k = 0usize;
-            if !matches!(instr, Instruction::Jmp { .. } | Instruction::Ret { .. })
-                && rel + 1 < body_len
-            {
-                succs[rel][k] = Some(rel + 1);
-                k += 1;
-            }
-            if let Some(tgt_full) = full_targets[full_idx].map(FullIndex::get)
-                && tgt_full >= start_idx
-                && tgt_full <= end_idx
-            {
-                let tgt_rel = tgt_full - start_idx;
-                if succs[rel][0] != Some(tgt_rel) {
-                    succs[rel][k] = Some(tgt_rel);
-                }
-            }
-        }
+        let graph = LoopGraph {
+            start: start_idx,
+            body: &decoded.as_slice()[start_idx..=end_idx],
+            targets: &full_targets.as_slice()[start_idx..=end_idx],
+            deopt: &loop_deopt,
+        };
 
         // Determine instructions reachable from header 0 without crossing a deopt barrier.
         let mut reachable_from_header = vec![false; body_len];
         reachable_from_header[0] = true;
         let mut r_wl = vec![0usize];
         while let Some(rel) = r_wl.pop() {
-            for &s in succs[rel].iter().flatten() {
+            for &s in graph.successors(rel).iter().flatten() {
                 if !reachable_from_header[s] {
                     reachable_from_header[s] = true;
                     r_wl.push(s);
@@ -5922,13 +5927,7 @@ fn verify_loop_regions(
         }
 
         trace_scan!(stage("scan_live_inputs", None));
-        let header_live = loop_header_liveness(
-            &decoded.as_slice()[start_idx..=end_idx],
-            &succs,
-            &reachable_from_header,
-            &loop_deopt,
-            n_regs,
-        );
+        let header_live = loop_header_liveness(&graph, &reachable_from_header, n_regs);
 
         // Stage 1: infer the entry kind for each live header register by
         // tracing its first-use instructions (stopping whenever redefined).
@@ -6252,7 +6251,7 @@ fn verify_loop_regions(
                     {
                         if usize::from(src.0) == reg {
                             let d = usize::from(dst.0);
-                            for s in succs[rel].iter().flatten() {
+                            for s in graph.successors(rel).iter().flatten() {
                                 if tracked_seen.insert((*s, d)) {
                                     queue.push((*s, d));
                                 }
@@ -6264,7 +6263,7 @@ fn verify_loop_regions(
                     {
                         if usize::from(ref_reg.0) == reg {
                             let d = usize::from(dst.0);
-                            for s in succs[rel].iter().flatten() {
+                            for s in graph.successors(rel).iter().flatten() {
                                 if tracked_seen.insert((*s, d)) {
                                     queue.push((*s, d));
                                 }
@@ -6343,7 +6342,7 @@ fn verify_loop_regions(
                     | Instruction::CloneTyped { dst, src, .. } => {
                         if usize::from(src.0) == reg {
                             let d = usize::from(dst.0);
-                            for s in succs[rel].iter().flatten() {
+                            for s in graph.successors(rel).iter().flatten() {
                                 if tracked_seen.insert((*s, d)) {
                                     queue.push((*s, d));
                                 }
@@ -6359,7 +6358,7 @@ fn verify_loop_regions(
                 }
                 let def = osr_instr_def(instr).map(|d| usize::from(d.0));
                 if def != Some(reg) {
-                    for s in succs[rel].iter().flatten() {
+                    for s in graph.successors(rel).iter().flatten() {
                         if tracked_seen.insert((*s, reg)) {
                             queue.push((*s, reg));
                         }
@@ -6653,7 +6652,7 @@ fn verify_loop_regions(
                     }
                     _ => {}
                 }
-                for &s in succs[rel].iter().flatten() {
+                for &s in graph.successors(rel).iter().flatten() {
                     // Cold barriers have no transfer or native successors.
                     if !loop_deopt[s] && fwd.merge(s, &cur) {
                         wl.push(s);
@@ -6678,7 +6677,7 @@ fn verify_loop_regions(
                     };
                     let mut seen: Set<(usize, usize)> = Set::new();
                     let mut q: Vec<(usize, usize)> = Vec::new();
-                    for &s in succs[rel].iter().flatten() {
+                    for &s in graph.successors(rel).iter().flatten() {
                         if seen.insert((s, usize::from(dst.0))) {
                             q.push((s, usize::from(dst.0)));
                         }
@@ -6870,7 +6869,7 @@ fn verify_loop_regions(
                             Instruction::Mov { dst: md, src: ms }
                                 if usize::from(ms.0) == u_reg =>
                             {
-                                for &s in succs[u_rel].iter().flatten() {
+                                for &s in graph.successors(u_rel).iter().flatten() {
                                     if seen.insert((s, usize::from(md.0))) {
                                         q.push((s, usize::from(md.0)));
                                     }
@@ -6890,7 +6889,7 @@ fn verify_loop_regions(
                                     Some(ArrayElemKind::Int)
                                 }
                                 _ => {
-                                    for &s in succs[u_rel].iter().flatten() {
+                                    for &s in graph.successors(u_rel).iter().flatten() {
                                         if seen.insert((s, usize::from(md.0))) {
                                             q.push((s, usize::from(md.0)));
                                         }
@@ -6911,7 +6910,7 @@ fn verify_loop_regions(
                             }
                         }
                         if osr_instr_def(u_instr).map(|d| usize::from(d.0)) != Some(u_reg) {
-                            for &s in succs[u_rel].iter().flatten() {
+                            for &s in graph.successors(u_rel).iter().flatten() {
                                 if seen.insert((s, u_reg)) {
                                     q.push((s, u_reg));
                                 }

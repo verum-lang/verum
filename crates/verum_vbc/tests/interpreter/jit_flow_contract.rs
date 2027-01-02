@@ -76,7 +76,8 @@ fn check(code: &[Step], handlers: &[usize], widths: &[usize], loop_masks: &[(usi
             let reached: List<_> = (0..code.len()).map(|i| i != unreachable).collect();
             let deopt: List<_> = (0..code.len()).map(|i| i == cold).collect();
             let active: List<_> = (0..code.len()).map(|i| reached[i] && !deopt[i]).collect();
-            let header = loop_header_liveness(&body, &edges, &reached, &deopt, width);
+            let graph = LoopGraph { start: 0, body: &body, targets: &targets, deopt: &deopt };
+            let header = loop_header_liveness(&graph, &reached, width);
             compare(&[header], &[], &active);
         }
     }
@@ -366,13 +367,8 @@ fn call_inputs_cover_every_arity_without_wrapping_into_live_slots() {
         assert_eq!(written, Some(dst));
         assert_eq!(seen, usize::from(count));
         let rows = compute_function_liveness(&body, &Map::new(), &[None; 2], width);
-        let header = loop_header_liveness(
-            &body,
-            &[[Some(1), None], [None, None]],
-            &[true; 2],
-            &[false; 2],
-            width,
-        );
+        let graph = LoopGraph { start: 0, body: &body, targets: &[None; 2], deopt: &[false; 2] };
+        let header = loop_header_liveness(&graph, &[true; 2], width);
         assert_eq!(header, rows[0]);
         let first = usize::from(start);
         let range = first..first + usize::from(count);
