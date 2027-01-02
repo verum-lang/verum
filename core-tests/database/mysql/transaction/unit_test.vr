@@ -28,3 +28,43 @@ fn test_mysql_transaction_opts_begin_statements() {
     let (iso3, _) = ru.begin_statements();
     assert_eq(iso3, "SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED");
 }
+
+@test
+fn test_mysql_transaction_all_isolation_access_mode_combinations() {
+    let rr_ro = my_tx_opts_default()
+        .with_isolation(MyTxKind.MyTkRepeatableRead)
+        .with_mode(MyAccessMode.MyAmReadOnly);
+    let (iso_rr, start_ro) = rr_ro.begin_statements();
+    assert_eq(iso_rr, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ");
+    assert_eq(start_ro, "START TRANSACTION READ ONLY");
+
+    let rc_ro = my_tx_opts_default()
+        .with_mode(MyAccessMode.MyAmReadOnly)
+        .with_isolation(MyTxKind.MyTkReadCommitted);
+    let (iso_rc, start_rc) = rc_ro.begin_statements();
+    assert_eq(iso_rc, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
+    assert_eq(start_rc, "START TRANSACTION READ ONLY");
+
+    let ru_rw = my_tx_opts_default()
+        .with_mode(MyAccessMode.MyAmReadWrite)
+        .with_isolation(MyTxKind.MyTkReadUncommitted);
+    let (iso_ru, start_ru) = ru_rw.begin_statements();
+    assert_eq(iso_ru, "SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED");
+    assert_eq(start_ru, "START TRANSACTION READ WRITE");
+}
+
+@test
+fn test_mysql_transaction_builder_override_and_idempotence() {
+    let opts = my_tx_opts_default()
+        .with_isolation(MyTxKind.MyTkReadUncommitted)
+        .with_mode(MyAccessMode.MyAmReadOnly)
+        .with_isolation(MyTxKind.MyTkSerializable)
+        .with_mode(MyAccessMode.MyAmReadWrite);
+
+    let (a_iso, a_start) = opts.begin_statements();
+    let (b_iso, b_start) = opts.begin_statements();
+    assert_eq(a_iso, "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE");
+    assert_eq(a_start, "START TRANSACTION READ WRITE");
+    assert_eq(a_iso, b_iso);
+    assert_eq(a_start, b_start);
+}

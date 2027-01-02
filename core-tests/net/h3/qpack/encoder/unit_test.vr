@@ -30,3 +30,48 @@ fn test_qpack_encoder_static_literal_and_sensitive_roundtrip() {
     assert_eq(decoded[3].name, "authorization");
     assert_eq(decoded[3].value, "Bearer secret");
 }
+
+@test
+fn test_qpack_encoder_empty_section_and_sensitive_cookie_headers() {
+    let empty: List<QpackHeaderField> = [];
+    let empty_wire = encode_field_section(&empty);
+    assert_eq(empty_wire.len(), 2);
+    assert_eq(empty_wire[0], 0_u8);
+    assert_eq(empty_wire[1], 0_u8);
+    assert_eq(decode_field_section(empty_wire.as_slice()).unwrap().len(), 0);
+
+    let sensitive: List<QpackHeaderField> = [
+        QpackHeaderField { name: "cookie", value: "sid=xyz987" },
+        QpackHeaderField { name: "set-cookie", value: "sid=xyz987; HttpOnly; Secure" },
+        QpackHeaderField { name: "x-empty", value: "" },
+    ];
+    let wire = encode_field_section(&sensitive);
+    let dec = decode_field_section(wire.as_slice()).unwrap();
+    assert_eq(dec.len(), 3);
+    assert_eq(dec[0].name, "cookie");
+    assert_eq(dec[0].value, "sid=xyz987");
+    assert_eq(dec[1].name, "set-cookie");
+    assert_eq(dec[1].value, "sid=xyz987; HttpOnly; Secure");
+    assert_eq(dec[2].name, "x-empty");
+    assert_eq(dec[2].value, "");
+}
+
+@test
+fn test_qpack_encoder_long_values_and_static_index_roundtrip() {
+    let long_val = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1234";
+    assert(long_val.len() > 127);
+    let headers: List<QpackHeaderField> = [
+        QpackHeaderField { name: ":status", value: "200" },
+        QpackHeaderField { name: ":scheme", value: "https" },
+        QpackHeaderField { name: "x-long-payload", value: long_val },
+    ];
+    let wire = encode_field_section(&headers);
+    let dec = decode_field_section(wire.as_slice()).unwrap();
+    assert_eq(dec.len(), 3);
+    assert_eq(dec[0].name, ":status");
+    assert_eq(dec[0].value, "200");
+    assert_eq(dec[1].name, ":scheme");
+    assert_eq(dec[1].value, "https");
+    assert_eq(dec[2].name, "x-long-payload");
+    assert_eq(dec[2].value, long_val);
+}

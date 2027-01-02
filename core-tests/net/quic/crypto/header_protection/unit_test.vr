@@ -6,27 +6,89 @@
 // =============================================================================
 
 mount core.prelude.*;
-mount core.net.quic.crypto.header_protection.{HpKey, compute_hp_mask};
+mount core.net.quic.crypto.header_protection.{HpKey, HpMask, apply_hp_mask, compute_hp_mask};
 
 @test
-fn test_quic_hp_mask_determinism_across_ciphers() {
+fn test_quic_hp_mask_rfc9001_appendix_a2_vector() {
+    // RFC 9001 Appendix A.2 — Client Initial packet header protection vector:
+    //   hp     = 9f50449e04a0e810283a1e9933adedd2
+    //   sample = d1b1c98dd7689fb8ec11d242b123dc9b
+    //   mask   = 437b9aec36
+    let hp_key = HpKey.AesEcb128([
+        0x9f_u8, 0x50_u8, 0x44_u8, 0x9e_u8, 0x04_u8, 0xa0_u8, 0xe8_u8, 0x10_u8,
+        0x28_u8, 0x3a_u8, 0x1e_u8, 0x99_u8, 0x33_u8, 0xad_u8, 0xed_u8, 0xd2_u8,
+    ]);
     let sample: [Byte; 16] = [
+        0xd1_u8, 0xb1_u8, 0xc9_u8, 0x8d_u8, 0xd7_u8, 0x68_u8, 0x9f_u8, 0xb8_u8,
+        0xec_u8, 0x11_u8, 0xd2_u8, 0x42_u8, 0xb1_u8, 0x23_u8, 0xdc_u8, 0x9b_u8,
+    ];
+    let mask = compute_hp_mask(&hp_key, &sample);
+    assert_eq(mask[0], 0x43_u8);
+    assert_eq(mask[1], 0x7b_u8);
+    assert_eq(mask[2], 0x9a_u8);
+    assert_eq(mask[3], 0xec_u8);
+    assert_eq(mask[4], 0x36_u8);
+}
+
+@test
+fn test_quic_hp_mask_determinism_and_sensitivity_across_ciphers() {
+    let sample_a: [Byte; 16] = [
         0x01_u8, 0x02_u8, 0x03_u8, 0x04_u8, 0x05_u8, 0x06_u8, 0x07_u8, 0x08_u8,
         0x09_u8, 0x0a_u8, 0x0b_u8, 0x0c_u8, 0x0d_u8, 0x0e_u8, 0x0f_u8, 0x10_u8,
     ];
-
-    let k128 = HpKey.AesEcb128([0x11_u8; 16]);
-    let m1 = compute_hp_mask(&k128, &sample);
-    let m2 = compute_hp_mask(&k128, &sample);
-    let mut i = 0;
-    while i < 5 {
-        assert_eq(m1[i], m2[i]);
-        i = i + 1;
-    }
+    let mut sample_b = sample_a;
+    sample_b[15] = 0x11_u8;
 
     let k256 = HpKey.AesEcb256([0x22_u8; 32]);
-    let _ = compute_hp_mask(&k256, &sample);
+    let m256_a = compute_hp_mask(&k256, &sample_a);
+    let m256_a2 = compute_hp_mask(&k256, &sample_a);
+    let m256_b = compute_hp_mask(&k256, &sample_b);
+    let mut i = 0;
+    while i < 5 {
+        assert_eq(m256_a[i], m256_a2[i]);
+        i = i + 1;
+    }
+    assert(m256_a[0] != m256_b[0] || m256_a[1] != m256_b[1] || m256_a[2] != m256_b[2]);
 
     let kcc = HpKey.ChaCha20Block([0x33_u8; 32]);
-    let _ = compute_hp_mask(&kcc, &sample);
+    let mcc_a = compute_hp_mask(&kcc, &sample_a);
+    let mcc_a2 = compute_hp_mask(&kcc, &sample_a);
+    let mcc_b = compute_hp_mask(&kcc, &sample_b);
+    let mut j = 0;
+    while j < 5 {
+        assert_eq(mcc_a[j], mcc_a2[j]);
+        j = j + 1;
+    }
+    assert(mcc_a[0] != mcc_b[0] || mcc_a[1] != mcc_b[1] || mcc_a[2] != mcc_b[2]);
+}
+
+@test
+fn test_quic_apply_hp_mask_long_vs_short_clamping_and_involution() {
+    let mask: HpMask = [0xFF_u8, 0x11_u8, 0x22_u8, 0x33_u8, 0x44_u8];
+
+    // Long header: only low 4 bits (0x0F) of byte 0 are masked; upper 4 bits stay untouched.
+    let mut long_hdr: [Byte; 8] = [0xC3_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x01_u8, 0xAA_u8, 0xBB_u8, 0xCC_u8];
+    apply_hp_mask(&mut long_hdr[..], true, 4, 4, &mask);
+    assert_eq(long_hdr[0], 0xC3_u8 ^ 0x0F_u8);
+    assert_eq(long_hdr[4], 0x01_u8 ^ 0x11_u8);
+    assert_eq(long_hdr[5], 0xAA_u8 ^ 0x22_u8);
+    assert_eq(long_hdr[6], 0xBB_u8 ^ 0x33_u8);
+    assert_eq(long_hdr[7], 0xCC_u8 ^ 0x44_u8);
+    // Applying the same mask again restores original header bytes identically.
+    apply_hp_mask(&mut long_hdr[..], true, 4, 4, &mask);
+    assert_eq(long_hdr[0], 0xC3_u8);
+    assert_eq(long_hdr[4], 0x01_u8);
+    assert_eq(long_hdr[7], 0xCC_u8);
+
+    // Short header: low 5 bits (0x1F) of byte 0 are masked; upper 3 bits stay untouched.
+    let mut short_hdr: [Byte; 4] = [0x41_u8, 0x55_u8, 0x66_u8, 0x77_u8];
+    apply_hp_mask(&mut short_hdr[..], false, 1, 2, &mask);
+    assert_eq(short_hdr[0], 0x41_u8 ^ 0x1F_u8);
+    assert_eq(short_hdr[1], 0x55_u8 ^ 0x11_u8);
+    assert_eq(short_hdr[2], 0x66_u8 ^ 0x22_u8);
+    assert_eq(short_hdr[3], 0x77_u8); // beyond pn_len = 2, untouched
+    apply_hp_mask(&mut short_hdr[..], false, 1, 2, &mask);
+    assert_eq(short_hdr[0], 0x41_u8);
+    assert_eq(short_hdr[1], 0x55_u8);
+    assert_eq(short_hdr[2], 0x66_u8);
 }

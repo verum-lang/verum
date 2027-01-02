@@ -30,3 +30,84 @@ fn test_sha256_fips180_4_abc_and_streaming() {
     assert_eq(d_stream[31], d[31]);
     assert(d_fork[0] != d[0] || d_fork[1] != d[1]);
 }
+
+@test
+fn test_sha256_fips180_4_empty_448bit_and_896bit_vectors() {
+    // SHA-256("") = e3b0c442 98fc1c14 9afbf4c8 996fb924 27ae41e4 649b934c a495991b 7852b855
+    let d_empty = Sha256.digest(b"");
+    let exp_empty: [Byte; 32] = [
+        0xe3_u8, 0xb0_u8, 0xc4_u8, 0x42_u8, 0x98_u8, 0xfc_u8, 0x1c_u8, 0x14_u8,
+        0x9a_u8, 0xfb_u8, 0xf4_u8, 0xc8_u8, 0x99_u8, 0x6f_u8, 0xb9_u8, 0x24_u8,
+        0x27_u8, 0xae_u8, 0x41_u8, 0xe4_u8, 0x64_u8, 0x9b_u8, 0x93_u8, 0x4c_u8,
+        0xa4_u8, 0x95_u8, 0x99_u8, 0x1b_u8, 0x78_u8, 0x52_u8, 0xb8_u8, 0x55_u8,
+    ];
+    let mut i = 0;
+    while i < 32 {
+        assert_eq(d_empty[i], exp_empty[i]);
+        i = i + 1;
+    }
+
+    // FIPS 180-4 448-bit (56-byte padding boundary) vector:
+    // "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+    // = 248d6a61 d20638b8 e5c02693 0c3e6039 a33ce459 64ff2167 f6ecedd4 19db06c1
+    let d_448 = Sha256.digest(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq");
+    assert_eq(d_448[0], 0x24_u8);
+    assert_eq(d_448[1], 0x8d_u8);
+    assert_eq(d_448[2], 0x6a_u8);
+    assert_eq(d_448[3], 0x61_u8);
+    assert_eq(d_448[28], 0x19_u8);
+    assert_eq(d_448[29], 0xdb_u8);
+    assert_eq(d_448[30], 0x06_u8);
+    assert_eq(d_448[31], 0xc1_u8);
+
+    // FIPS 180-4 896-bit (112-byte two-block) vector:
+    // "abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"
+    // = cf5b16a7 78af8380 036ce59e 7b049237 0b249b11 e8f07a51 afac4503 7afee9d1
+    let d_896 = Sha256.digest(b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu");
+    assert_eq(d_896[0], 0xcf_u8);
+    assert_eq(d_896[1], 0x5b_u8);
+    assert_eq(d_896[2], 0x16_u8);
+    assert_eq(d_896[3], 0xa7_u8);
+    assert_eq(d_896[28], 0x7a_u8);
+    assert_eq(d_896[29], 0xfe_u8);
+    assert_eq(d_896[30], 0xe9_u8);
+    assert_eq(d_896[31], 0xd1_u8);
+}
+
+@test
+fn test_sha256_multiblock_chunking_invariance() {
+    let mut payload: List<Byte> = [];
+    let mut k = 0;
+    while k < 200 {
+        payload.push(((k * 37 + 13) & 0xFF) as Byte);
+        k = k + 1;
+    }
+
+    let one_shot = Sha256.digest(payload.as_slice());
+
+    let mut by_one = Sha256.new();
+    by_one.update(b"");
+    let mut i = 0;
+    while i < payload.len() {
+        let b: [Byte; 1] = [payload[i]];
+        by_one.update(&b[..]);
+        i = i + 1;
+    }
+    let d_one = by_one.finalize();
+
+    let mut by_13 = Sha256.new();
+    let mut pos = 0;
+    while pos < payload.len() {
+        let end = if pos + 13 < payload.len() { pos + 13 } else { payload.len() };
+        by_13.update(&payload.as_slice()[pos..end]);
+        pos = end;
+    }
+    let d_13 = by_13.finalize();
+
+    let mut j = 0;
+    while j < 32 {
+        assert_eq(d_one[j], one_shot[j]);
+        assert_eq(d_13[j], one_shot[j]);
+        j = j + 1;
+    }
+}

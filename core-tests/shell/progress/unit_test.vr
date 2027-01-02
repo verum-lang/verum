@@ -27,3 +27,30 @@ fn test_progress_styles_and_lifecycle() {
     p3.advance();
     p3.done("".to_text());
 }
+
+@test
+fn test_progress_style_clone_all_variants() {
+    assert(ProgressStyle.Bar.clone() is ProgressStyle.Bar);
+    assert(ProgressStyle.Bar2.clone() is ProgressStyle.Bar2);
+    assert(ProgressStyle.Counter.clone() is ProgressStyle.Counter);
+    assert(ProgressStyle.Percent.clone() is ProgressStyle.Percent);
+}
+
+@test
+fn test_progress_boundaries_overrun_and_zero_total() {
+    // Bar style handles zero total, negative/zero set, and overrun > total safely.
+    let mut bar_zero = Progress.new("empty".to_text(), 0).with_style(ProgressStyle.Bar);
+    bar_zero.advance();
+    bar_zero.done("ok".to_text());
+
+    let mut bar_over = Progress.new("upload".to_text(), 4).with_style(ProgressStyle.Bar);
+    bar_over.set(0);
+    bar_over.set(2);
+    bar_over.set(10); // overrun clamps cleanly in render_bar
+    bar_over.done("uploaded".to_text());
+
+    let mut pct = Progress.new("pct".to_text(), 100).with_style(ProgressStyle.Percent);
+    pct.set(50);
+    pct.advance();
+    pct.done("".to_text());
+}

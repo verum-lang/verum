@@ -3,7 +3,7 @@
 // =============================================================================
 
 mount core.net.h3.qpack.decoder.{QpackHeaderField};
-mount core.net.h3.qpack.session.{QpackSession};
+mount core.net.h3.qpack.session.{QpackProgress, QpackSession, QpackSessionError};
 
 @test
 fn test_qpack_session_encode_decode_roundtrip() {
@@ -27,4 +27,68 @@ fn test_qpack_session_encode_decode_roundtrip() {
     assert_eq(decoded[1].value, "https");
     assert_eq(decoded[2].name, "content-type");
     assert_eq(decoded[2].value, "application/json");
+}
+
+@test
+fn test_qpack_session_dynamic_table_blocking_and_ack_lifecycle() {
+    let mut client = QpackSession.new(4096_u64, 4096_u64);
+    let mut server = QpackSession.new(4096_u64, 4096_u64);
+
+    assert(client.set_encoder_capacity(1024_u64).is_ok());
+    assert_eq(client.encoder_capacity(), 1024_u64);
+    assert_eq(client.peer_insert_count(), 0_u64);
+
+    // Encode a stream with max_blocked = 4 so custom headers insert into the dynamic table.
+    let headers: List<QpackHeaderField> = [
+        QpackHeaderField { name: ":method", value: "GET" },
+        QpackHeaderField { name: "x-tenant-id", value: "acme-prod-99" },
+        QpackHeaderField { name: "x-region", value: "eu-central-1" },
+    ];
+    let wire = client.encode_stream(4_u64, &headers, 4_u64).unwrap();
+    let enc_stream = client.drain_encoder_out();
+    assert(!enc_stream.is_empty());
+
+    // Before encoder instructions arrive, decoding with max_blocked=0 hits BlockedLimit,
+    // and decoding with max_blocked=2 blocks awaiting dynamic table insertions.
+    assert(server.decode_stream(4_u64, wire.as_slice(), 0_u64).unwrap() is QpackProgress.BlockedLimit);
+    assert(server.decode_stream(4_u64, wire.as_slice(), 2_u64).unwrap() is QpackProgress.Blocked);
+
+    // Deliver encoder stream bytes to server -> capacity updates and stream unblocks.
+    assert(server.on_peer_encoder_bytes(enc_stream.as_slice()).is_ok());
+    assert_eq(server.decoder_capacity(), 1024_u64);
+    match server.decode_stream(4_u64, wire.as_slice(), 2_u64).unwrap() {
+        QpackProgress.Ready(decoded) => {
+            assert_eq(decoded.len(), 3);
+            assert_eq(decoded[1].name, "x-tenant-id");
+            assert_eq(decoded[1].value, "acme-prod-99");
+            assert_eq(decoded[2].name, "x-region");
+            assert_eq(decoded[2].value, "eu-central-1");
+        }
+        _ => panic("expected QpackProgress.Ready after encoder stream delivery"),
+    }
+
+    // Deliver server's SectionAck + InsertCountIncrement back to client -> peer_insert_count advances.
+    let dec_stream = server.drain_decoder_out();
+    assert(!dec_stream.is_empty());
+    assert(client.on_peer_decoder_bytes(dec_stream.as_slice()).is_ok());
+    assert(client.peer_insert_count() >= 2_u64);
+}
+
+@test
+fn test_qpack_session_cancel_stream_and_error_formatting() {
+    let mut server = QpackSession.new(4096_u64, 4096_u64);
+    assert(server.cancel_stream(8_u64).is_ok());
+    let dec_bytes = server.drain_decoder_out();
+    assert(!dec_bytes.is_empty());
+
+    let e_int = QpackSessionError.IntegerError;
+    let e_huf = QpackSessionError.HuffmanError;
+    let e_inv = QpackSessionError.InvalidState;
+    assert(e_int == QpackSessionError.IntegerError);
+    assert(e_int != e_huf);
+    assert(e_huf != e_inv);
+    assert(f"{e_int}".contains("integer"));
+    assert(f"{e_huf}".contains("Huffman"));
+    assert(f"{e_inv}".contains("invalid state"));
+    assert_eq(f"{e_inv:?}", "InvalidState");
 }
