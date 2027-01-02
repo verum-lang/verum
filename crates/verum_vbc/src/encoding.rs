@@ -446,15 +446,28 @@ fn canonical_register_prefix<const N: usize>(
     Ok((registers, cursor))
 }
 
-pub(crate) enum MapProbeError {
-    Register { start: usize, error: VbcError },
-    Immediates { start: usize },
+/// Invalid register encoding, operand suffix or slot layout in a map operation.
+#[derive(Debug)]
+pub enum MapProbeError {
+    /// A register or embedded type failed to decode.
+    Register {
+        /// Byte offset of the invalid operand.
+        start: usize,
+        /// Original decoding error.
+        error: VbcError,
+    },
+    /// Missing or trailing immediate bytes.
+    Immediates {
+        /// Byte offset where the expected payload diverged.
+        start: usize,
+    },
+    /// The slot size or a field offset violates the storage layout.
     Layout(verum_common::Text),
 }
 
 /// Decode the complete MapProbeHash payload. Visit each register in wire order so
 /// the archive validator retains bounds diagnostics even for a malformed suffix.
-pub(crate) fn decode_map_probe(
+pub fn decode_map_probe(
     bytes: &[u8],
     mut cursor: usize,
     mut visit: impl FnMut(Reg),
@@ -480,7 +493,7 @@ pub(crate) fn decode_map_probe(
 
 /// Decode `MemSubOpcode::MapProbeKey` (0x3D, VBC 2.167):
 /// `[dst, entries, cap, start_probed, target_hash, key, slot_size: u8, hash_offset: u8, key_offset: u8, key_type: TypeRef]`.
-pub(crate) fn decode_map_probe_key(
+pub fn decode_map_probe_key(
     bytes: &[u8],
     mut cursor: usize,
     mut visit: impl FnMut(Reg),

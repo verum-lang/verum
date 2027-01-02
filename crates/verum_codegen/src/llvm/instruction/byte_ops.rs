@@ -32,12 +32,17 @@ fn decode_canonical_regs<const N: usize>(
             "invalid {op} register encoding"
         )));
     }
+    check_body_registers(ctx, &registers)?;
+    Ok(registers)
+}
+
+fn check_body_registers(ctx: &FunctionContext<'_, '_>, registers: &[Reg]) -> Result<()> {
     if let Some(count) = ctx.body_register_count
         && let Some(invalid) = registers.iter().find(|r| r.0 >= count)
     {
         return Err(LlvmLoweringError::InvalidRegister(invalid.0));
     }
-    Ok(registers)
+    Ok(())
 }
 
 /// Emit or fetch the internal `"no-builtins"` byte-search helper:
@@ -1111,25 +1116,13 @@ pub(super) fn lower_map_probe_hash<'ctx>(
     ctx: &mut FunctionContext<'_, 'ctx>,
     operands: &[u8],
 ) -> Result<()> {
-    if operands.len() < 7 {
-        return Err(LlvmLoweringError::unsupported(
-            "invalid map_storage_probe_hash operand length",
-        ));
-    }
-    let reg_bytes = &operands[..operands.len() - 2];
-    let slot_size = operands[operands.len() - 2] as u64;
-    let hash_offset = operands[operands.len() - 1] as u64;
-    if slot_size < 8
-        || slot_size % 8 != 0
-        || hash_offset % 8 != 0
-        || hash_offset + 8 > slot_size
-    {
-        return Err(LlvmLoweringError::unsupported(format!(
-            "invalid map_storage_probe_hash layout: slot_size={slot_size} hash_offset={hash_offset}"
-        )));
-    }
-    let [dst_reg, entries_reg, cap_reg, start_probed_reg, target_hash_reg] =
-        decode_canonical_regs::<5>(ctx, reg_bytes, "map_storage_probe_hash")?;
+    let (regs, slot_size, hash_offset) =
+        verum_vbc::encoding::decode_map_probe(operands, 0, |_| {}).map_err(|error| {
+            LlvmLoweringError::unsupported(format!("invalid map_storage_probe_hash operands: {error:?}"))
+        })?;
+    check_body_registers(ctx, &regs)?;
+    let [dst_reg, entries_reg, cap_reg, start_probed_reg, target_hash_reg] = regs;
+    let (slot_size, hash_offset) = (slot_size as u64, hash_offset as u64);
 
     let entries = as_ptr(ctx, ctx.get_register(entries_reg.0)?, "mp_entries")?;
     let cap = as_i64(ctx, ctx.get_register(cap_reg.0)?, "mp_cap")?;
@@ -1220,55 +1213,14 @@ pub(super) fn lower_map_probe_key<'ctx>(
     ctx: &mut FunctionContext<'_, 'ctx>,
     operands: &[u8],
 ) -> Result<()> {
-    let mut cursor = 0usize;
-    let mut regs = [Reg(0); 6];
-    for reg in &mut regs {
-        let start = cursor;
-        let r = verum_vbc::encoding::decode_reg(operands, &mut cursor).map_err(|_| {
-            LlvmLoweringError::unsupported("invalid map_storage_probe_key register encoding")
+    // Equality runs in the caller, but its key register and type are still
+    // part of the instruction and must be validated before emitting any IR.
+    let (regs, slot_size, hash_offset, _key_offset, _key_type) =
+        verum_vbc::encoding::decode_map_probe_key(operands, 0, |_| {}).map_err(|error| {
+            LlvmLoweringError::unsupported(format!("invalid map_storage_probe_key operands: {error:?}"))
         })?;
-        if r.0 > Reg::MAX || cursor - start != verum_vbc::encoding::reg_size(r) {
-            return Err(LlvmLoweringError::unsupported(
-                "non-canonical map_storage_probe_key register encoding",
-            ));
-        }
-        if let Some(count) = ctx.body_register_count
-            && r.0 >= count
-        {
-            return Err(LlvmLoweringError::InvalidRegister(r.0));
-        }
-        *reg = r;
-    }
-    if operands.len().saturating_sub(cursor) < 4 {
-        return Err(LlvmLoweringError::unsupported(
-            "invalid map_storage_probe_key immediate length",
-        ));
-    }
-    let slot_size = operands[cursor] as u64;
-    let hash_offset = operands[cursor + 1] as u64;
-    let key_offset = operands[cursor + 2] as u64;
-    cursor += 3;
-    if slot_size < 16
-        || slot_size % 8 != 0
-        || hash_offset % 8 != 0
-        || hash_offset + 8 > slot_size
-        || key_offset % 8 != 0
-        || key_offset + 8 > slot_size
-        || hash_offset == key_offset
-    {
-        return Err(LlvmLoweringError::unsupported(format!(
-            "invalid map_storage_probe_key layout: slot_size={slot_size} hash_offset={hash_offset} key_offset={key_offset}"
-        )));
-    }
-    verum_vbc::bytecode::decode_type_ref(operands, &mut cursor).map_err(|_| {
-        LlvmLoweringError::unsupported("invalid map_storage_probe_key TypeRef operand")
-    })?;
-    if cursor != operands.len() {
-        return Err(LlvmLoweringError::unsupported(
-            "trailing map_storage_probe_key operands",
-        ));
-    }
-
+    check_body_registers(ctx, &regs)?;
+    let (slot_size, hash_offset) = (slot_size as u64, hash_offset as u64);
     let [dst_reg, entries_reg, cap_reg, start_probed_reg, target_hash_reg, _key_reg] = regs;
     let entries = as_ptr(ctx, ctx.get_register(entries_reg.0)?, "mpk_entries")?;
     let cap = as_i64(ctx, ctx.get_register(cap_reg.0)?, "mpk_cap")?;

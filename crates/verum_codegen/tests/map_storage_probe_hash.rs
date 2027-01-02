@@ -111,6 +111,67 @@ fn malformed_map_probe_operands_are_rejected() {
     module.verify().unwrap();
 }
 
+#[test]
+fn map_probe_key_llvm_requires_exactly_six_registers_layout_and_one_type() {
+    use verum_vbc::types::TypeId;
+
+    let context = Context::create();
+    let module = context.create_module("map_probe_key");
+    let word = context.i64_type();
+    let function = module.add_function(
+        "verum_test_map_probe_key",
+        word.fn_type(&[word.into(); 5], false),
+        None,
+    );
+    let mut ctx = FunctionContext::new(&context, &module, function, "verum_test_map_probe_key");
+    ctx.builder()
+        .position_at_end(context.append_basic_block(function, "entry"));
+    for i in 0..5u32 {
+        ctx.set_register(260 + i as u16, function.get_nth_param(i).unwrap());
+    }
+
+    // Exercise LLVM lowering directly. An earlier archive validation error
+    // would mask a decoder that silently ignored the key or its type here.
+    let op = |bytes: &[u8]| I::MemExtended {
+        sub_op: MemSubOpcode::MapProbeKey.to_byte(),
+        operands: bytes.to_vec(),
+    };
+    let mut bytes = vec![];
+    for reg in [305, 260, 261, 262, 263, 264] {
+        encode_reg(Reg(reg), &mut bytes);
+    }
+    let layout = bytes.len();
+    // Concrete(Int) as in map_direct_ops_t6999, with a nonzero key offset.
+    bytes.extend_from_slice(&[32, 16, 8, 0, TypeId::INT.0 as u8]);
+
+    let replace = |start: usize, pair: [u8; 2]| {
+        let mut bad = bytes.clone();
+        bad[start..start + 2].copy_from_slice(&pair);
+        bad
+    };
+    let mut trailing = bytes.clone();
+    trailing.push(0);
+    for (case, bad) in [
+        ("noncanonical dst", replace(0, [0x80, 0])),
+        ("wide key above Reg::MAX", replace(layout - 2, [0xc0, 0])),
+        ("noncanonical key", replace(layout - 2, [0x80, 5])),
+        ("truncated key", bytes[..layout - 1].to_vec()),
+        ("overlapping key and hash", replace(layout + 1, [16, 16])),
+        ("truncated TypeRef", bytes[..bytes.len() - 1].to_vec()),
+        ("truncated type id", replace(layout + 3, [0, 0x80])),
+        ("trailing byte", trailing),
+    ] {
+        assert!(lower_instruction(&mut ctx, &op(&bad)).is_err(), "{case}");
+        assert!(module.get_function("__verum_internal_map_probe_hash").is_none(), "{case}");
+    }
+
+    lower_instruction(&mut ctx, &op(&bytes)).expect("valid wide-register MapProbeKey");
+    let result = ctx.get_register(305).unwrap().into_int_value();
+    ctx.builder().build_return(Some(&result)).unwrap();
+    module.verify().expect("verify MapProbeKey IR");
+    assert_no_libc_probe_calls(&module);
+}
+
 fn build_vbc_map_probe_module() -> VbcModule {
     // fn verum_test_map_probe(entries, cap, start_probed, target_hash) -> Int
     // Moves args into wide registers >= 260 to exercise varlen reg encoding.
@@ -250,6 +311,47 @@ fn native_mcjit_executes_map_probe_hash_without_libc() {
     let code = unsafe { jit::run_main(llvm_module, "map_storage_probe_hash_jit.vr") }
         .expect("MCJIT execute map probe");
     assert_eq!(code, 100, "all 7 MCJIT map probe cases must match exact expected checksum");
+}
+
+#[test]
+fn map_probe_key_llvm_checks_even_the_deferred_key_against_the_body_frame() {
+    use verum_vbc::types::TypeId;
+    // The LLVM helper probes hashes only. The key is consumed later by
+    // the caller, so get_register on the four hash inputs cannot guard it.
+    for key in [4, 6] {
+        let mut vbc = VbcModule::new("map_probe_key_frame".into());
+        let mut desc = FunctionDescriptor::new(vbc.intern_string("verum_test_map_probe_key"));
+        desc.id = FunctionId(0);
+        desc.register_count = 6;
+        desc.params = vec![ParamDescriptor::default(); 5].into();
+        let body = vec![
+            I::MemExtended {
+                sub_op: MemSubOpcode::MapProbeKey.to_byte(),
+                operands: vec![5, 0, 1, 2, 3, key, 32, 16, 0, 0, TypeId::INT.0 as u8],
+            },
+            I::Ret { value: Reg(5) },
+        ];
+        for op in &body {
+            encode_instruction(op, &mut vbc.bytecode);
+        }
+        desc.bytecode_length = vbc.bytecode.len() as u32;
+        // Supply an indexed compiler body so an archive check cannot
+        // short-circuit the native register-range check.
+        desc.instructions = Some(body);
+        vbc.add_function(desc);
+        let context = Context::create();
+        let config = LoweringConfig::debug("map_probe_key_frame").with_debug_info(false);
+        let mut lower = VbcToLlvmLowering::new(&context, config);
+        if key == 4 {
+            lower.lower_module(&vbc).expect("in-frame key");
+            let module = lower.into_module();
+            module.verify().expect("valid probe-key module");
+            assert_no_libc_probe_calls(&module);
+        } else {
+            let error = lower.lower_module(&vbc).expect_err("key outside frame");
+            assert!(error.to_string().contains("Invalid register: r6"), "{error}");
+        }
+    }
 }
 
 #[test]
