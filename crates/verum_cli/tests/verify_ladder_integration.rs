@@ -62,8 +62,7 @@ fn run_verum(args: &[&str], cwd: &PathBuf) -> Output {
 
 #[test]
 fn ladder_runtime_strategy_dispatches_to_closed_verdict() {
-    // `Runtime` is one of the two V0 implemented strategies in
-    // DefaultLadderDispatcher → must produce a `closed` verdict.
+    // Runtime has a dispatcher witness for an assertion at the call site.
     let (_temp, dir) = create_project(
         "ladder_runtime",
         r#"@verify(runtime)
@@ -82,18 +81,17 @@ public fn main() {}
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
-        stdout.contains("closed"),
-        "expected `closed` verdict in output: {stdout}"
-    );
-    assert!(
-        stdout.contains("t_runtime"),
-        "expected theorem name `t_runtime` in output: {stdout}"
+        stdout.lines().any(|row| row
+            .split_whitespace()
+            .take(3)
+            .eq(["t_runtime", "runtime", "closed"])),
+        "expected the runtime verdict in its own row: {stdout}"
     );
 }
 
 #[test]
-fn ladder_static_strategy_dispatches_to_closed_verdict() {
-    // `Static` is the second V0 implemented strategy.
+fn ladder_static_strategy_stays_pending_without_analysis() {
+    // T6829. The totals always contain both labels. Inspect the actual row.
     let (_temp, dir) = create_project(
         "ladder_static",
         r#"@verify(static)
@@ -108,8 +106,11 @@ public fn main() {}
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
-        stdout.contains("closed"),
-        "expected `closed` verdict in output: {stdout}"
+        stdout.lines().any(|row| row
+            .split_whitespace()
+            .take(3)
+            .eq(["t_static", "static", "dispatch_pending"])),
+        "static analysis did not run: {stdout}"
     );
 }
 
@@ -136,8 +137,11 @@ public fn main() {}
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
-        stdout.contains("dispatch_pending"),
-        "expected `dispatch_pending` verdict: {stdout}"
+        stdout.lines().any(|row| row
+            .split_whitespace()
+            .take(3)
+            .eq(["t_formal", "formal", "dispatch_pending"])),
+        "expected advisory formal pending: {stdout}"
     );
 }
 
@@ -182,10 +186,8 @@ public fn main() {}
 }
 
 #[test]
-fn ladder_mixed_project_runs_clean() {
-    // Multiple theorems with mixed strategies — none is a hard
-    // failure, so exit 0. Pins the success contract for the
-    // realistic stdlib shape (mostly `formal`-pending today).
+fn ladder_mixed_project_counts_only_mandatory_pending() {
+    // Thorough and certified are mandatory. Static and formal stay advisory.
     let (_temp, dir) = create_project(
         "ladder_mixed",
         r#"@verify(runtime)
@@ -222,10 +224,11 @@ public fn main() {}
 "#,
     );
     let out = run_verum(&["verify", "--ladder"], &dir);
+    assert_eq!(out.status.code(), Some(105));
+    let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        out.status.success(),
-        "mixed-strategy project should exit 0; stderr={}",
-        String::from_utf8_lossy(&out.stderr)
+        stderr.contains("2 hard-failure verdict(s) (open=0, timeout=0, pending_strict=2)"),
+        "{stderr}"
     );
 }
 
@@ -269,6 +272,8 @@ public fn main() {}
     );
     assert_eq!(totals["open"], 0);
     assert_eq!(totals["timeout"], 0);
+    assert_eq!(totals["pending_strict"], 0);
+    assert_eq!(totals["hard_failures"], 0);
 
     let theorems = parsed["theorems"]
         .as_array()
@@ -284,6 +289,59 @@ public fn main() {}
         assert!(t["verdict"].is_string());
         assert!(t["detail"].is_string());
     }
+}
+
+#[test]
+fn t6829_ladder_strict_pending_alone_is_one_hard_failure() {
+    // A source-only audit lacks typed assertions. Mandatory pending
+    // must be visible even when no counterexample or timeout exists.
+    let (_temp, dir) = create_project(
+        "ladder_pending",
+        r#"@verify(thorough)
+fn authorize_write_guard(req_fence: Int, cur_fence: Int) -> Bool
+    ensures (req_fence != cur_fence) implies !result
+{ req_fence == cur_fence }
+
+public fn main() {}
+"#,
+    );
+    let out = run_verum(&["verify", "--ladder", "--ladder-format", "json"], &dir);
+    assert_eq!(out.status.code(), Some(105));
+    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let totals = &parsed["totals"];
+    assert_eq!(parsed["theorems"][0]["name"], "authorize_write_guard");
+    assert_eq!(parsed["theorems"][0]["verdict"], "dispatch_pending");
+    assert_eq!(totals["dispatch_pending"], 1);
+    assert_eq!(totals["open"], 0);
+    assert_eq!(totals["timeout"], 0);
+    assert_eq!(totals["pending_strict"], 1);
+    assert_eq!(totals["hard_failures"], 1);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("1 hard-failure verdict(s) (open=0, timeout=0, pending_strict=1)"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn t6829_ladder_chained_modes_keep_mandatory_pending_once() {
+    let (_temp, dir) = create_project(
+        "ladder_modes",
+        r#"@verify([thorough, reliable])
+fn first(x: Int) -> Int ensures result > x { x }
+@verify([certified, thorough])
+fn second(x: Int) -> Int ensures result > x { x }
+public fn main() {}
+"#,
+    );
+    let out = run_verum(&["verify", "--ladder", "--ladder-format", "json"], &dir);
+    assert_eq!(out.status.code(), Some(105), "{out:?}");
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["theorems"][0]["strategy"], "reliable");
+    assert_eq!(report["theorems"][1]["strategy"], "certified");
+    assert_eq!(report["totals"]["dispatch_pending"], 2);
+    assert_eq!(report["totals"]["pending_strict"], 2);
+    assert_eq!(report["totals"]["hard_failures"], 2);
 }
 
 #[test]
@@ -309,7 +367,7 @@ public fn main() {}
 "#,
     );
     let out = run_verum(&["verify", "--ladder", "--ladder-format", "json"], &dir);
-    assert!(out.status.success());
+    assert_eq!(out.status.code(), Some(105));
     let stdout = String::from_utf8_lossy(&out.stdout);
     let parsed: serde_json::Value = serde_json::from_str(&stdout).unwrap();
     let theorems = parsed["theorems"].as_array().unwrap();
@@ -323,7 +381,10 @@ public fn main() {}
         );
     }
     assert_eq!(got.get("runtime").map(String::as_str), Some("closed"));
-    assert_eq!(got.get("static").map(String::as_str), Some("closed"));
+    assert_eq!(
+        got.get("static").map(String::as_str),
+        Some("dispatch_pending")
+    );
     assert_eq!(
         got.get("certified").map(String::as_str),
         Some("dispatch_pending"),
@@ -397,4 +458,22 @@ public fn main() {}
     let theorems = parsed["theorems"].as_array().unwrap();
     assert_eq!(theorems[0]["kind"], "lemma");
     assert_eq!(theorems[0]["name"], "l_a");
+}
+
+#[test]
+fn t6829_ladder_formation_does_not_prove_the_postcondition() {
+    let (_temp, dir) = create_project(
+        "ladder_formation",
+        r#"@verify(proof)
+fn wrong(x: Int) -> Int ensures result > x { x }
+public fn main() {}
+"#,
+    );
+    let out = run_verum(&["verify", "--ladder", "--ladder-format", "json"], &dir);
+    assert!(out.status.success(), "{out:?}");
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["theorems"][0]["name"], "wrong");
+    assert_eq!(report["theorems"][0]["verdict"], "dispatch_pending");
+    assert_eq!(report["totals"]["closed"], 0);
+    assert_eq!(report["totals"]["hard_failures"], 0);
 }

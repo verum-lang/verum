@@ -7980,7 +7980,23 @@ pub(crate) fn strictest_verify_strategy(
     decl_attrs: &[verum_ast::attr::Attribute],
     path: &Path,
 ) -> std::result::Result<verum_common::Maybe<Text>, InvalidVerification> {
-    use verum_ast::attr::{FromAttribute, VerifyAttr};
+    Ok(declared_verification(item_attrs, decl_attrs, path)?.map(|policy| policy.strategy))
+}
+
+/// Dispatch uses the highest ordinal. A mandatory strategy elsewhere
+/// in the same declaration still makes unresolved work a hard failure.
+pub(crate) struct DeclaredVerification {
+    pub(crate) strategy: Text,
+    pub(crate) mandatory: bool,
+}
+
+pub(crate) fn declared_verification(
+    item_attrs: &[verum_ast::attr::Attribute],
+    decl_attrs: &[verum_ast::attr::Attribute],
+    path: &Path,
+) -> std::result::Result<verum_common::Maybe<DeclaredVerification>, InvalidVerification> {
+    use verum_ast::attr::{FromAttribute, VerificationMode, VerifyAttr};
+    let mut mandatory = false;
     let mut best: verum_common::Maybe<(CliOrdinal, Text)> = None;
     for attr in item_attrs
         .iter()
@@ -7994,6 +8010,7 @@ pub(crate) fn strictest_verify_strategy(
             message: error.message,
         })?;
         for mode in &verify.modes {
+            mandatory |= matches!(mode, VerificationMode::Thorough | VerificationMode::Certified);
             let label = mode.as_str();
             let ord = verify_strategy_ordinal(label);
             if best.as_ref().is_none_or(|(old, _)| old.lt(&ord)) {
@@ -8001,7 +8018,7 @@ pub(crate) fn strictest_verify_strategy(
             }
         }
     }
-    Ok(best.map(|(_, label)| label))
+    Ok(best.map(|(_, strategy)| DeclaredVerification { strategy, mandatory }))
 }
 
 fn print_coord_report(report: &CoordinateAudit) {

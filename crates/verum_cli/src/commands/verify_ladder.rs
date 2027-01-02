@@ -22,13 +22,12 @@
 //!
 //! ## Exit status
 //!
-//!  * `0` — every dispatched obligation is Closed or DispatchPending.
-//!  * `non-zero` — at least one obligation is Open or Timeout (a *real*
-//!  verification failure, distinct from "not yet implemented").
-//!  DispatchPending is treated as advisory rather than failure
-//!  because the V0 ladder has 11 strategy slots whose backends ship
-//!  in V1+; failing the build on every annotated `@verify(formal)`
-//!  would be louder than useful at this stage.
+//!  * `0` — no open, timed-out or strict pending obligation.
+//!  * `105` — at least one such verdict. A pending obligation counts
+//!    once when any declared strategy is thorough or certified.
+//!
+//! Other pending obligations remain visible in the report. Consumers
+//! requiring complete coverage must inspect pending and skipped counts.
 //!
 //! ## Output formats
 //!
@@ -45,7 +44,7 @@ use verum_verification::ladder_dispatch::{
     LadderStrategy, LadderVerdict,
 };
 
-use super::audit::{discover_vr_files, parse_file_for_audit, strictest_verify_strategy};
+use super::audit::{discover_vr_files, parse_file_for_audit, declared_verification};
 
 /// True iff `strategy` is on the kernel-attestation tier of the
 /// backbone (Proof or stricter). Only these strata benefit from a
@@ -62,18 +61,9 @@ fn requires_kernel_recheck(strategy: LadderStrategy) -> bool {
     )
 }
 
-/// Run `KernelRecheck::recheck_theorem` against a theorem-shaped
-/// item and project the result list to a single dispatcher-facing
-/// `KernelRecheckOutcome`.
-///
-/// Recognises:
-///  * Theorem / Lemma / Corollary → `recheck_theorem` (#118)
-///  * Axiom → `recheck_axiom` (#119)
-///
-/// Returns `None` for kinds that don't carry refinement-type
-/// leakage at this layer (definitions / functions / types are
-/// covered by other verification phases).
-fn run_kernel_recheck(item_kind: &ItemKind, item_name: &Text) -> Option<KernelRecheckOutcome> {
+/// Reject invalid refinement formation on the declaration. A successful
+/// formation check supplies no proof of the obligation to the dispatcher.
+fn run_kernel_recheck(item_kind: &ItemKind) -> Option<KernelRecheckOutcome> {
     let results = match item_kind {
         ItemKind::Theorem(t) | ItemKind::Lemma(t) | ItemKind::Corollary(t) => {
             KernelRecheck::recheck_theorem(t)
@@ -86,22 +76,12 @@ fn run_kernel_recheck(item_kind: &ItemKind, item_name: &Text) -> Option<KernelRe
         ItemKind::Function(f) => KernelRecheck::recheck_function(f),
         _ => return None,
     };
-    let errors: Vec<&verum_verification::kernel_recheck::KernelRecheckError> = results
-        .iter()
-        .filter_map(|(_, r)| r.as_ref().err())
-        .collect();
-    if errors.is_empty() {
-        Some(KernelRecheckOutcome::Admitted {
-            context: item_name.clone(),
-        })
-    } else {
-        // Pick the first rejection as the representative reason.
-        let reason = Text::from(format!("{}", errors[0]));
-        Some(KernelRecheckOutcome::Rejected {
-            reason,
-            error_count: errors.len(),
-        })
-    }
+    let mut errors = results.into_iter().filter_map(|(_, result)| result.err());
+    let first = errors.next()?;
+    Some(KernelRecheckOutcome::Rejected {
+        reason: Text::from(first.to_string()),
+        error_count: 1 + errors.count(),
+    })
 }
 
 /// One per-theorem verdict line.
@@ -119,8 +99,8 @@ struct VerdictTotals {
     closed: usize,
     open: usize,
     pending: usize,
-    /// Pendings whose DECLARED strategy sits at-or-above `thorough`
-    /// on the ladder. `thorough`'s documented contract is "formal +
+    /// Pending items declaring thorough or certified, including chains.
+    /// The thorough contract is "formal +
     /// MANDATORY invariant/frame/termination obligations" — an
     /// obligation the dispatcher cannot discharge under that
     /// declaration is a failure, never advisory: a gate that skips
@@ -131,18 +111,13 @@ struct VerdictTotals {
 }
 
 impl VerdictTotals {
-    fn record(&mut self, v: &LadderVerdict) {
+    fn record(&mut self, v: &LadderVerdict, mandatory: bool) {
         match v {
             LadderVerdict::Closed { .. } => self.closed += 1,
             LadderVerdict::Open { .. } => self.open += 1,
-            LadderVerdict::DispatchPending { strategy, .. } => {
+            LadderVerdict::DispatchPending { .. } => {
                 self.pending += 1;
-                if matches!(
-                    strategy,
-                    LadderStrategy::Thorough | LadderStrategy::Certified
-                ) {
-                    self.pending_strict += 1;
-                }
+                self.pending_strict += usize::from(mandatory);
             }
             LadderVerdict::Timeout { .. } => self.timeout += 1,
         }
@@ -156,8 +131,8 @@ impl VerdictTotals {
     /// declared `thorough`/`certified` strategy (mandatory
     /// obligations cannot be advisory). Pendings under laxer
     /// strategies stay advisory.
-    fn has_hard_failure(&self) -> bool {
-        self.open > 0 || self.timeout > 0 || self.pending_strict > 0
+    fn hard_failures(&self) -> usize {
+        self.open + self.timeout + self.pending_strict
     }
 }
 
@@ -218,11 +193,12 @@ pub fn run_verify_ladder(format: &str) -> Result<()> {
                 _ => continue,
             };
 
-            let Some(strategy_label) = strictest_verify_strategy(&item.attributes, decl_attrs, abs_path)?
+            let Some(policy) = declared_verification(&item.attributes, decl_attrs, abs_path)?
             else {
                 continue;
             };
 
+            let strategy_label = policy.strategy;
             let typed_strategy = match LadderStrategy::from_name(strategy_label.as_str()) {
                 Some(s) => s,
                 None => {
@@ -237,7 +213,7 @@ pub fn run_verify_ladder(format: &str) -> Result<()> {
                             strategy_label.as_str()
                         )),
                     };
-                    totals.record(&verdict);
+                    totals.record(&verdict, policy.mandatory);
                     records.push(VerdictRecord {
                         item_kind: kind_label,
                         item_name,
@@ -249,24 +225,20 @@ pub fn run_verify_ladder(format: &str) -> Result<()> {
                 }
             };
 
-            // #118 — when the strategy is `Proof` (or stricter on
-            // the backbone) AND the item is theorem-shaped, run
-            // `KernelRecheck::recheck_theorem` and stash the
-            // outcome so the dispatcher can admit / reject on
-            // kernel attestation directly. The other strategies
-            // continue through the trivial-decider for current surface.
+            // A rejection can stop dispatch. Only a proof-producing path
+            // may supply an affirmative kernel attestation.
             let mut obligation = LadderObligation::text(
                 item_name.clone(),
                 typed_strategy,
                 "(elaborated obligation)",
             );
             if requires_kernel_recheck(typed_strategy) {
-                if let Some(outcome) = run_kernel_recheck(&item.kind, &item_name) {
+                if let Some(outcome) = run_kernel_recheck(&item.kind) {
                     obligation = obligation.with_kernel_recheck_outcome(outcome);
                 }
             }
             let verdict = dispatcher.dispatch(&obligation);
-            totals.record(&verdict);
+            totals.record(&verdict, policy.mandatory);
             records.push(VerdictRecord {
                 item_kind: kind_label,
                 item_name,
@@ -295,12 +267,11 @@ pub fn run_verify_ladder(format: &str) -> Result<()> {
         _ => unreachable!(),
     }
 
-    if totals.has_hard_failure() {
+    let hard_failures = totals.hard_failures();
+    if hard_failures != 0 {
         return Err(CliError::VerificationFailed(format!(
-            "ladder dispatch produced {} hard-failure verdict(s) (open={}, timeout={})",
-            totals.open + totals.timeout,
-            totals.open,
-            totals.timeout,
+            "ladder dispatch produced {hard_failures} hard-failure verdict(s) (open={}, timeout={}, pending_strict={})",
+            totals.open, totals.timeout, totals.pending_strict,
         )));
     }
     Ok(())
@@ -341,7 +312,9 @@ fn emit_plain(
     println!("    closed             {:>4}", totals.closed);
     println!("    open               {:>4}", totals.open);
     println!("    dispatch_pending   {:>4}", totals.pending);
+    println!("      pending_strict   {:>4}", totals.pending_strict);
     println!("    timeout            {:>4}", totals.timeout);
+    println!("    hard_failures      {:>4}", totals.hard_failures());
     println!("    total              {:>4}", totals.total());
     println!();
     println!(
@@ -364,6 +337,8 @@ fn emit_json(
     out.push_str(&format!("    \"closed\": {},\n", totals.closed));
     out.push_str(&format!("    \"open\": {},\n", totals.open));
     out.push_str(&format!("    \"dispatch_pending\": {},\n", totals.pending));
+    out.push_str(&format!("    \"pending_strict\": {},\n", totals.pending_strict));
+    out.push_str(&format!("    \"hard_failures\": {},\n", totals.hard_failures()));
     out.push_str(&format!("    \"timeout\": {}\n", totals.timeout));
     out.push_str("  },\n");
     out.push_str("  \"files\": {\n");
@@ -449,24 +424,25 @@ mod tests {
             strategy: LadderStrategy::Runtime,
             witness: Text::from("w"),
             elapsed_ms: 0,
-        });
+        }, false);
         t.record(&LadderVerdict::Open {
             strategy: LadderStrategy::Runtime,
             reason: Text::from("r"),
-        });
+        }, false);
         t.record(&LadderVerdict::DispatchPending {
             strategy: LadderStrategy::Formal,
             note: Text::from("V1"),
-        });
+        }, false);
         t.record(&LadderVerdict::Timeout {
             strategy: LadderStrategy::Fast,
             budget_ms: 100,
-        });
+        }, false);
         assert_eq!(t.closed, 1);
         assert_eq!(t.open, 1);
         assert_eq!(t.pending, 1);
         assert_eq!(t.timeout, 1);
         assert_eq!(t.total(), 4);
+        assert_eq!(t.hard_failures(), 2);
     }
 
     #[test]
@@ -479,9 +455,10 @@ mod tests {
             t.record(&LadderVerdict::DispatchPending {
                 strategy: strict,
                 note: Text::from("V1"),
-            });
-            assert!(
-                t.has_hard_failure(),
+            }, true);
+            assert_eq!(
+                t.hard_failures(),
+                1,
                 "DispatchPending under {strict:?} must fail the gate"
             );
         }
@@ -494,28 +471,30 @@ mod tests {
             t.record(&LadderVerdict::DispatchPending {
                 strategy: lax,
                 note: Text::from("V1"),
-            });
-            assert!(
-                !t.has_hard_failure(),
+            }, false);
+            assert_eq!(
+                t.hard_failures(),
+                0,
                 "DispatchPending under {lax:?} stays advisory"
             );
         }
     }
 
     #[test]
-    fn has_hard_failure_only_open_or_timeout() {
+    fn hard_failures_exclude_advisory_pending() {
         let mut t = VerdictTotals::default();
         t.closed = 100;
         t.pending = 10;
-        assert!(
-            !t.has_hard_failure(),
+        assert_eq!(
+            t.hard_failures(),
+            0,
             "Closed + Pending only → not hard failure"
         );
         t.open = 1;
-        assert!(t.has_hard_failure(), "Open is a hard failure");
+        assert_eq!(t.hard_failures(), 1, "Open is a hard failure");
         t.open = 0;
         t.timeout = 1;
-        assert!(t.has_hard_failure(), "Timeout is a hard failure");
+        assert_eq!(t.hard_failures(), 1, "Timeout is a hard failure");
     }
 
     // ----- verdict_summary -----

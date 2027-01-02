@@ -1699,26 +1699,36 @@ impl<'s> VerifyCommand<'s> {
             Err(error) => return (None, Err(error)),
         };
         let json_report = report.to_json();
-
-        // --lsp-mode short-circuit: emit one LSP-formatted JSON
-        // diagnostic per line on stdout, then skip the human
-        // report. Callers pipe `verum verify --lsp-mode` through
-        // a JSON-RPC adapter that forwards each line as a
-        // `textDocument/publishDiagnostics` notification.
-        if std::env::var("VERUM_LSP_MODE").is_ok() {
+        // The renderer cannot change the verdict. Preserve completed results
+        // for callers even on a nonzero exit or a failed export.
+        let lsp = std::env::var_os("VERUM_LSP_MODE").is_some();
+        if lsp {
             self.emit_lsp_diagnostics(&report);
-            return (Some(json_report), Ok(()));
+        } else {
+            self.render_report(&report);
         }
+        if self.session.options().export_verification_json
+            && let Err(error) = self.export_json(&json_report, lsp)
+        {
+            return (Some(json_report), Err(error));
+        }
+        let outcome = self
+            .budget_tracker
+            .check_completion(json_report.skipped)
+            .and_then(|()| json_report.check_verdict());
+        (Some(json_report), outcome)
+    }
 
+    fn render_report(&self, report: &VerificationReport) {
         // Display report
-        self.display_report(&report);
+        self.display_report(report);
 
         // Display cache statistics
-        self.display_cache_stats(&report);
+        self.display_cache_stats(report);
 
         // Display suggestions if enabled
         if self.session.options().show_verification_costs {
-            self.display_suggestions(&report);
+            self.display_suggestions(report);
         }
 
         if let Some(t) = &report.timings {
@@ -1745,47 +1755,8 @@ impl<'s> VerifyCommand<'s> {
         // timings collected by the verifier. Gated on the CLI flag so
         // the default profile report stays concise.
         if self.session.options().profile_obligation {
-            self.display_obligation_breakdown(&report);
+            self.display_obligation_breakdown(report);
         }
-
-        // Export to JSON if requested
-        if self.session.options().export_verification_json {
-            if let Err(error) = self.export_json(&report) {
-                return (Some(json_report), Err(error));
-            }
-        }
-
-        // Check budget
-        if self.budget_tracker.is_exceeded() {
-            let exceeded_by = self.budget_tracker.exceeded_by();
-            return (
-                Some(json_report),
-                Err(anyhow::anyhow!(
-                    "Verification budget exceeded by {:.1}s",
-                    exceeded_by.as_secs_f64()
-                )),
-            );
-        }
-
-        // Exit with error if any verification failed
-        if report.has_failures() {
-            return (Some(json_report), Err(anyhow::anyhow!("Verification failed")));
-        }
-        if report.num_timeout() > 0 {
-            return (Some(json_report), Err(anyhow::anyhow!("Verification timed out")));
-        }
-        if report.num_with_evidence(ProofEvidence::Assumed) > 0
-            || report.num_with_evidence(ProofEvidence::Admitted) > 0
-        {
-            return (
-                Some(json_report),
-                Err(anyhow::anyhow!(
-                    "Verification contains theorem obligations without a completed proof"
-                )),
-            );
-        }
-
-        (Some(json_report), Ok(()))
     }
 
     /// Verify all functions in module
@@ -5220,7 +5191,7 @@ impl<'s> VerifyCommand<'s> {
                 }
                 VerificationResult::Skipped => {
                     println!(
-                        "  {} {}: Skipped (no refinement types)",
+                        "  {} {}: Skipped ({BUDGET_EXHAUSTED})",
                         "-".dimmed(),
                         name.as_str().dimmed()
                     );
@@ -5452,7 +5423,7 @@ impl<'s> VerifyCommand<'s> {
                     elapsed.as_secs_f64() * 1000.0,
                     None,
                 ),
-                VerificationResult::Skipped => continue,
+                VerificationResult::Skipped => ("warning", BUDGET_EXHAUSTED.into(), 0.0, None),
             };
 
             // Hand-roll the JSON to avoid dragging the full
@@ -5518,7 +5489,7 @@ impl<'s> VerifyCommand<'s> {
     }
 
     /// Export verification results to JSON
-    fn export_json(&self, report: &VerificationReport) -> Result<()> {
+    fn export_json(&self, report: &VerificationReportJson, lsp: bool) -> Result<()> {
         let json_path = self
             .session
             .options()
@@ -5526,8 +5497,7 @@ impl<'s> VerifyCommand<'s> {
             .clone()
             .unwrap_or_else(|| "verification_report.json".into());
 
-        let json_report = report.to_json();
-        let json_str = serde_json::to_string_pretty(&json_report)
+        let json_str = serde_json::to_string_pretty(report)
             .context("Failed to serialize verification report")?;
 
         let input = self.session.options().input.canonicalize()?;
@@ -5546,7 +5516,9 @@ impl<'s> VerifyCommand<'s> {
         file.persist(&json_path)
             .with_context(|| format!("Failed to publish {}", json_path.display()))?;
 
-        println!("Exported verification report to: {}", json_path.display());
+        if !lsp {
+            println!("Exported verification report to: {}", json_path.display());
+        }
 
         Ok(())
     }
@@ -5582,7 +5554,7 @@ pub enum VerificationResult {    /// No contract, refinement or body obligation 
         timeout: Duration,
     },
 
-    /// Skipped (no refinement types)
+    /// Not started because the verification budget was exhausted.
     Skipped,
 }
 
@@ -5795,7 +5767,7 @@ impl VerificationReport {
             .count()
     }
 
-    /// Count of skipped functions (no refinement types)
+    /// Count of requested targets skipped for lack of budget.
     pub fn num_skipped(&self) -> usize {
         self.results
             .iter()
@@ -5850,6 +5822,7 @@ impl VerificationReport {
                     counterexample,
                     diagnostic: match result {
                         VerificationResult::OpenObligation { diagnostic, .. } => Some(diagnostic.clone()),
+                        VerificationResult::Skipped => Some(BUDGET_EXHAUSTED.into()),
                         _ => None,
                     },
                 }
@@ -6067,6 +6040,50 @@ pub struct VerificationReportJson {
     pub results: List<FunctionResultJson>,
 }
 
+/// Completed checks have a typed failure independent of UI text. An error
+/// outside this set (e.g. a parser or I/O error) is a command failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerificationFailure {
+    Failed,
+    Timeout,
+    Incomplete,
+    BudgetExceeded(Duration),
+    BudgetExhausted(usize),
+}
+
+impl std::fmt::Display for VerificationFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Failed => f.write_str("Verification failed"),
+            Self::Timeout => f.write_str("Verification timed out"),
+            Self::Incomplete => f.write_str(
+                "Verification contains theorem obligations without a completed proof",
+            ),
+            Self::BudgetExceeded(over) => {
+                write!(f, "Verification budget exceeded by {:.1}s", over.as_secs_f64())
+            }
+            Self::BudgetExhausted(count) => write!(f, "{BUDGET_EXHAUSTED}: {count} target(s) skipped"),
+        }
+    }
+}
+
+impl std::error::Error for VerificationFailure {}
+
+impl VerificationReportJson {
+    fn check_verdict(&self) -> Result<()> {
+        if self.failed > 0 {
+            return Err(VerificationFailure::Failed.into());
+        }
+        if self.timeout > 0 {
+            return Err(VerificationFailure::Timeout.into());
+        }
+        if self.assumed > 0 || self.admitted > 0 {
+            return Err(VerificationFailure::Incomplete.into());
+        }
+        Ok(())
+    }
+}
+
 /// JSON representation of a single function result
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FunctionResultJson {
@@ -6079,6 +6096,8 @@ pub struct FunctionResultJson {
 }
 
 // ==================== Budget Tracking ====================
+
+const BUDGET_EXHAUSTED: &str = "verification budget exhausted";
 
 /// Tracks verification budget and slow functions
 pub struct BudgetTracker {
@@ -6107,6 +6126,7 @@ impl BudgetTracker {
         self.function_times.insert(function_name, elapsed);
     }
 
+    /// At the limit there is no time to start another target.
     pub fn should_stop(&self) -> bool {
         if let Some(budget) = self.budget {
             self.time_spent >= budget
@@ -6115,12 +6135,24 @@ impl BudgetTracker {
         }
     }
 
+    /// Finishing exactly on the limit is permitted.
     pub fn is_exceeded(&self) -> bool {
         if let Some(budget) = self.budget {
             self.time_spent > budget
         } else {
             false
         }
+    }
+
+    /// Equality is successful only when no requested target was skipped.
+    fn check_completion(&self, skipped: usize) -> Result<()> {
+        if self.is_exceeded() {
+            return Err(VerificationFailure::BudgetExceeded(self.exceeded_by()).into());
+        }
+        if skipped != 0 {
+            return Err(VerificationFailure::BudgetExhausted(skipped).into());
+        }
+        Ok(())
     }
 
     pub fn exceeded_by(&self) -> Duration {

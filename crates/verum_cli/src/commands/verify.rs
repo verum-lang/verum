@@ -1,14 +1,8 @@
 //! Formal verification command with Verum's automated verification engine.
 //!
-//! Verifies refinement types and contracts via the verum_compiler compilation
-//! pipeline. Supports three modes:
-//!
-//! - **proof**: Full compile-time verification (0ns runtime overhead)
-//! - **runtime**: Runtime checks only (0ns compile overhead)
-//! - **compare**: Run both modes and display cost/benefit analysis
-//!
-//! When the `verification` feature is not enabled, the command reports that
-//! automated proof checking is unavailable and suggests how to enable it.
+//! This module is compiled only with embedded-verify, which includes
+//! verification. A thin host delegates verification to its matching worker.
+//! Type checking alone cannot discharge a requested proof.
 
 use crate::error::{CliError, Result};
 use crate::ui;
@@ -42,7 +36,6 @@ impl SolverChoice {
     }
 }
 
-#[cfg(feature = "verification")]
 impl From<SolverChoice> for verum_smt::backend_switcher::BackendChoice {
     fn from(c: SolverChoice) -> Self {
         use verum_smt::backend_switcher::BackendChoice as B;
@@ -353,7 +346,12 @@ pub fn parse_duration(s: &str) -> std::result::Result<Duration, String> {
         "h" | "hr" | "hrs" | "hours" => n * 3600.0,
         other => return Err(format!("unknown duration unit: '{other}' (use s/m/h)")),
     };
-    Ok(Duration::from_millis((secs * 1000.0) as u64))
+    Duration::try_from_secs_f64(secs)
+        .map_err(|_| format!("duration exceeds the supported range: '{s}'"))
+}
+
+fn lsp_mode() -> bool {
+    std::env::var_os("VERUM_LSP_MODE").is_some()
 }
 
 /// Execute verification command for a project (no specific file)
@@ -425,7 +423,9 @@ pub fn execute(
     // used by the project walker below.
     let _ = diff_filter;
 
-    ui::header("Formal Verification");
+    if !lsp_mode() {
+        ui::header("Formal Verification");
+    }
 
     // Validate + parse the --solver routing mode. Accepts
     // auto | portfolio | capability. Unknown values error out
@@ -436,18 +436,14 @@ pub fn execute(
         ))
     })?;
 
-    // Determine verification mode. `--compare-modes` is equivalent to
-    // `--mode=compare` and takes precedence; otherwise parse the explicit
-    // `--mode=…` value (defaults to "proof" at the CLI layer).
-    let mode = if compare_modes {
-        VerificationMode::Compare
-    } else {
-        VerificationMode::parse(mode).map_err(|e| {
-            CliError::verification_failed(format!(
-                "{e}. Accepted values: runtime, proof, thorough, certified, compare, cubical, dependent"
-            ))
-        })?
-    };
+    // Comparison adds a check-only leg. It cannot lower the explicitly
+    // selected proof strategy or bypass validation of the requested mode.
+    let mode = VerificationMode::parse(mode).map_err(|e| {
+        CliError::verification_failed(format!(
+            "{e}. Accepted values: runtime, proof, thorough, certified, compare, cubical, dependent"
+        ))
+    })?;
+    let compare = compare_modes || mode == VerificationMode::Compare;
 
     ui::step(&format!(
         "Verifying with {:?} backend (timeout: {}s)",
@@ -458,32 +454,15 @@ pub fn execute(
         return execute_interactive(timeout);
     }
 
-    let strategy = mode.strategy();
-    let stats = match mode {
-        VerificationMode::Compare => execute_compare_mode(timeout, show_cost, backend, &profile)?,
-        // Thorough / Certified are the proof pipeline at a stricter
-        // strategy rung — the strictness travels via
-        // `CompilerOptions.verify_strategy` (T0671).
-        VerificationMode::Proof
-        | VerificationMode::Thorough
-        | VerificationMode::Certified => {
-            execute_proof_mode(timeout, show_cost, backend, &profile, strategy)?
-        }
-        VerificationMode::Runtime => execute_runtime_mode()?,
-        // Cubical and Dependent both run through the proof pipeline; the tactic
-        // routing happens inside `verum_smt::tactic_evaluation` based on the
-        // discovered obligations. The CLI distinction is kept so users can
-        // request the focused tactic family explicitly via `--mode=cubical|dependent`.
-        VerificationMode::Cubical => {
-            execute_proof_mode(timeout, show_cost, backend, &profile, strategy)?
-        }
-        VerificationMode::Dependent => {
-            execute_proof_mode(timeout, show_cost, backend, &profile, strategy)?
-        }
+    let stats = if mode == VerificationMode::Runtime && !compare {
+        execute_runtime_mode()?
+    } else {
+        execute_proof_mode(timeout, show_cost, backend, &profile, mode.strategy(), compare)?
     };
-    let _ = backend; // retained for future use outside proof/compare modes
 
-    print_summary(&stats);
+    if !lsp_mode() {
+        print_summary(&stats);
+    }
 
     if stats.files_failed > 0 {
         return Err(CliError::verification_failed(format!(
@@ -557,7 +536,6 @@ struct FileProofOutcome {
     status: &'static str,
     elapsed: Duration,
     error: Option<String>,
-    #[cfg(feature = "verification")]
     report: Option<verum_compiler::verify_cmd::VerificationReportJson>,
 }
 
@@ -566,10 +544,11 @@ struct FileProofOutcome {
 struct ProjectFileVerificationJson {
     path: String,
     status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    runtime_check: Option<&'static str>,
     elapsed_secs: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
-    #[cfg(feature = "verification")]
     #[serde(skip_serializing_if = "Option::is_none")]
     report: Option<verum_compiler::verify_cmd::VerificationReportJson>,
 }
@@ -580,6 +559,11 @@ struct ProjectFileVerificationJson {
 #[derive(Debug, Clone, serde::Serialize)]
 struct ProjectVerificationReportJson {
     mode: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    comparison_strategy: Option<&'static str>,
+    /// The wall-clock budget can fail even if every file finished successfully.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    budget_status: Option<&'static str>,
     total_files: usize,
     files_verified: usize,
     files_failed: usize,
@@ -599,7 +583,8 @@ struct ProjectVerificationReportJson {
 
 impl ProjectVerificationReportJson {
     fn from_files(
-        mode: &str,
+        strategy: &'static str,
+        compare: bool,
         files: Vec<ProjectFileVerificationJson>,
         total_time: Duration,
     ) -> Self {
@@ -622,7 +607,6 @@ impl ProjectVerificationReportJson {
                 "skipped_budget" => files_skipped += 1,
                 _ => files_failed += 1,
             }
-            #[cfg(feature = "verification")]
             if let Some(ref rep) = entry.report {
                 total_functions += rep.total_functions;
                 proved += rep.proved;
@@ -637,7 +621,9 @@ impl ProjectVerificationReportJson {
         }
 
         Self {
-            mode: mode.to_string(),
+            mode: if compare { "compare" } else { strategy }.to_string(),
+            comparison_strategy: compare.then_some(strategy),
+            budget_status: None,
             total_files: files.len(),
             files_verified,
             files_failed,
@@ -701,11 +687,13 @@ fn write_project_export_json(
             e.error
         ))
     })?;
-    println!(
-        "Exported project verification report ({} file(s)) to: {}",
-        report.total_files,
-        export_path.display()
-    );
+    if !lsp_mode() {
+        println!(
+            "Exported project verification report ({} file(s)) to: {}",
+            report.total_files,
+            export_path.display()
+        );
+    }
     Ok(())
 }
 
@@ -717,7 +705,6 @@ fn write_project_export_json(
 /// 3. Translates AST constraints into verification obligations
 /// 4. Runs the automated prover with the configured timeout
 /// 5. Reports real pass/fail/timeout per function
-#[cfg(feature = "verification")]
 fn verify_file_proof(
     path: &PathBuf,
     timeout: u64,
@@ -771,24 +758,18 @@ fn verify_file_proof(
             report,
         },
         Err(e) => {
+            use verum_compiler::verify_cmd::VerificationFailure;
             let msg = e.to_string();
-            let status = if msg.contains("timed out")
-                || report.as_ref().is_some_and(|r| r.timeout > 0)
-            {
-                "timeout"
-            } else if msg.contains("Verification failed") {
-                "failed"
-            } else if msg.contains("without a completed proof") {
-                "incomplete"
-            } else {
-                "error"
+            let status = match e.downcast_ref::<VerificationFailure>() {
+                Some(VerificationFailure::Timeout) => "timeout",
+                Some(VerificationFailure::Failed) => "failed",
+                Some(VerificationFailure::Incomplete) => "incomplete",
+                Some(VerificationFailure::BudgetExhausted(_)) => "budget_exhausted",
+                Some(VerificationFailure::BudgetExceeded(_)) => "budget_exceeded",
+                None => "error",
             };
-            let outcome = if msg.contains("Verification failed") {
+            let outcome = if matches!(e.downcast_ref(), Some(VerificationFailure::Failed)) {
                 Ok(false)
-            } else if msg.contains("budget exceeded") {
-                // Surface the budget violation as a hard failure so the shell
-                // exit code reflects it — CI pipelines depend on this.
-                Err(format!("verification budget exceeded: {}", msg))
             } else {
                 Err(msg.clone())
             };
@@ -798,50 +779,6 @@ fn verify_file_proof(
                 elapsed,
                 error: Some(msg),
                 report,
-            }
-        }
-    }
-}
-
-/// Fallback when formal verification is disabled: run type-check only and
-/// report that automated proofs are not enabled in this build.
-#[cfg(not(feature = "verification"))]
-fn verify_file_proof(
-    path: &PathBuf,
-    timeout: u64,
-    _show_cost: bool,
-    _backend: SolverChoice,
-    _profile: &ProfileConfig,
-    _strategy: verum_compiler::VerifyStrategy,
-) -> FileProofOutcome {
-    // Without the verification feature, run type-checking only
-    let options = CompilerOptions {
-        input: path.clone(),
-        verify_mode: VerifyMode::Runtime,
-        smt_timeout_secs: timeout,
-        output_format: OutputFormat::Human,
-        check_only: true,
-        ..Default::default()
-    };
-
-    let started = Instant::now();
-    let mut session = Session::new(options);
-    let mut pipeline = CompilationPipeline::new(&mut session);
-
-    match pipeline.run_check_only() {
-        Ok(()) => FileProofOutcome {
-            outcome: Ok(true),
-            status: "verified",
-            elapsed: started.elapsed(),
-            error: None,
-        },
-        Err(e) => {
-            let msg = e.to_string();
-            FileProofOutcome {
-                outcome: Err(msg.clone()),
-                status: "error",
-                elapsed: started.elapsed(),
-                error: Some(msg),
             }
         }
     }
@@ -870,27 +807,44 @@ fn verify_file_check_only(path: &PathBuf) -> std::result::Result<bool, String> {
 // Mode implementations
 // ---------------------------------------------------------------------------
 
+// The compiler accepts whole seconds. A fractional project remainder must
+// not shorten the deadline. The project driver checks exact wall time.
+fn compiler_budget(remaining: Duration) -> Duration {
+    let extra = u64::from(remaining.subsec_nanos() != 0);
+    Duration::from_secs(remaining.as_secs().saturating_add(extra))
+}
+
+fn project_budget_status(
+    budget: Option<Duration>,
+    elapsed: Duration,
+    skipped: bool,
+) -> Option<&'static str> {
+    let limit = budget?;
+    if skipped {
+        Some("exhausted")
+    } else if elapsed > limit {
+        Some("exceeded")
+    } else {
+        None
+    }
+}
+
 fn execute_proof_mode(
     timeout: u64,
     show_cost: bool,
     backend: SolverChoice,
     profile: &ProfileConfig,
     strategy: verum_compiler::VerifyStrategy,
+    compare: bool,
 ) -> Result<VerificationStats> {
-    #[cfg(not(feature = "verification"))]
-    {
-        println!();
-        ui::warn(
-            "Formal verification engine not enabled in this build. Enable the 'verification' feature to use proof mode.",
-        );
-        ui::info("  Rebuild with:  cargo build --features verification");
-        println!();
-        ui::info("Falling back to type-checking only (no formal proofs).");
-        println!();
-    }
-
+    let lsp = lsp_mode();
     ui::step("Scanning project for source files");
 
+    let mode = match strategy {
+        verum_compiler::VerifyStrategy::Proof => "proof",
+        verum_compiler::VerifyStrategy::Thorough => "thorough",
+        verum_compiler::VerifyStrategy::Certified => "certified",
+    };
     let sources = discover_source_files();
     if let Some(ref export_path) = profile.export_path {
         validate_project_export_path(export_path, &sources)?;
@@ -899,14 +853,16 @@ fn execute_proof_mode(
         ui::warn("No .vr source files found in project");
         if let Some(ref export_path) = profile.export_path {
             let aggregated =
-                ProjectVerificationReportJson::from_files("proof", Vec::new(), Duration::ZERO);
+                ProjectVerificationReportJson::from_files(mode, compare, Vec::new(), Duration::ZERO);
             write_project_export_json(export_path, &aggregated)?;
         }
         return Ok(VerificationStats::default());
     }
 
     ui::step(&format!("Found {} source file(s)", sources.len()));
-    println!();
+    if !lsp {
+        println!();
+    }
 
     let mut stats = VerificationStats::default();
     let mut file_reports: Vec<ProjectFileVerificationJson> = Vec::with_capacity(sources.len());
@@ -938,15 +894,15 @@ fn execute_proof_mode(
                     file_reports.push(ProjectFileVerificationJson {
                         path: remaining.display().to_string(),
                         status: "skipped_budget".to_string(),
+                        runtime_check: compare.then_some("skipped_budget"),
                         elapsed_secs: 0.0,
                         error: Some("skipped: project verification budget exhausted".to_string()),
-                        #[cfg(feature = "verification")]
                         report: None,
                     });
                 }
                 break;
             }
-            per_file_profile.budget = Some(budget - elapsed);
+            per_file_profile.budget = Some(compiler_budget(budget - elapsed));
         }
 
         let display_path = source.display().to_string();
@@ -961,62 +917,67 @@ fn execute_proof_mode(
             strategy,
         );
         let elapsed = file_result.elapsed;
-        match &file_result.outcome {
-            Ok(true) => {
-                stats.files_verified += 1;
-                println!(
-                    "  {} {} {:.2}s",
-                    "✓".green().bold(),
-                    display_path.bold(),
-                    elapsed.as_secs_f64()
-                );
-            }
-            Ok(false) => {
-                stats.files_failed += 1;
-                println!(
-                    "  {} {} {:.2}s",
-                    "✗".red().bold(),
-                    display_path.bold(),
-                    elapsed.as_secs_f64()
-                );
-            }
-            Err(e) => {
-                stats.files_failed += 1;
-                println!(
-                    "  {} {} {:.2}s {}",
-                    "✗".red().bold(),
-                    display_path.bold(),
-                    elapsed.as_secs_f64(),
-                    format!("({})", e).dimmed()
-                );
-            }
+        let verified = matches!(file_result.outcome, Ok(true));
+        if verified {
+            stats.files_verified += 1;
+        } else {
+            stats.files_failed += 1;
         }
+        if !lsp {
+            let marker = if verified { "✓".green() } else { "✗".red() };
+            let detail = match &file_result.outcome {
+                Err(error) => format!(" ({error})"),
+                Ok(_) => String::new(),
+            };
+            println!(
+                "  {} {} {:.2}s{}",
+                marker.bold(),
+                display_path.bold(),
+                elapsed.as_secs_f64(),
+                detail.dimmed()
+            );
+        }
+        let runtime_check = if !compare {
+            None
+        } else if project_budget.is_some_and(|limit| overall_start.elapsed() >= limit) {
+            // Preserve the completed proof even if there is no time to
+            // start the check-only leg, including on the last file.
+            stopped_on_budget = true;
+            Some("skipped_budget")
+        } else {
+            let start = Instant::now();
+            let checked = matches!(verify_file_check_only(source), Ok(true));
+            if !lsp {
+                print_comparison(elapsed, verified, start.elapsed(), checked);
+            }
+            Some(if checked { "type_checked" } else { "error" })
+        };
         file_reports.push(ProjectFileVerificationJson {
             path: display_path,
             status: file_result.status.to_string(),
+            runtime_check,
             elapsed_secs: elapsed.as_secs_f64(),
             error: file_result.error,
-            #[cfg(feature = "verification")]
             report: file_result.report,
         });
     }
 
     stats.total_time = overall_start.elapsed();
 
+    // Include the last file. There may be no next iteration to notice an
+    // overrun. Preserve actual file verdicts even on a project-level error.
+    let budget_status = project_budget_status(project_budget, stats.total_time, stopped_on_budget);
     if let Some(ref export_path) = profile.export_path {
-        let aggregated =
-            ProjectVerificationReportJson::from_files("proof", file_reports, stats.total_time);
+        let mut aggregated =
+            ProjectVerificationReportJson::from_files(mode, compare, file_reports, stats.total_time);
+        aggregated.budget_status = budget_status;
         write_project_export_json(export_path, &aggregated)?;
     }
 
-    // Surface the budget overshoot to callers. `execute` already returns
-    // CliError::verification_failed on any files_failed > 0, but an empty
-    // budget-abort would otherwise succeed silently — use a sentinel failure.
-    if stopped_on_budget {
-        stats.files_failed = stats.files_failed.max(1);
+    if let (Some(budget), Some(status)) = (project_budget, budget_status) {
         return Err(CliError::verification_failed(format!(
-            "project verification budget of {:.1}s exceeded after {} file(s)",
-            project_budget.unwrap().as_secs_f64(),
+            "project verification budget of {:.1}s {status} after {} file(s)",
+            budget.as_secs_f64(),
             stats.total_files,
         )));
     }
@@ -1024,125 +985,44 @@ fn execute_proof_mode(
     Ok(stats)
 }
 
-fn execute_compare_mode(
-    timeout: u64,
-    show_cost: bool,
-    backend: SolverChoice,
-    profile: &ProfileConfig,
-) -> Result<VerificationStats> {
-    ui::step("Comparing runtime vs proof verification modes");
-
-    let sources = discover_source_files();
-    if let Some(ref export_path) = profile.export_path {
-        validate_project_export_path(export_path, &sources)?;
-    }
-    if sources.is_empty() {
-        ui::warn("No .vr source files found in project");
-        if let Some(ref export_path) = profile.export_path {
-            let aggregated =
-                ProjectVerificationReportJson::from_files("compare", Vec::new(), Duration::ZERO);
-            write_project_export_json(export_path, &aggregated)?;
-        }
-        return Ok(VerificationStats::default());
-    }
-
-    ui::step(&format!("Found {} source file(s)", sources.len()));
-
-    let mut stats = VerificationStats::default();
-    let mut file_reports: Vec<ProjectFileVerificationJson> = Vec::with_capacity(sources.len());
-    let overall_start = Instant::now();
-
-    println!();
-    ui::section("Cost/Benefit Comparison");
-    println!();
-
-    for source in &sources {
-        let display_path = source.display().to_string();
-        stats.total_files += 1;
-
-        // Measure proof mode time
-        let file_result = verify_file_proof(
-            source,
-            timeout,
-            show_cost,
-            backend,
-            profile,
-            verum_compiler::VerifyStrategy::Proof,
-        );
-        let proof_time = file_result.elapsed;
-
-        // Measure check-only (runtime) time
-        let check_start = Instant::now();
-        let check_ok = verify_file_check_only(source);
-        let check_time = check_start.elapsed();
-
-        let proof_succeeded = file_result.outcome.as_ref().map_or(false, |ok| *ok);
-        let check_succeeded = check_ok.as_ref().map_or(false, |ok| *ok);
-
+fn print_comparison(
+    proof_time: Duration,
+    proof_succeeded: bool,
+    check_time: Duration,
+    check_succeeded: bool,
+) {
+    println!("    Cost Comparison:");
+    println!(
+        "      Compile-time proof: {:.2}ms    {}",
+        proof_time.as_secs_f64() * 1000.0,
         if proof_succeeded {
-            stats.files_verified += 1;
+            "(completed)".green().to_string()
         } else {
-            stats.files_failed += 1;
+            "(failed)".red().to_string()
         }
-
-        file_reports.push(ProjectFileVerificationJson {
-            path: display_path.clone(),
-            status: file_result.status.to_string(),
-            elapsed_secs: proof_time.as_secs_f64(),
-            error: file_result.error,
-            #[cfg(feature = "verification")]
-            report: file_result.report,
-        });
-
-        let status_symbol = if proof_succeeded {
-            "✓".green().bold()
+    );
+    println!(
+        "      Type checking:      {:.2}ms    {}",
+        check_time.as_secs_f64() * 1000.0,
+        if check_succeeded {
+            "(type-checked)".green().to_string()
         } else {
-            "✗".red().bold()
-        };
-
-        println!("  {} {}", status_symbol, display_path.bold());
-        println!();
-        println!("    Cost Comparison:");
-        println!(
-            "      Compile-time proof: {:.2}ms compile, 0ns runtime    {}",
-            proof_time.as_secs_f64() * 1000.0,
-            if proof_succeeded {
-                "(proved)".green().to_string()
-            } else {
-                "(failed/timeout)".red().to_string()
-            }
-        );
-        println!(
-            "      Runtime checks:     {:.2}ms compile, ~3-15ns/call   {}",
-            check_time.as_secs_f64() * 1000.0,
-            if check_succeeded {
-                "(type-checked)".green().to_string()
-            } else {
-                "(errors)".red().to_string()
-            }
-        );
-
-        if proof_succeeded && proof_time > check_time {
-            let overhead = proof_time - check_time;
-            println!(
-                "      {}",
-                format!(
-                    "Proof overhead: +{:.2}ms compile time, saves runtime cost",
-                    overhead.as_secs_f64() * 1000.0
-                )
-                .dimmed()
-            );
+            "(errors)".red().to_string()
         }
-        println!();
-    }
+    );
 
-    stats.total_time = overall_start.elapsed();
-    if let Some(ref export_path) = profile.export_path {
-        let aggregated =
-            ProjectVerificationReportJson::from_files("compare", file_reports, stats.total_time);
-        write_project_export_json(export_path, &aggregated)?;
+    if proof_succeeded && check_succeeded && proof_time > check_time {
+        let overhead = proof_time - check_time;
+        println!(
+            "      {}",
+            format!(
+                "Proof overhead: +{:.2}ms compile time",
+                overhead.as_secs_f64() * 1000.0
+            )
+            .dimmed()
+        );
     }
-    Ok(stats)
+    println!();
 }
 
 fn execute_runtime_mode() -> Result<VerificationStats> {
@@ -1192,24 +1072,6 @@ fn execute_runtime_mode() -> Result<VerificationStats> {
 // ---------------------------------------------------------------------------
 
 fn execute_interactive(timeout: u64) -> Result<()> {
-    #[cfg(not(feature = "verification"))]
-    {
-        let _ = timeout; // suppress unused warning when verification is disabled
-        ui::error("Interactive mode requires the formal verification engine.");
-        ui::info("  Rebuild with:  cargo build --features verification");
-        return Err(CliError::verification_failed(
-            "Formal verification engine not available. Interactive mode requires the 'verification' feature.",
-        ));
-    }
-
-    #[cfg(feature = "verification")]
-    {
-        execute_interactive_impl(timeout)
-    }
-}
-
-#[cfg(feature = "verification")]
-fn execute_interactive_impl(timeout: u64) -> Result<()> {
     use std::io::{self, Write};
 
     ui::section("Interactive Proof Mode");
@@ -1334,7 +1196,6 @@ fn show_proof_help() {
     println!();
 }
 
-#[cfg(feature = "verification")]
 fn investigate_file(path: &str, timeout: u64) {
     println!();
     println!("{}", "-".repeat(60).cyan());
@@ -1423,6 +1284,10 @@ fn print_summary(stats: &VerificationStats) {
 // ============================================================================
 // Tests
 // ============================================================================
+
+#[cfg(test)]
+#[path = "../../tests/commands/verify_budget.rs"]
+mod verify_budget;
 
 #[cfg(test)]
 mod tests {

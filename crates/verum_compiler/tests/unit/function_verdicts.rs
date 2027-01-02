@@ -80,3 +80,65 @@ fn model_available_and_model_missing_are_distinct() {
         Some(expected.as_str())
     );
 }
+
+#[test]
+fn t6829_budget_equality_only_blocks_new_work() {
+    let limit = Duration::from_secs(2);
+    let tick = Duration::from_nanos(1);
+    let mut tracker = BudgetTracker::new(Some(limit), Duration::ZERO);
+    tracker.add_time(limit - tick, "first".into());
+    assert!(!tracker.should_stop());
+    assert_eq!(tracker.remaining_budget(), Some(tick));
+    assert!(tracker.check_completion(0).is_ok());
+
+    tracker.add_time(tick, "last".into());
+    assert!(tracker.should_stop());
+    assert!(!tracker.is_exceeded());
+    assert_eq!(tracker.remaining_budget(), Some(Duration::ZERO));
+    assert!(tracker.check_completion(0).is_ok());
+    assert!(tracker.check_completion(1).is_err());
+
+    tracker.add_time(tick, "over".into());
+    assert!(tracker.is_exceeded());
+    assert_eq!(tracker.exceeded_by(), tick);
+    assert!(tracker.check_completion(0).is_err());
+
+    let zero = BudgetTracker::new(Some(Duration::ZERO), Duration::ZERO);
+    assert!(zero.should_stop());
+    assert!(zero.check_completion(0).is_ok());
+    assert!(zero.check_completion(1).is_err());
+    let unlimited = BudgetTracker::new(None, Duration::ZERO);
+    assert!(!unlimited.should_stop());
+    assert!(unlimited.check_completion(0).is_ok());
+}
+
+#[test]
+fn t6829_zero_budget_preserves_skipped_json_and_fails_the_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("quota.vr");
+    std::fs::write(
+        &input,
+        "@no_implicit_prelude module test.quota; fn identity(x: Int) -> Int ensures result == x { x }",
+    )
+    .unwrap();
+    let mut session = Session::new(crate::CompilerOptions {
+        input,
+        verification_budget_secs: Some(0),
+        ..Default::default()
+    });
+    let (report, exit) = VerifyCommand::new(&mut session).run_with_report(None);
+    assert!(exit.unwrap_err().to_string().contains("budget exhausted"));
+    let report = report.expect("structured outcome");
+    assert_eq!(report.total_functions, 1);
+    assert_eq!(report.skipped, 1);
+    assert_eq!(report.no_obligations, 0);
+    assert_eq!((report.proved, report.failed, report.timeout), (0, 0, 0));
+    assert_eq!(
+        serde_json::to_value(&report.results).unwrap(),
+        serde_json::json!([{
+            "function": "identity", "status": "skipped",
+            "diagnostic": "verification budget exhausted",
+            "elapsed_secs": null, "counterexample": null
+        }])
+    );
+}
