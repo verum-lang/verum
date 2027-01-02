@@ -85,6 +85,43 @@ fn edit_same_size(path: &Path, bytes: &[u8]) {
 }
 
 #[test]
+fn fresh_project_builds_protocol_dispatch_once() {
+    let temp = project();
+    let root = temp.path();
+    // Use the dyn Widget call from bootstrap_nominal_dependencies with the
+    // project's existing calculation, so the result still crosses a module.
+    fs::write(
+        root.join("src/main.vr"),
+        r#"mount calibration.sensor0.{reading0};
+type Widget is protocol { fn measure(&self) -> Int { 0 } };
+type Paragraph is { width: Int };
+implement Widget for Paragraph { fn measure(&self) -> Int { self.width } }
+fn render_widget(widget: &(dyn Widget)) -> Int { widget.measure() }
+fn main() {
+    let p = Paragraph { width: reading0(5) };
+    print(render_widget(&p));
+}
+"#,
+    )
+    .unwrap();
+    // Tracing bypasses the project cache. Count only complete resolver events.
+    let out = command(root)
+        .env("VERUM_TRACE_PROTOCOL_DISPATCH", "1")
+        .arg(".")
+        .output()
+        .unwrap();
+    expect(&out, COLD, b"94\n");
+    let stderr = std::str::from_utf8(&out.stderr).unwrap();
+    let mut events = stderr.lines().filter_map(|line| {
+        line.strip_prefix("[protocol-dispatch] resolved ")?
+            .strip_suffix(" (tid,method) bindings")
+            .map(|count| count.parse::<usize>().unwrap())
+    });
+    assert!(events.next().is_some_and(|count| count > 0), "{stderr}");
+    assert_eq!(events.next(), None, "{stderr}");
+}
+
+#[test]
 fn replay_tracks_sibling_entry_and_manifest_bytes_even_when_stat_is_unchanged() {
     // On case-insensitive volumes Verum.toml resolves to this lowercase path.
     let temp = project_with_manifest("verum.toml");
@@ -148,6 +185,7 @@ fn every_sibling_is_checked_even_if_main_does_not_import_it() {
         "{stderr}"
     );
     assert!(!stderr.contains("Run route "), "{stderr}");
+    assert!(!stderr.contains("Baseline JIT "), "{stderr}");
     fs::write(&second, "public fn second_reading() -> Int { 2 }\n").unwrap();
     expect(&run(root), COLD, b"94\n");
     expect(&run(root), HIT, b"94\n");
@@ -297,9 +335,28 @@ fn cached_project_receives_current_arguments_and_propagates_the_program_exit_cod
         "fn main(words: List<Text>) -> Int { print(words[0]); 7 }\n",
     )
     .unwrap();
-    let invoke = |word: &str| command(root).args([".", "--", word]).output().unwrap();
-    expect_exit(&invoke("hi1"), COLD, b"hi1\n", 7);
-    expect_exit(&invoke("hi2"), HIT, b"hi2\n", 7);
+    // A guest exit code is independent of VM failure. The hit must report
+    // this invocation's policy even though the VBC came from a disabled run.
+    for (word, route, enabled, policy) in [
+        ("hi1", COLD, "0", "Disabled"),
+        ("hi2", HIT, "1", "AllowNative"),
+    ] {
+        let out = command(root)
+            .env("VERUM_BASELINE_JIT", enabled)
+            .args([".", "--", word])
+            .output()
+            .unwrap();
+        expect_exit(&out, route, format!("{word}\n").as_bytes(), 7);
+        let stderr = std::str::from_utf8(&out.stderr).unwrap();
+        let mut reports = stderr
+            .lines()
+            .filter_map(|s| s.trim_start().strip_prefix("Baseline JIT "));
+        let json = reports.next().unwrap_or_else(|| panic!("{stderr}"));
+        assert_eq!(reports.next(), None, "{stderr}");
+        let report: serde_json::Value = serde_json::from_str(json).unwrap();
+        assert_eq!(report["policy"], policy, "{stderr}");
+        assert_eq!(report["run_ok"], true, "{stderr}");
+    }
 }
 
 // On Windows dirs::home_dir uses the user's known folder, not our HOME.

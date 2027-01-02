@@ -39,6 +39,24 @@ enum CodegenInputs<'a> {
     TestUnit(&'a Module),
 }
 
+/// Select layout and the owner of protocol resolution together. An image
+/// validates the final linked tables and adds import wrappers before binding.
+#[derive(Clone, Copy)]
+enum VbcConsumer {
+    Standalone,
+    InterpreterImage,
+}
+
+impl VbcConsumer {
+    fn layout(self, session: &crate::Session) -> Result<Maybe<verum_vbc::target_layout::TargetLayout>> {
+        #[cfg(feature = "aot")]
+        if matches!(self, Self::InterpreterImage) {
+            return Ok(session.execution_target()?.map(|facts| facts.layout));
+        }
+        session.declaration_layout()
+    }
+}
+
 struct CodegenSources {
     entry: Module,
     siblings: List<Arc<Module>>,
@@ -250,7 +268,7 @@ impl<'s> CompilationPipeline<'s> {
         module: &Module,
         siblings: CheckedSiblings,
     ) -> Result<Arc<VbcModule>> {
-        self.compile_vbc_with_layout(module, siblings, crate::Session::declaration_layout)
+        self.compile_vbc_for(module, siblings, VbcConsumer::Standalone)
     }
 
     /// Immediate execution needs capabilities and the declaration layout.
@@ -260,21 +278,14 @@ impl<'s> CompilationPipeline<'s> {
         module: &Module,
         siblings: CheckedSiblings,
     ) -> Result<Arc<VbcModule>> {
-        self.compile_vbc_with_layout(module, siblings, |session| {
-            #[cfg(feature = "aot")]
-            {
-                Ok(session.execution_target()?.map(|facts| facts.layout))
-            }
-            #[cfg(not(feature = "aot"))]
-            session.declaration_layout()
-        })
+        self.compile_vbc_for(module, siblings, VbcConsumer::InterpreterImage)
     }
 
-    fn compile_vbc_with_layout(
+    fn compile_vbc_for(
         &self,
         module: &Module,
         siblings: CheckedSiblings,
-        layout: fn(&crate::Session) -> Result<Maybe<verum_vbc::target_layout::TargetLayout>>,
+        consumer: VbcConsumer,
     ) -> Result<Arc<VbcModule>> {
         // This path can be entered in runtime-only mode. A staged computation
         // still requires original-source admission before its body is erased.
@@ -428,7 +439,7 @@ impl<'s> CompilationPipeline<'s> {
             // Filled from `host()`, it WAS the host platform, so the
             // rule could not be obeyed by obeying it.
             target_config: self.session.cfg_evaluator().config().clone(),
-            target_layout: layout(self.session)?,
+            target_layout: consumer.layout(self.session)?,
             // V-LLSI profile configuration
             is_interpretable: profile.is_vbc_interpretable(),
             is_systems_profile: profile == crate::profile_system::Profile::Systems,
@@ -670,10 +681,15 @@ impl<'s> CompilationPipeline<'s> {
         // itself so archive-encoding paths never serialize
         // synthesized bodies.
         let wrapper_count = vbc_module.synthesize_intrinsic_band_wrappers();
-        // T0106: precompute dyn-carrier protocol dispatch on this
-        // execution assembly (same discipline — an execution module,
-        // kept out of build_module so encoding paths never see it).
-        let _ = vbc_module.resolve_protocol_dispatch();
+        // T6245: an immediate run binds once in InterpreterImage::prepare_dispatch.
+        // Dumps and fingerprints inspect the string table before admission,
+        // including selectors interned by protocol resolution.
+        let eager_dispatch = matches!(consumer, VbcConsumer::Standalone)
+            || self.session.options().emit_vbc
+            || std::env::var_os("VERUM_TRACE_MODULE_FINGERPRINT").is_some();
+        if eager_dispatch {
+            vbc_module.resolve_protocol_dispatch();
+        }
         if wrapper_count > 0 {
             tracing::debug!(
                 target: "compile_ast_to_vbc",
@@ -737,7 +753,9 @@ impl<'s> CompilationPipeline<'s> {
                     merged.typed_facts =
                         verum_vbc::typed_facts::TypedExecutionFacts::derive_for_module(&merged);
                     let _ = merged.synthesize_intrinsic_band_wrappers();
-                    let _ = merged.resolve_protocol_dispatch();
+                    if eager_dispatch {
+                        merged.resolve_protocol_dispatch();
+                    }
                     trace_module_fingerprint(&merged, "merged");
                     return Ok(std::sync::Arc::new(merged));
                 }
