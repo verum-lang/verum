@@ -19,7 +19,9 @@ use std::{
     process::ExitCode,
 };
 use verum_proof::{
-    paid_embedding as path, paid_embedding_relation as relation, paid_embedding_scope as scope,
+    paid_embedding as path,
+    paid_embedding_anchor::Binding,
+    paid_embedding_relation as relation, paid_embedding_scope as scope,
     paid_embedding_slots as slots, paid_embedding_transfer as transfer,
     paid_suffix::{self, Span},
 };
@@ -39,6 +41,7 @@ fn identity() -> Value {
         include_str!("../src/paid_embedding_slots.rs"),
         include_str!("../src/paid_embedding_relation.rs"),
         include_str!("../src/paid_embedding_transfer.rs"),
+        include_str!("../src/paid_embedding_anchor.rs"),
         include_str!("../src/admission.rs"),
         include_str!("../src/limits.rs"),
         include_str!("credit_wire/mod.rs"),
@@ -67,9 +70,20 @@ type Counts = Rows<(Name, usize, usize), 128>;
 type Axis = (Name, Name, Rows<usize, 128>, Counts);
 type Bound = (Rows<[usize; 4], 128>, Option<[usize; 2]>);
 
+type Position = ([usize; 2], [usize; 2], [usize; 4]);
+
+// Missing is allowed in the original modes. Explicit null is never allowed.
+fn position<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<Position>, D::Error> {
+    Position::deserialize(d).map(Some)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Entry {
+    #[serde(default, deserialize_with = "position")]
+    position: Option<Position>,
     slot: (u64, usize, [Name; 2]),
     files: [Name; 2],
     questions: [Axis; 2],
@@ -243,17 +257,35 @@ fn path_error(f: path::Failure) -> Error {
     })
 }
 
+fn image([a, b, c, d]: [usize; 4]) -> path::Image {
+    path::Image {
+        left: Span { start: a, end: b },
+        right: Span { start: c, end: d },
+    }
+}
+
+fn position_error(error: transfer::PositionError, out: &mut Value) -> Error {
+    use transfer::PositionError::*;
+    let (slot, side, reason) = match error {
+        Incomplete => return Reject::Incomplete.into(),
+        Extra => return Error::Reason("extra"),
+        Approval(i) => {
+            out["slot"] = json!(i);
+            return Error::Reason("registry_mismatch");
+        }
+        Mask { slot, side } => (slot, side, "position_mask_mismatch"),
+        Span { slot, side } => (slot, side, "position_span_mismatch"),
+    };
+    out["slot"] = json!(slot);
+    out["side"] = json!(side);
+    Error::Reason(reason)
+}
+
 struct Side(Box<[path::Image]>, Option<Span>);
 impl Side {
     fn decode(b: &Bound) -> Result<Self> {
         Ok(Self(
-            b.0.get()?
-                .iter()
-                .map(|&[a, b, c, d]| path::Image {
-                    left: Span { start: a, end: b },
-                    right: Span { start: c, end: d },
-                })
-                .collect(),
+            b.0.get()?.iter().copied().map(image).collect(),
             b.1.map(|[start, end]| Span { start, end }),
         ))
     }
@@ -262,6 +294,13 @@ impl Side {
             None => path::Witness::Full(&self.0),
             Some(at) => path::Witness::Blocked { path: &self.0, at },
         }
+    }
+}
+
+fn direction_label(d: path::Direction) -> &'static str {
+    match d {
+        path::Direction::Earliest => "earliest",
+        path::Direction::Latest => "latest",
     }
 }
 
@@ -292,11 +331,7 @@ fn describe(c: &transfer::Checked<'_>, paths: &[Side; 2]) -> Value {
             actual,
             required,
         } => {
-            let d = if direction == path::Direction::Earliest {
-                "earliest"
-            } else {
-                "latest"
-            };
+            let d = direction_label(direction);
             json!([
                 "counterexample",
                 d,
@@ -322,6 +357,30 @@ fn describe(c: &transfer::Checked<'_>, paths: &[Side; 2]) -> Value {
         "steps":c.embedding.result.steps, "embedding":embedding, "transfer":transfer, "selected":selected})
 }
 
+fn describe_position(c: &transfer::CheckedPosition<'_>, paths: &[Side; 2]) -> Value {
+    use transfer::PositionOutcome::*;
+    let encode = |p: path::Image| [p.left.start, p.left.end, p.right.start, p.right.end];
+    let outcome = match c.outcome {
+        Universal => json!(["universal"]),
+        NoEmbedding => json!(["no_embedding"]),
+        Counterexample { direction, image } => {
+            json!(["counterexample", direction_label(direction), encode(image)])
+        }
+    };
+    let mut row = describe(&c.checked, paths);
+    let b = c.binding;
+    row["position"] = json!({
+        "claim": [b.positions, b.mask_ranks, encode(b.image)],
+        "outcome": outcome,
+    });
+    row
+}
+
+enum Ready<'s, 'p, 'a> {
+    Masks(transfer::Frozen<'s, 'p>),
+    Positions(transfer::Bound<'s, 'p, 'a>),
+}
+
 fn run(args: &[OsString], out: &mut Value) -> Result<()> {
     out["stage"] = json!("registration");
     let pin = args[2].to_str().ok_or(Reject::Malformed)?;
@@ -339,6 +398,10 @@ fn run(args: &[OsString], out: &mut Value) -> Result<()> {
     if entries.is_empty() {
         return Err(Reject::Incomplete.into());
     }
+    let by_position = matches!(reg.mode.as_ref(), "relation_position" | "external_position");
+    if !by_position && entries.iter().any(|Object(e)| e.position.is_some()) {
+        return Err(Reject::Malformed.into());
+    }
     let inputs = entries
         .iter()
         .enumerate()
@@ -350,8 +413,8 @@ fn run(args: &[OsString], out: &mut Value) -> Result<()> {
     let slots: Box<[_]> = inputs.iter().map(|x| x.slot).collect();
     out["slot"] = json!(0);
     let policy = match reg.mode.as_ref() {
-        "relation" => transfer::Policy::Relation,
-        "external" => transfer::Policy::External,
+        "relation" | "relation_position" => transfer::Policy::Relation,
+        "external" | "external_position" => transfer::Policy::External,
         _ => return Err(Reject::Unsupported.into()),
     };
     let registry = slots::Registry {
@@ -361,6 +424,36 @@ fn run(args: &[OsString], out: &mut Value) -> Result<()> {
     let entries: Box<[_]> = inputs.iter().map(Input::registration).collect();
     let frozen =
         transfer::freeze(registry, &entries, policy).map_err(|e| admission_error(e, out))?;
+    // The approval covers the exact bytes of each complete entry, including
+    // the slot ID and its claim. Evidence has no position field.
+    let positions;
+    let ready = if by_position {
+        positions = inputs
+            .iter()
+            .enumerate()
+            .map(|(i, input)| {
+                out["slot"] = json!(i);
+                let (positions, mask_ranks, raw) =
+                    input.entry.position.ok_or(Reject::Incomplete)?;
+                Ok(transfer::Position {
+                    policy,
+                    slot: input.slot,
+                    binding: Binding {
+                        positions,
+                        mask_ranks,
+                        image: image(raw),
+                    },
+                })
+            })
+            .collect::<credit_wire::Result<Box<[_]>>>()?;
+        Ready::Positions(
+            frozen
+                .bind(&positions)
+                .map_err(|e| position_error(e, out))?,
+        )
+    } else {
+        Ready::Masks(frozen)
+    };
     if let Some(m) = out.as_object_mut() {
         m.remove("slot");
     }
@@ -417,20 +510,28 @@ fn run(args: &[OsString], out: &mut Value) -> Result<()> {
         })
         .collect();
     out["stage"] = json!("replay");
-    let checked = frozen.replay(&evidence).map_err(|e| match e {
+    let results = match ready {
+        Ready::Masks(f) => f.replay(&evidence).map(|rows| {
+            rows.iter()
+                .zip(paths.iter())
+                .map(|(row, (_, _, p))| describe(row, p))
+                .collect()
+        }),
+        Ready::Positions(b) => b.replay(&evidence).map(|rows| {
+            rows.iter()
+                .zip(paths.iter())
+                .map(|(row, (_, _, p))| describe_position(row, p))
+                .collect()
+        }),
+    }
+    .map_err(|e| match e {
         slots::Failure::Replay(i, f) => {
             out["slot"] = json!(i);
             path_error(f)
         }
         _ => Error::Reason("registry_mismatch"),
     })?;
-    out["results"] = Value::Array(
-        checked
-            .iter()
-            .zip(paths.iter())
-            .map(|(c, (_, _, p))| describe(c, p))
-            .collect(),
-    );
+    out["results"] = Value::Array(results);
     out["outcome"] = json!("checked");
     Ok(())
 }

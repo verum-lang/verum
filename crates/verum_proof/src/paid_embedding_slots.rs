@@ -147,11 +147,15 @@ pub(crate) fn admit<'s, 'p, E: From<Failure>>(
     Ok(Admitted { slots, inputs })
 }
 
-impl<'s> Admitted<'s, '_> {
+impl<'s,'p> Admitted<'s, 'p> {
+    pub(crate) fn entries(&self) -> impl ExactSizeIterator<Item = (Slot<'s>, &path::Input<'p>)> {
+        self.slots.iter().copied().zip(&self.inputs)
+    }
+
     pub(crate) fn replay<'e, T>(
         self,
         evidence: impl ExactSizeIterator<Item = (u64, path::Evidence<'e>)>,
-        finish: impl Fn(Checked<'s>, &path::Input<'_>, path::Evidence<'e>) -> Result<T, path::Failure>,
+        mut finish: impl FnMut(Checked<'s>, &path::Input<'_>, path::Evidence<'e>) -> Result<T, path::Failure>,
     ) -> Result<Box<[T]>, Failure> {
         count(self.slots.len(), evidence.len(), true)?;
         self.slots

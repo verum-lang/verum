@@ -26,6 +26,10 @@ fn image(i: usize, j: usize) -> Image {
 
 #[test]
 fn every_two_by_three_relation_and_all_pairs_of_masks() {
+    let mut points = 0;
+    let mut impossible_points = 0;
+    let mut universal_points = 0;
+    let mut ambiguous_points = 0;
     let mut cases = 0;
     let mut supported = 0;
     let mut globally_ambiguous = 0;
@@ -172,11 +176,76 @@ fn every_two_by_three_relation_and_all_pairs_of_masks() {
                     assert_ne!(actual, required);
                     assert_eq!(actual_site, image(left[rank], actual));
                 }
+                // For each selected pair use the independently enumerated maps.
+                // Changing the masks to singleton masks would change the relation
+                // under some policies, so always preserve the original roster.
+                use verum_proof::{
+                    paid_embedding_anchor::Binding,
+                    paid_embedding_slots::Registration,
+                    paid_embedding_transfer::{Policy, Position, PositionOutcome, freeze},
+                };
+                let inputs = [Registration {
+                    id: slot.id,
+                    plan_bytes: item.plan_bytes,
+                    scope_bytes: item.scope_bytes,
+                    plan,
+                    scopes: item.scopes,
+                }];
+                for (a, &i) in left.iter().enumerate() {
+                    for (b, &j) in right.iter().enumerate() {
+                        let one = [Position {
+                            policy: Policy::External,
+                            slot,
+                            binding: Binding {
+                                positions: [i, j],
+                                mask_ranks: [a, b],
+                                image: image(i, j),
+                            },
+                        }];
+                        let got = freeze(registry, &inputs, Policy::External)
+                            .unwrap()
+                            .bind(&one)
+                            .unwrap()
+                            .replay(&[(slot.id, evidence)])
+                            .unwrap();
+                        assert_eq!(got[0].checked, result[0]);
+                        assert_eq!(got[0].binding, one[0].binding);
+                        let actual = got[0].outcome;
+                        if paths.is_empty() {
+                            assert_eq!(actual, PositionOutcome::NoEmbedding);
+                            impossible_points += 1;
+                        } else if paths.iter().all(|p| p[i] == j) {
+                            assert_eq!(actual, PositionOutcome::Universal);
+                            universal_points += 1;
+                            ambiguous_points += usize::from(paths.len() > 1);
+                        } else {
+                            let PositionOutcome::Counterexample {
+                                direction, image: found
+                            } = actual else {
+                                panic!("missing counterexample {bits}/{l}/{r}/{i}/{j}");
+                            };
+                            let witness = match direction {
+                                Direction::Earliest => paths.first(),
+                                Direction::Latest => paths.last(),
+                            }.unwrap();
+                            assert_ne!(witness[i], j);
+                            assert_eq!(found, image(i, witness[i]));
+                        }
+                        points += 1;
+                    }
+                }
                 cases += 1;
             }
         }
     }
     assert_eq!(cases, 2048);
+    // Each ordered physical pair appears in two left and four right masks.
+    // Twenty single-map relations fix both points. Eight two-map relations
+    // fix one. Thirty-two relations admit no increasing injection.
+    assert_eq!(points, 64 * 6 * 8);
+    assert_eq!(impossible_points, 32 * 6 * 8);
+    assert_eq!(universal_points, (20 * 2 + 8) * 8);
+    assert_eq!(ambiguous_points, 8 * 8);
     // 20 relations admit one map (3 nonempty source masks each). Eight
     // admit two maps with a shared selected position. The four relations
     // with three maps have no shared position.

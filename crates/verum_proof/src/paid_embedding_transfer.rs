@@ -1,6 +1,7 @@
 //! Universal exact image of the two externally registered position masks.
 //! The complete relation is supplied, not inferred. No claim is made about
 //! the historical selection of a path, or the policy that allowed a pair.
+use crate::paid_embedding_anchor::Binding;
 use crate::{
     paid_embedding as path, paid_embedding_relation as relation, paid_embedding_scope as scope,
     paid_embedding_slots as slots,
@@ -51,7 +52,7 @@ fn finish<'s>(
 }
 
 /// Who establishes the complete pair relation before the paths arrive.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Policy {
     /// The registrar supplies a closed matrix. Its origin is external.
     External,
@@ -73,7 +74,7 @@ impl From<slots::Failure> for AdmissionError {
 
 /// Admitted axes and file bindings only. An embedding is still unproven.
 /// Replay consumes this value and cannot change the roster or its policy.
-pub struct Frozen<'s, 'p>(slots::Admitted<'s, 'p>);
+pub struct Frozen<'s, 'p>(slots::Admitted<'s, 'p>, Policy);
 
 pub fn freeze<'s, 'p>(
     registry: slots::Registry<'s>,
@@ -90,7 +91,7 @@ pub fn freeze<'s, 'p>(
         }
         .map_err(|e| AdmissionError::Relation(i, e))
     })
-    .map(Frozen)
+    .map(|admitted| Frozen(admitted, policy))
 }
 
 impl<'s> Frozen<'s, '_> {
@@ -152,4 +153,133 @@ fn classify(
         }
     }
     Ok(Outcome::Universal)
+}
+
+/// One independently approved physical pair for each roster entry. Bind
+/// the full slot, since an ID or a plan root alone does not fix the masks.
+/// Approval of the roster and these pairs remains with the registrar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Position<'a> {
+    pub policy: Policy,
+    pub slot: slots::Slot<'a>,
+    pub binding: Binding,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum PositionError {
+    Incomplete,
+    Extra,
+    Approval(usize),
+    Mask { slot: usize, side: usize },
+    Span { slot: usize, side: usize },
+}
+
+/// One claim about one selected word. Neither an extension certificate nor
+/// evidence of fact-side applicability, rule selection or future widths.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PositionOutcome {
+    /// A full embedding exists and every full embedding agrees here.
+    Universal,
+    /// This full extremum disagrees at the approved source position.
+    Counterexample {
+        direction: path::Direction,
+        image: path::Image,
+    },
+    NoEmbedding,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct CheckedPosition<'s> {
+    pub checked: Checked<'s>,
+    pub policy: Policy,
+    pub binding: Binding,
+    pub outcome: PositionOutcome,
+}
+
+/// A complete roster with its physical pairs checked before replay.
+pub struct Bound<'s, 'p, 'a>(Frozen<'s, 'p>, &'a [Position<'a>]);
+
+impl<'s, 'p> Frozen<'s, 'p> {
+    /// Admit exactly one selected pair per entry, in registry order. Both
+    /// ordinals are absolute. Insertions can change one or both mask ranks.
+    pub fn bind<'a>(
+        self,
+        positions: &'a [Position<'a>],
+    ) -> Result<Bound<'s, 'p, 'a>, PositionError> {
+        let inputs = self.0.entries();
+        match positions.len().cmp(&inputs.len()) {
+            std::cmp::Ordering::Less => return Err(PositionError::Incomplete),
+            std::cmp::Ordering::Greater => return Err(PositionError::Extra),
+            std::cmp::Ordering::Equal => {}
+        }
+        for (i, ((slot, input), prior)) in inputs.zip(positions).enumerate() {
+            if prior.policy != self.1 || prior.slot != slot {
+                return Err(PositionError::Approval(i));
+            }
+            let Binding {
+                positions,
+                mask_ranks,
+                image,
+            } = prior.binding;
+            for (side, span) in [image.left, image.right].into_iter().enumerate() {
+                let index = positions[side];
+                if slot.masks[side].get(mask_ranks[side]) != Some(&index) {
+                    return Err(PositionError::Mask { slot: i, side });
+                }
+                // Admission already established every mask index in bounds.
+                if input.axes()[side].words()[index].span() != span {
+                    return Err(PositionError::Span { slot: i, side });
+                }
+            }
+        }
+        Ok(Bound(self, positions))
+    }
+}
+
+impl<'s> Bound<'s, '_, '_> {
+    /// The same two budgeted extrema decide both the full-mask and local
+    /// questions. No caller-supplied Checked or partial results are used.
+    pub fn replay(
+        self,
+        evidence: &[(u64, path::Evidence<'_>)],
+    ) -> Result<Box<[CheckedPosition<'s>]>, slots::Failure> {
+        let Self(Frozen(admitted, policy), positions) = self;
+        let mut pairs = positions.iter();
+        admitted.replay(evidence.iter().copied(), |entry, input, proof| {
+            let binding = pairs.next().ok_or(path::Failure::Incomplete)?.binding;
+            let checked = finish(entry, input, proof)?;
+            let outcome = point(binding, checked.embedding.result.outcome, proof)?;
+            Ok(CheckedPosition {
+                checked,
+                policy,
+                binding,
+                outcome,
+            })
+        })
+    }
+}
+
+fn point(
+    binding: Binding,
+    outcome: path::Outcome,
+    proof: path::Evidence<'_>,
+) -> Result<PositionOutcome, path::Failure> {
+    if matches!(outcome, path::Outcome::Impossible { .. }) {
+        return Ok(PositionOutcome::NoEmbedding);
+    }
+    // lo[i] <= f[i] <= hi[i] for every increasing embedding f. Other
+    // coordinates may differ. A failing bound is itself a full witness.
+    for (direction, witness) in [
+        (path::Direction::Earliest, proof.earliest),
+        (path::Direction::Latest, proof.latest),
+    ] {
+        let path::Witness::Full(images) = witness else {
+            return Err(path::Failure::Incomplete);
+        };
+        let image = images[binding.positions[0]];
+        if image != binding.image {
+            return Ok(PositionOutcome::Counterexample { direction, image });
+        }
+    }
+    Ok(PositionOutcome::Universal)
 }
