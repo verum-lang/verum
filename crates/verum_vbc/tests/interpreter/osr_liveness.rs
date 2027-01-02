@@ -528,3 +528,66 @@ fn atomic_sites_share_one_recovery_record_and_demote_only_complete_spans() {
     assert!(!sites.demote(start, &mut cut));
     assert_eq!(cut, [false, true]);
 }
+
+#[test]
+fn use_walk_retains_popped_pairs_and_resets_across_registers() {
+    use super::{LoopGraph, UseWalk};
+    let len = MAX_JIT_INSTRUCTIONS;
+    let width = usize::from(MAX_JIT_REGISTERS);
+    let mut body: List<_> = (0..len as u32).map(|i| (i, i + 1, I::Nop)).collect();
+    body[0].2 = I::JmpIf {
+        cond: Reg(0),
+        offset: len as i32 - 2,
+    };
+    body[len - 1].2 = I::Jmp {
+        offset: -(len as i32),
+    };
+    let mut targets = List::from_elem(None, len);
+    targets[0] = FullIndex::new(len - 1);
+    targets[len - 1] = FullIndex::new(0);
+    let mut deopt = List::from_elem(false, len);
+    deopt[2] = true;
+    let graph = LoopGraph {
+        start: 0,
+        body: &body,
+        targets: &targets,
+        deopt: &deopt,
+    };
+    let mut walk = UseWalk::new(&graph, width);
+    for reg in [width - 1, 0, width - 1] {
+        walk.reset();
+        assert!(walk.touched.is_empty());
+        walk.push(0, reg);
+        assert_eq!(walk.pop(), Some((0, reg)));
+        walk.follow(0, reg);
+        walk.follow(0, reg);
+        assert_eq!(walk.pop(), Some((len - 1, reg)));
+        walk.follow(len - 1, reg);
+        assert_eq!(walk.pop(), Some((1, reg)));
+        walk.follow(1, reg);
+        assert_eq!(walk.pop(), None);
+        assert_eq!(walk.touched.len(), 2);
+        for i in [63, 64, 65, len - 1] {
+            walk.push(i, 1);
+            assert_eq!(walk.pop(), Some((i, 1)));
+        }
+        assert_eq!(walk.touched.len(), 5);
+        walk.push(0, 1);
+    }
+    // With a non-word-aligned stride, two registers can share a word.
+    let graph = LoopGraph {
+        start: 0,
+        body: &body.as_slice()[..65],
+        targets: &targets.as_slice()[..65],
+        deopt: &deopt.as_slice()[..65],
+    };
+    let mut walk = UseWalk::new(&graph, 2);
+    for _ in 0..2 {
+        walk.reset();
+        walk.push(64, 0);
+        walk.push(0, 1);
+        assert_eq!(walk.touched.len(), 1);
+        assert_eq!(walk.pop(), Some((0, 1)));
+        assert_eq!(walk.pop(), Some((64, 0)));
+    }
+}

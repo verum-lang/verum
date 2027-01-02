@@ -4167,6 +4167,75 @@ impl LoopGraph<'_> {
     }
 }
 
+// The two first-use searches share one LIFO worklist. A bit for each
+// (register, instruction) stays set after pop to close cycles. Consecutive
+// instructions on the same register usually touch just one bitmap word.
+struct UseWalk<'a> {
+    graph: &'a LoopGraph<'a>,
+    marks: List<u64>,
+    touched: List<u16>,
+    pending: List<(u16, u16)>,
+}
+
+impl<'a> UseWalk<'a> {
+    fn new(graph: &'a LoopGraph<'a>, width: usize) -> Self {
+        const {
+            assert!(MAX_JIT_INSTRUCTIONS <= u16::MAX as usize);
+            assert!(
+                (MAX_JIT_INSTRUCTIONS * MAX_JIT_REGISTERS as usize).div_ceil(64)
+                    <= u16::MAX as usize
+            );
+        }
+        debug_assert!(
+            graph.body.len() <= MAX_JIT_INSTRUCTIONS && width <= usize::from(MAX_JIT_REGISTERS)
+        );
+        Self {
+            graph,
+            marks: List::from_elem(0, (graph.body.len() * width).div_ceil(64)),
+            touched: List::new(),
+            pending: List::new(),
+        }
+    }
+
+    fn reset(&mut self) {
+        self.pending.clear();
+        while let Some(word) = self.touched.pop() {
+            self.marks[usize::from(word)] = 0;
+        }
+    }
+
+    fn push(&mut self, at: usize, reg: usize) {
+        if self.graph.deopt[at] {
+            return;
+        }
+        // Admission already checked every tracked destination against the
+        // frame width. Cold instructions are never visited as producers.
+        let key = reg * self.graph.body.len() + at;
+        let word = key / 64;
+        let bit = 1u64 << (key % 64);
+        let bits = &mut self.marks[word];
+        if *bits & bit == 0 {
+            if *bits == 0 {
+                self.touched.push(word as u16);
+            }
+            *bits |= bit;
+            self.pending.push((at as u16, reg as u16));
+        }
+    }
+
+    fn follow(&mut self, at: usize, reg: usize) {
+        for to in self.graph.successors(at).into_iter().flatten() {
+            self.push(to, reg);
+        }
+    }
+
+    fn pop(&mut self) -> Option<(usize, usize)> {
+        self.pending
+            .pop()
+            .map(|(at, reg)| (usize::from(at), usize::from(reg)))
+    }
+}
+
 /// Only the header row is needed after the native subgraph converges.
 /// Cold exits are handled by whole-function liveness at their resume PC.
 fn loop_header_liveness(
@@ -5963,17 +6032,14 @@ fn verify_loop_regions(
                 }
             }
         }
+        let mut uses = UseWalk::new(&graph, n_regs);
         for r in 0..n_regs {
             if !header_live.contains(r) {
                 continue;
             }
-            let mut queue: Vec<(usize, usize)> = vec![(0, r)]; // (rel_idx, tracked_reg)
-            let mut tracked_seen: Set<(usize, usize)> = Set::new();
-            tracked_seen.insert((0, r));
-            while let Some((rel, reg)) = queue.pop() {
-                if loop_deopt[rel] {
-                    continue;
-                }
+            uses.reset();
+            uses.push(0, r);
+            while let Some((rel, reg)) = uses.pop() {
                 let instr = &decoded[start_idx + rel].2;
                 let mut req: Option<OsrEntryKind> = None;
                 match instr {
@@ -6250,24 +6316,14 @@ fn verify_loop_regions(
                         if sites.at(start_idx + rel) == Step::Borrow =>
                     {
                         if usize::from(src.0) == reg {
-                            let d = usize::from(dst.0);
-                            for s in graph.successors(rel).iter().flatten() {
-                                if tracked_seen.insert((*s, d)) {
-                                    queue.push((*s, d));
-                                }
-                            }
+                            uses.follow(rel, usize::from(dst.0));
                         }
                     }
                     Instruction::Deref { dst, ref_reg }
                         if matches!(sites.at(start_idx + rel), Step::Deref(_)) =>
                     {
                         if usize::from(ref_reg.0) == reg {
-                            let d = usize::from(dst.0);
-                            for s in graph.successors(rel).iter().flatten() {
-                                if tracked_seen.insert((*s, d)) {
-                                    queue.push((*s, d));
-                                }
-                            }
+                            uses.follow(rel, usize::from(dst.0));
                         }
                     }
                     Instruction::RefLocal { src, .. }
@@ -6341,12 +6397,7 @@ fn verify_loop_regions(
                     Instruction::Mov { dst, src }
                     | Instruction::CloneTyped { dst, src, .. } => {
                         if usize::from(src.0) == reg {
-                            let d = usize::from(dst.0);
-                            for s in graph.successors(rel).iter().flatten() {
-                                if tracked_seen.insert((*s, d)) {
-                                    queue.push((*s, d));
-                                }
-                            }
+                            uses.follow(rel, usize::from(dst.0));
                         }
                     }
                     _ => {}
@@ -6358,11 +6409,7 @@ fn verify_loop_regions(
                 }
                 let def = osr_instr_def(instr).map(|d| usize::from(d.0));
                 if def != Some(reg) {
-                    for s in graph.successors(rel).iter().flatten() {
-                        if tracked_seen.insert((*s, reg)) {
-                            queue.push((*s, reg));
-                        }
-                    }
+                    uses.follow(rel, reg);
                 }
             }
         }
@@ -6675,19 +6722,11 @@ fn verify_loop_regions(
                     else {
                         continue;
                     };
-                    let mut seen: Set<(usize, usize)> = Set::new();
-                    let mut q: Vec<(usize, usize)> = Vec::new();
-                    for &s in graph.successors(rel).iter().flatten() {
-                        if seen.insert((s, usize::from(dst.0))) {
-                            q.push((s, usize::from(dst.0)));
-                        }
-                    }
+                    uses.reset();
+                    uses.follow(rel, usize::from(dst.0));
                     let mut found: Option<ArrayElemKind> = None;
                     let mut conflict = false;
-                    while let Some((u_rel, u_reg)) = q.pop() {
-                        if loop_deopt[u_rel] {
-                            continue;
-                        }
+                    while let Some((u_rel, u_reg)) = uses.pop() {
                         let u_instr = &decoded[start_idx + u_rel].2;
                         let inferred_elem = match u_instr {
                             Instruction::BinaryF { a, b, .. } | Instruction::CmpF { a, b, .. }
@@ -6869,11 +6908,7 @@ fn verify_loop_regions(
                             Instruction::Mov { dst: md, src: ms }
                                 if usize::from(ms.0) == u_reg =>
                             {
-                                for &s in graph.successors(u_rel).iter().flatten() {
-                                    if seen.insert((s, usize::from(md.0))) {
-                                        q.push((s, usize::from(md.0)));
-                                    }
-                                }
+                                uses.follow(u_rel, usize::from(md.0));
                                 None
                             }
                             Instruction::CloneTyped {
@@ -6889,11 +6924,7 @@ fn verify_loop_regions(
                                     Some(ArrayElemKind::Int)
                                 }
                                 _ => {
-                                    for &s in graph.successors(u_rel).iter().flatten() {
-                                        if seen.insert((s, usize::from(md.0))) {
-                                            q.push((s, usize::from(md.0)));
-                                        }
-                                    }
+                                    uses.follow(u_rel, usize::from(md.0));
                                     None
                                 }
                             },
@@ -6910,11 +6941,7 @@ fn verify_loop_regions(
                             }
                         }
                         if osr_instr_def(u_instr).map(|d| usize::from(d.0)) != Some(u_reg) {
-                            for &s in graph.successors(u_rel).iter().flatten() {
-                                if seen.insert((s, u_reg)) {
-                                    q.push((s, u_reg));
-                                }
-                            }
+                            uses.follow(u_rel, u_reg);
                         }
                     }
                     if conflict {
@@ -6934,7 +6961,7 @@ fn verify_loop_regions(
             }
         }
 
-        drop(forward);
+        drop((forward, uses));
 
         // Convert solved live-in registers into `view_params` + `live_in_scalars`.
         let mut view_params: List<VerifiedArrayViewParam> = List::new();
