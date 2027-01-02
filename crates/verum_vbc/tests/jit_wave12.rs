@@ -281,6 +281,8 @@ fn density7_osr_admits_all_five_from_cholesky_loops_sigma_copy_multiply_and_zero
             return CalleeResolution::Native(VerifiedNativeCall {
                 entry_ptr: 0x1000,
                 fast_entry_ptr: None,
+                callee_func_id: cid,
+                callee_is_bridged_tagged: false,
                 callee_reg_count: desc.register_count,
                 callee_return_kind: verum_vbc::jit::verify::ScalarSlotKind::Float,
                 callee_has_backedge: false,

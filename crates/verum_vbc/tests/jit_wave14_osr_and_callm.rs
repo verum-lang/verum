@@ -259,6 +259,8 @@ fn len_headed_osr_and_osr_view_callee_verify_and_match_tier0() {
                     return CalleeResolution::Native(verum_vbc::jit::verify::VerifiedNativeCall {
                         entry_ptr: e.entry_ptr(),
                         fast_entry_ptr: e.fast_entry_ptr(),
+                        callee_func_id: cid,
+                        callee_is_bridged_tagged: false,
                         callee_reg_count: e.register_count(),
                         callee_return_kind: e.return_slot_kind(),
                         callee_has_backedge: e.has_backedge(),
