@@ -2,17 +2,64 @@
 // core-tests/net/weft/transport/unit_test.vr
 // =============================================================================
 // Conformance tests for `core.net.weft.transport`:
-//   * read_deadline disabled on <= 0 ms and enabled on positive ms
-//   * read_deadline_elapsed exact boundary checks (<, ==, >) and None handling
-//   * WeftReadError.TimedOut Display & Debug formatting
+//   * read_deadline disabled/enabled budgets and read_deadline_elapsed boundaries
+//   * WeftReadError Display & Debug formatting across all 3 variants
+//   * Live async read_until & transport_read_cancellable precedence:
+//     cancellation > deadline timeout > transport read
 // =============================================================================
 
 mount core.prelude.*;
+mount core.async.cancellation.{CancellationToken, CancellationError};
+mount core.async.poll.Poll;
+mount core.async.waker.Context;
+mount core.io.{IoError, IoErrorKind};
+mount core.net.addr.{Ipv4Addr, SocketAddr};
 mount core.time.Duration;
 mount core.time.instant.Instant;
 mount core.net.weft.transport.{
-    WeftReadError, read_deadline, read_deadline_elapsed,
+    WeftTransport, WeftReadError, read_deadline, read_deadline_elapsed,
+    read_until, transport_read_cancellable,
 };
+
+type MockTransport is {
+    payload: List<Byte>,
+    polls: Int,
+};
+
+implement WeftTransport for MockTransport {
+    fn peer_addr(&self) -> Result<SocketAddr, IoError> {
+        Result.Ok(SocketAddr.new_v4(Ipv4Addr.new(127, 0, 0, 1), 9000))
+    }
+
+    fn poll_transport_read(&mut self, _cx: &mut Context, buf: &mut List<Byte>) -> Poll<Result<Int, IoError>> {
+        self.polls = self.polls + 1;
+        let n = self.payload.len();
+        for b in self.payload.iter() {
+            buf.push(*b);
+        }
+        Poll.Ready(Result.Ok(n))
+    }
+
+    async fn read_cancellable(
+        &mut self,
+        buf: &mut List<Byte>,
+        token: &CancellationToken,
+    ) -> Result<Result<Int, IoError>, CancellationError> {
+        transport_read_cancellable(self, buf, token).await
+    }
+
+    async fn write_async(&mut self, buf: &List<Byte>) -> Result<Int, IoError> {
+        Result.Ok(buf.len())
+    }
+
+    async fn write_frame(&mut self, _bytes: List<Byte>) -> Result<(), IoError> {
+        Result.Ok(())
+    }
+
+    async fn shutdown_write(&mut self) -> Result<(), IoError> {
+        Result.Ok(())
+    }
+}
 
 @test
 fn test_read_deadline_and_boundary_elapsed() {
@@ -28,8 +75,59 @@ fn test_read_deadline_and_boundary_elapsed() {
     assert(!read_deadline_elapsed(Maybe.Some(limit), t0));
     assert(read_deadline_elapsed(Maybe.Some(limit), limit));
     assert(read_deadline_elapsed(Maybe.Some(limit), t_after));
+}
 
-    let err = WeftReadError.TimedOut;
-    assert_eq(f"{err}", "weft read timed out");
-    assert_eq(f"{err:?}", "WeftReadError.TimedOut");
+@test
+fn test_weft_read_error_display_and_debug_all_variants() {
+    let err_to = WeftReadError.TimedOut;
+    assert_eq(f"{err_to}", "weft read timed out");
+    assert_eq(f"{err_to:?}", "WeftReadError.TimedOut");
+
+    let err_io = WeftReadError.Io(IoError.new(IoErrorKind.UnexpectedEof));
+    let msg_io = f"{err_io}";
+    assert(msg_io.contains("weft read I/O error:"));
+    assert(err_io is WeftReadError.Io(_));
+
+    let tok = CancellationToken.new();
+    tok.cancel();
+    match tok.throw_if_cancelled() {
+        Result.Err(reason) => {
+            let err_c = WeftReadError.Cancelled(reason);
+            let msg_c = f"{err_c}";
+            assert(msg_c.contains("weft read cancelled:"));
+            assert(err_c is WeftReadError.Cancelled(_));
+        }
+        Result.Ok(()) => panic("expected cancelled token"),
+    }
+}
+
+@test
+async fn test_read_until_cancellation_timeout_and_success_precedence() {
+    let expired = Maybe.Some(Instant.from_nanos(0));
+
+    // 1. Cancellation wins over an already-elapsed deadline and does not poll transport.
+    let mut mock_cancel = MockTransport { payload: List.from([0x41_u8, 0x42_u8, 0x43_u8]), polls: 0 };
+    let mut buf1: List<Byte> = List.new();
+    let cancelled = CancellationToken.new();
+    cancelled.cancel();
+    let r_cancel = read_until(&mut mock_cancel, &mut buf1, &cancelled, expired).await;
+    assert(r_cancel is Result.Err(WeftReadError.Cancelled(_)));
+    assert_eq(mock_cancel.polls, 0);
+
+    // 2. Active token + elapsed deadline returns TimedOut without polling transport.
+    let mut mock_timeout = MockTransport { payload: List.from([0x41_u8, 0x42_u8, 0x43_u8]), polls: 0 };
+    let mut buf2: List<Byte> = List.new();
+    let active = CancellationToken.new();
+    let r_timeout = read_until(&mut mock_timeout, &mut buf2, &active, expired).await;
+    assert(r_timeout is Result.Err(WeftReadError.TimedOut));
+    assert_eq(mock_timeout.polls, 0);
+
+    // 3. Active token + no deadline delivers payload via transport_read_cancellable.
+    let mut mock_ok = MockTransport { payload: List.from([0x41_u8, 0x42_u8, 0x43_u8]), polls: 0 };
+    let mut buf3: List<Byte> = List.new();
+    let r_ok = transport_read_cancellable(&mut mock_ok, &mut buf3, &active).await.unwrap().unwrap();
+    assert_eq(r_ok, 3);
+    assert_eq(mock_ok.polls, 1);
+    assert_eq(buf3.len(), 3);
+    assert_eq(buf3[0], 0x41_u8);
 }

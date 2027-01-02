@@ -3,7 +3,8 @@
 // =============================================================================
 // Conformance tests for `core.cli.json_schema`:
 //   * render (pretty JSON) and render_compact (single-line JSON)
-//   * Both outputs parse cleanly via `core.encoding.json.parse`
+//   * Minimal app schema structure and special-character JSON escaping
+//   * Full outputs validated via `core.encoding.json.parse`
 // =============================================================================
 
 mount core.prelude.*;
@@ -45,14 +46,44 @@ fn test_json_schema_render_and_compact_emit_valid_json() {
     assert(pretty.contains(&"\"VTOOL_PORT\""));
     assert(pretty.contains(&"\"run\""));
 
-    // Pretty output is valid JSON
     let parsed_pretty = json_parse(&pretty).unwrap();
     assert(parsed_pretty is JsonValue.JsonObject(_));
 
-    // Compact output is single-line valid JSON
     let compact = render_compact(&spec);
     assert(!compact.contains(&"\n"));
     assert(compact.contains(&"\"vtool\""));
     let parsed_compact = json_parse(&compact).unwrap();
     assert(parsed_compact is JsonValue.JsonObject(_));
+}
+
+@test
+fn test_json_schema_minimal_app_structure() {
+    let spec = AppBuilder.new("mini".to_text(), "Minimal utility".to_text()).build();
+
+    let pretty = render(&spec);
+    let compact = render_compact(&spec);
+    assert(pretty.contains(&"\n"));
+    assert(!compact.contains(&"\n"));
+    assert(pretty.len() > compact.len());
+
+    match json_parse(&compact).unwrap() {
+        JsonValue.JsonObject(obj) => {
+            assert(obj.contains_key(&"name".to_text()));
+            assert(obj.contains_key(&"about".to_text()));
+        }
+        _ => panic("expected JSON object for minimal app schema"),
+    }
+}
+
+@test
+fn test_json_schema_escapes_quotes_backslashes_and_newlines() {
+    let spec = AppBuilder.new("esc".to_text(), "Handle \"quoted\" paths \\ dir".to_text())
+        .long_about("Line 1\nLine 2\tTabbed".to_text())
+        .build();
+
+    let pretty = render(&spec);
+    let compact = render_compact(&spec);
+    assert(!compact.contains(&"\n"));
+    assert(json_parse(&pretty).unwrap() is JsonValue.JsonObject(_));
+    assert(json_parse(&compact).unwrap() is JsonValue.JsonObject(_));
 }

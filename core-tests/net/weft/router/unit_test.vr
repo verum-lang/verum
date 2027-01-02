@@ -2,9 +2,9 @@
 // core-tests/net/weft/router/unit_test.vr
 // =============================================================================
 // Conformance tests for `core.net.weft.router`:
-//   * Router.new(), .get(), .post(), .nest(), .fallback()
-//   * match_request() on static paths, :param captures, *wildcard captures,
-//     method discrimination, and unmatched paths
+//   * Static, :param, *wildcard, and HTTP method matching
+//   * Live async dispatch precedence (static > :param > *wildcard) and .nest()
+//   * Custom .fallback() handling vs WeftError.RouteNotFound
 // =============================================================================
 
 mount core.prelude.*;
@@ -13,50 +13,96 @@ mount core.net.weft.handler.{WeftRequest, Handler};
 mount core.net.weft.error.WeftError;
 mount core.net.weft.router.Router;
 
-type OkHandler is {};
+type StatusHandler is { code: Int };
 
-implement Send for OkHandler {}
-implement Sync for OkHandler {}
+implement Send for StatusHandler {}
+implement Sync for StatusHandler {}
 
-implement Handler for OkHandler {
+implement Handler for StatusHandler {
     type Error = WeftError;
 
     async fn handle(&self, _req: WeftRequest) -> Result<Response, WeftError> {
-        Result.Ok(Response.new(StatusCode.new(200)))
+        Result.Ok(Response.new(StatusCode.new(self.code)))
     }
+}
+
+fn make_req(method: Method, path: Text) -> WeftRequest {
+    WeftRequest.new(method, path, Maybe.None, Headers.new(), [])
 }
 
 @test
 fn test_router_static_param_wildcard_and_method_matching() {
     let router = Router.new()
-        .get("/health".to_text(), OkHandler {})
-        .get("/users/:id/posts/:slug".to_text(), OkHandler {})
-        .post("/users/:id".to_text(), OkHandler {})
-        .get("/assets/*filepath".to_text(), OkHandler {})
-        .fallback(OkHandler {});
+        .get("/health".to_text(), StatusHandler { code: 200 })
+        .get("/users/:id/posts/:slug".to_text(), StatusHandler { code: 200 })
+        .post("/users/:id".to_text(), StatusHandler { code: 201 })
+        .put("/users/:id".to_text(), StatusHandler { code: 202 })
+        .delete("/users/:id".to_text(), StatusHandler { code: 204 })
+        .patch("/users/:id".to_text(), StatusHandler { code: 200 })
+        .get("/assets/*filepath".to_text(), StatusHandler { code: 200 });
 
-    let mut r_health = WeftRequest.new(Method.Get, "/health".to_text(), Maybe.None, Headers.new(), []);
+    let mut r_health = make_req(Method.Get, "/health".to_text());
     assert(router.match_request(&mut r_health).is_some());
 
-    let mut r_wrong_method = WeftRequest.new(Method.Post, "/health".to_text(), Maybe.None, Headers.new(), []);
+    let mut r_wrong_method = make_req(Method.Post, "/health".to_text());
     assert(router.match_request(&mut r_wrong_method).is_none());
 
-    let mut r_param = WeftRequest.new(Method.Get, "/users/42/posts/hello-world".to_text(), Maybe.None, Headers.new(), []);
+    let mut r_param = make_req(Method.Get, "/users/42/posts/hello-world".to_text());
     assert(router.match_request(&mut r_param).is_some());
     assert_eq(*r_param.path_param(&"id".to_text()).unwrap(), "42");
     assert_eq(*r_param.path_param(&"slug".to_text()).unwrap(), "hello-world");
 
-    let mut r_post = WeftRequest.new(Method.Post, "/users/99".to_text(), Maybe.None, Headers.new(), []);
+    let mut r_post = make_req(Method.Post, "/users/99".to_text());
     assert(router.match_request(&mut r_post).is_some());
     assert_eq(*r_post.path_param(&"id".to_text()).unwrap(), "99");
 
-    let mut r_wild = WeftRequest.new(Method.Get, "/assets/css/main.css".to_text(), Maybe.None, Headers.new(), []);
+    let mut r_wild = make_req(Method.Get, "/assets/css/main.css".to_text());
     assert(router.match_request(&mut r_wild).is_some());
     assert_eq(*r_wild.path_param(&"filepath".to_text()).unwrap(), "css/main.css");
 
-    let mut r_miss = WeftRequest.new(Method.Get, "/unknown/path".to_text(), Maybe.None, Headers.new(), []);
+    let mut r_miss = make_req(Method.Get, "/unknown/path".to_text());
     assert(router.match_request(&mut r_miss).is_none());
+}
 
-    let sub = Router.new().get("/status".to_text(), OkHandler {});
-    let _nested = Router.new().nest("/api/v1".to_text(), sub);
+@test
+async fn test_router_dispatch_precedence_and_nested_subrouter() {
+    let sub = Router.new()
+        .get("/status".to_text(), StatusHandler { code: 202 })
+        .get("/items/:id".to_text(), StatusHandler { code: 206 });
+
+    let router = Router.new()
+        .get("/users/me".to_text(), StatusHandler { code: 201 })
+        .get("/users/:id".to_text(), StatusHandler { code: 200 })
+        .get("/files/*rest".to_text(), StatusHandler { code: 203 })
+        .nest("/api/v1".to_text(), sub);
+
+    // Static route takes precedence over :param route.
+    let resp_static = router.dispatch(make_req(Method.Get, "/users/me".to_text())).await.unwrap();
+    assert_eq(resp_static.status_code(), StatusCode.new(201));
+
+    let resp_param = router.dispatch(make_req(Method.Get, "/users/7".to_text())).await.unwrap();
+    assert_eq(resp_param.status_code(), StatusCode.new(200));
+
+    let resp_wild = router.dispatch(make_req(Method.Get, "/files/a/b.txt".to_text())).await.unwrap();
+    assert_eq(resp_wild.status_code(), StatusCode.new(203));
+
+    // Nested sub-router strips /api/v1 prefix before dispatching.
+    let resp_nest_static = router.dispatch(make_req(Method.Get, "/api/v1/status".to_text())).await.unwrap();
+    assert_eq(resp_nest_static.status_code(), StatusCode.new(202));
+
+    let resp_nest_param = router.dispatch(make_req(Method.Get, "/api/v1/items/55".to_text())).await.unwrap();
+    assert_eq(resp_nest_param.status_code(), StatusCode.new(206));
+}
+
+@test
+async fn test_router_fallback_and_route_not_found() {
+    let bare = Router.new().get("/only".to_text(), StatusHandler { code: 200 });
+    let miss = bare.dispatch(make_req(Method.Get, "/nope".to_text())).await;
+    assert(miss is Result.Err(WeftError.RouteNotFound));
+
+    let with_fb = Router.new()
+        .get("/only".to_text(), StatusHandler { code: 200 })
+        .fallback(StatusHandler { code: 418 });
+    let fb_resp = with_fb.dispatch(make_req(Method.Get, "/nope".to_text())).await.unwrap();
+    assert_eq(fb_resp.status_code(), StatusCode.new(418));
 }

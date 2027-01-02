@@ -2,14 +2,19 @@
 // core-tests/net/weft/handler/unit_test.vr
 // =============================================================================
 // Conformance tests for `core.net.weft.handler`:
-//   * WeftRequest.new, path_param, path_param_int, query_param (incl. percent
-//     decoding), header, content_type, body_text, body_bytes, to_http_request
-//   * PathParam.new / into_inner
+//   * WeftRequest params, query percent decoding, headers, peer addr, body, to_http_request
+//   * Typed path_text/path_int/query_text/query_text_optional/query_int extractors
+//   * Async BodyBytes FromRequest extractor
 // =============================================================================
 
 mount core.prelude.*;
+mount core.net.addr.{Ipv4Addr, SocketAddr};
 mount core.net.http.{Method, Headers};
-mount core.net.weft.handler.{WeftRequest, PathParam};
+mount core.net.weft.error.ExtractRejection;
+mount core.net.weft.handler.{
+    WeftRequest, PathParam, QueryParam, BodyBytes, FromRequest,
+    path_text, path_int, query_text, query_text_optional, query_int,
+};
 
 @test
 fn test_weft_request_params_query_headers_and_body() {
@@ -17,16 +22,18 @@ fn test_weft_request_params_query_headers_and_body() {
     headers.set(&"content-type", &"application/json");
     headers.set(&"x-req-id", &"req-99");
 
+    let peer = SocketAddr.new_v4(Ipv4Addr.new(127, 0, 0, 1), 8080);
     let mut req = WeftRequest.new(
         Method.Post,
         "/users/42".to_text(),
         Maybe.Some("q=hello%20world&flag&tag=a+b".to_text()),
         headers,
         List.from([0x7B_u8, 0x7D_u8]),
-    );
+    ).with_peer(peer);
     req.path_params.insert("id".to_text(), "42".to_text());
     req.path_params.insert("slug".to_text(), "alpha".to_text());
 
+    assert(req.peer_addr.is_some());
     assert_eq(*req.path_param(&"id".to_text()).unwrap(), "42");
     assert_eq(req.path_param_int(&"id".to_text()).unwrap(), 42);
     assert(req.path_param_int(&"slug".to_text()).is_none());
@@ -42,9 +49,52 @@ fn test_weft_request_params_query_headers_and_body() {
     assert_eq(req.body_bytes().len(), 2);
     assert_eq(req.body_text(), "{}");
 
-    let http_req = req.to_http_request("https://example.org/users/42".to_text());
-    let _ = http_req;
+    let (_, url, _, _, body_opt) = req.to_http_request("https://example.org/users/42".to_text()).into_parts();
+    assert_eq(url, "https://example.org/users/42");
+    assert(body_opt.is_some());
 
     let pp = PathParam.new(7);
     assert_eq(pp.into_inner(), 7);
+    let qp = QueryParam.new("ok".to_text());
+    assert_eq(qp.into_inner(), "ok");
+}
+
+@test
+fn test_weft_typed_path_and_query_extractors() {
+    let mut req = WeftRequest.new(
+        Method.Get,
+        "/items/15".to_text(),
+        Maybe.Some("page=3&bad=xyz&q=verum%21".to_text()),
+        Headers.new(),
+        [],
+    );
+    req.path_params.insert("id".to_text(), "15".to_text());
+    req.path_params.insert("name".to_text(), "widget".to_text());
+
+    assert_eq(path_text(&mut req, &"name".to_text()).unwrap().into_inner(), "widget");
+    assert_eq(path_int(&mut req, &"id".to_text()).unwrap().into_inner(), 15);
+    assert(path_text(&mut req, &"missing".to_text()) is Result.Err(ExtractRejection.MissingParam(_)));
+    assert(path_int(&mut req, &"name".to_text()) is Result.Err(ExtractRejection.InvalidParam { .. }));
+
+    assert_eq(query_text(&mut req, &"q".to_text()).unwrap().into_inner(), "verum!");
+    assert_eq(query_int(&mut req, &"page".to_text()).unwrap().into_inner(), 3);
+    assert(query_int(&mut req, &"bad".to_text()) is Result.Err(ExtractRejection.InvalidParam { .. }));
+    assert(query_text(&mut req, &"none".to_text()) is Result.Err(ExtractRejection.MissingParam(_)));
+    assert_eq(query_text_optional(&mut req, &"q".to_text()).unwrap().into_inner(), "verum!");
+    assert(query_text_optional(&mut req, &"none".to_text()).is_none());
+}
+
+@test
+async fn test_weft_body_bytes_from_request() {
+    let mut req = WeftRequest.new(
+        Method.Post,
+        "/upload".to_text(),
+        Maybe.None,
+        Headers.new(),
+        List.from([0xDE_u8, 0xAD_u8, 0xBE_u8, 0xEF_u8]),
+    );
+    let body = BodyBytes.from_request(&mut req).await.unwrap();
+    assert_eq(body.len(), 4);
+    assert_eq(body.as_slice()[0], 0xDE_u8);
+    assert_eq(body.into_inner().len(), 4);
 }

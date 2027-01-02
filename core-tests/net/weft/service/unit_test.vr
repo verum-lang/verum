@@ -2,16 +2,19 @@
 // core-tests/net/weft/service/unit_test.vr
 // =============================================================================
 // Conformance tests for `core.net.weft.service` & `core.net.weft.timeout`:
-//   * ServiceBuilder.new / .build() and Identity.new() / Layer.wrap
-//   * TimeoutLayer.ms / .secs / .new wrapping a Handler
+//   * ServiceBuilder.new / .layer / .build and Identity layer wrapping
+//   * Service protocol poll_ready + async call lifecycle
+//   * TimeoutLayer.ms / .secs / .new wrapping and live async Handler dispatch
 // =============================================================================
 
 mount core.prelude.*;
+mount core.async.poll.Poll;
+mount core.async.waker.{Context, noop_waker};
 mount core.time.Duration;
-mount core.net.http.{Response, StatusCode};
+mount core.net.http.{Method, Headers, Response, StatusCode};
 mount core.net.weft.handler.{WeftRequest, Handler};
 mount core.net.weft.error.WeftError;
-mount core.net.weft.service.{ServiceBuilder, Identity, Layer};
+mount core.net.weft.service.{Service, ServiceBuilder, Identity, Layer};
 mount core.net.weft.timeout.TimeoutLayer;
 
 type PingHandler is { code: Int };
@@ -27,17 +30,68 @@ implement Handler for PingHandler {
     }
 }
 
+type AddOneService is { calls: Int };
+
+implement Service<Int, Int> for AddOneService {
+    type Error = WeftError;
+
+    fn poll_ready(&mut self, _cx: &mut Context) -> Poll<Result<(), WeftError>> {
+        Poll.Ready(Result.Ok(()))
+    }
+
+    async fn call(&mut self, req: Int) -> Result<Int, WeftError> {
+        self.calls = self.calls + 1;
+        Result.Ok(req + 1)
+    }
+}
+
+fn sample_req() -> WeftRequest {
+    WeftRequest.new(Method.Get, "/ping".to_text(), Maybe.None, Headers.new(), [])
+}
+
 @test
-fn test_service_builder_identity_and_timeout_layer() {
+async fn test_service_builder_layer_composition_and_identity() {
     let built = ServiceBuilder.new(PingHandler { code: 201 }).build();
     assert_eq(built.code, 201);
 
-    let id = Identity.new();
-    let wrapped = id.wrap(built);
+    let wrapped = Identity.new().wrap(built);
     assert_eq(wrapped.code, 201);
+    let resp = wrapped.handle(sample_req()).await.unwrap();
+    assert_eq(resp.status_code(), StatusCode.new(201));
 
-    let t_ms = TimeoutLayer.ms(250);
-    let _t_secs = TimeoutLayer.secs(5);
-    let _t_dur = TimeoutLayer.new(Duration.from_millis(50));
-    let _timed = t_ms.wrap(wrapped);
+    let layered = TimeoutLayer.ms(500).wrap(Identity.new().wrap(PingHandler { code: 200 }));
+    let r2 = layered.handle(sample_req()).await.unwrap();
+    assert_eq(r2.status_code(), StatusCode.ok());
+}
+
+fn probe_ready(svc: &mut AddOneService) -> Bool {
+    let waker = noop_waker();
+    let mut cx = Context.from_waker(&waker);
+    svc.poll_ready(&mut cx) is Poll.Ready(Result.Ok(()))
+}
+
+@test
+async fn test_service_poll_ready_and_call_lifecycle() {
+    let mut svc_probe = AddOneService { calls: 0 };
+    assert(probe_ready(&mut svc_probe));
+
+    let mut svc = AddOneService { calls: 0 };
+    assert_eq(svc.call(41).await.unwrap(), 42);
+    assert_eq(svc.call(99).await.unwrap(), 100);
+    assert_eq(svc.calls, 2);
+}
+
+@test
+async fn test_timeout_layer_constructors_and_live_dispatch() {
+    let timed_ms = TimeoutLayer.ms(500).wrap(PingHandler { code: 200 });
+    let r1 = timed_ms.handle(sample_req()).await.unwrap();
+    assert_eq(r1.status_code(), StatusCode.ok());
+
+    let timed_secs = TimeoutLayer.secs(5).wrap(PingHandler { code: 202 });
+    let r2 = timed_secs.handle(sample_req()).await.unwrap();
+    assert_eq(r2.status_code(), StatusCode.new(202));
+
+    let timed_dur = TimeoutLayer.new(Duration.from_millis(250)).wrap(PingHandler { code: 204 });
+    let r3 = timed_dur.handle(sample_req()).await.unwrap();
+    assert_eq(r3.status_code(), StatusCode.no_content());
 }

@@ -1,73 +1,98 @@
-// The GET and query signatures come from the Amazon S3 Signature Version 4
-// examples. The session vector also covers sorted duplicate query keys, literal
-// percent signs, UTF-8 header values and an STS token.
+// =============================================================================
+// core-tests/storage/s3/signing/unit_test.vr
+// =============================================================================
+// Conformance tests for `core.storage.s3.signing` (AWS Signature Version 4):
+//   * Official AWS S3 GET Authorization header vector and apply_to()
+//   * Official AWS S3 presigned query-parameter signature vector
+//   * STS session token, sorted duplicate query keys, UTF-8 headers & path
+//   * Rejection of missing host, malformed timestamps, and excess expiry
+// =============================================================================
+
 mount core.storage.s3.signing.{AwsCredentials, sign_request, presign};
 
-fn probe_sigv4_authorization() -> Int {
+@test
+fn test_sigv4_authorization_header_and_apply_to() {
     let creds = AwsCredentials.new("AKIAIOSFODNN7EXAMPLE", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY");
     let mut headers: Map<Text, Text> = Map.new();
     headers.insert("host", "examplebucket.s3.amazonaws.com");
     headers.insert("range", "bytes=0-9");
     let query: List<(Text, Text)> = List.new();
     let body: List<Byte> = List.new();
-    let result = sign_request(&"GET", &"/test.txt", &query, &headers, &body, &creds, &"us-east-1", &"s3", &"20130524T000000Z");
-    let signed = match result { Ok(value) => value, Err(_) => return 2 };
-    let signature = "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, SignedHeaders=host;range;x-amz-content-sha256;x-amz-date, Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41";
-    if signed.as_map().get("authorization") != Some(signature) { return 3; }
+
+    let signed = sign_request(
+        &"GET", &"/test.txt", &query, &headers, &body,
+        &creds, &"us-east-1", &"s3", &"20130524T000000Z",
+    ).unwrap();
+    let expected = "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, SignedHeaders=host;range;x-amz-content-sha256;x-amz-date, Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41";
+    assert_eq(signed.as_map().get("authorization"), Some(expected));
+
     signed.apply_to(&mut headers);
-    if headers.len() != 5 || headers.get("range") != Some("bytes=0-9") { return 4; }
-    if headers.get("x-amz-content-sha256") != Some("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855") { return 5; }
-    1
+    assert_eq(headers.len(), 5);
+    assert_eq(headers.get("range"), Some("bytes=0-9"));
+    assert_eq(
+        headers.get("x-amz-content-sha256"),
+        Some("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
+    );
 }
 
-fn probe_sigv4_presign() -> Int {
+@test
+fn test_sigv4_presign_query_signature() {
     let creds = AwsCredentials.new("AKIAIOSFODNN7EXAMPLE", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY");
     let q: List<(Text, Text)> = List.new();
     let host = "examplebucket.s3.amazonaws.com";
-    let result = presign(&"GET", &"/test.txt", &q, &host, &creds, &"us-east-1", &"s3", &"20130524T000000Z", 86400);
-    let pairs = match result { Ok(value) => value, Err(_) => return 2 };
+
+    let pairs = presign(
+        &"GET", &"/test.txt", &q, &host,
+        &creds, &"us-east-1", &"s3", &"20130524T000000Z", 86400,
+    ).unwrap();
+
+    let mut found_sig = "";
+    let mut found_algo = "";
     let mut i = 0;
     while i < pairs.len() {
         if pairs[i].0 == "X-Amz-Signature" {
-            if pairs[i].1 == "aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404" { return 1; }
-            return 3;
+            found_sig = pairs[i].1.clone();
+        }
+        if pairs[i].0 == "X-Amz-Algorithm" {
+            found_algo = pairs[i].1.clone();
         }
         i += 1;
     }
-    4
+    assert_eq(found_algo, "AWS4-HMAC-SHA256");
+    assert_eq(found_sig, "aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404");
 }
 
-fn probe_sigv4_session() -> Int {
+@test
+fn test_sigv4_sts_session_utf8_and_duplicate_query_keys() {
     let creds = AwsCredentials.new("id", "/private").with_session_token("session+/=");
     let mut headers: Map<Text, Text> = Map.new();
     headers.insert("host", "store:9000");
     headers.insert("x-amz-meta-title", "  café\t\tval  ");
     let query: List<(Text, Text)> = [("dup", "z"), ("dup", "a/b"), ("rés", "a+b")];
     let body: List<Byte> = [0_u8, 1_u8, 255_u8];
-    let result = sign_request(&"PUT", &"/%2F//café x", &query, &headers, &body, &creds, &"us-east-1", &"s3", &"20130524T000000Z");
-    let signed = match result { Ok(value) => value, Err(_) => return 2 };
-    let signature = "AWS4-HMAC-SHA256 Credential=id/20130524/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-meta-title;x-amz-security-token, Signature=16d5ef0829ab6f7bd190fe28167b45345555b5a30e35c45ea51213e516cef9fa";
-    if signed.as_map().get("authorization") != Some(signature) { return 3; }
-    if signed.as_map().get("x-amz-security-token") != Some("session+/=") { return 4; }
-    1
-}
 
-fn probe_sigv4_invalid() -> Int {
-    let creds = AwsCredentials.new("id", "secret");
-    let headers: Map<Text, Text> = Map.new();
-    let q: List<(Text, Text)> = List.new();
-    let body: List<Byte> = List.new();
-    if sign_request(&"GET", &"/", &q, &headers, &body, &creds, &"r", &"s", &"20130524T000000Z") is Ok(_) { return 2; }
-    if presign(&"GET", &"/", &q, &"host", &creds, &"r", &"s", &"bad", 1) is Ok(_) { return 3; }
-    if presign(&"GET", &"/", &q, &"host", &creds, &"r", &"s", &"2013xx24T000000Z", 1) is Ok(_) { return 4; }
-    if presign(&"GET", &"/", &q, &"host", &creds, &"r", &"s", &"20130524T000000Z", 604801) is Ok(_) { return 5; }
-    1
+    let signed = sign_request(
+        &"PUT", &"/%2F//café x", &query, &headers, &body,
+        &creds, &"us-east-1", &"s3", &"20130524T000000Z",
+    ).unwrap();
+    let expected = "AWS4-HMAC-SHA256 Credential=id/20130524/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-meta-title;x-amz-security-token, Signature=16d5ef0829ab6f7bd190fe28167b45345555b5a30e35c45ea51213e516cef9fa";
+    assert_eq(signed.as_map().get("authorization"), Some(expected));
+    assert_eq(signed.as_map().get("x-amz-security-token"), Some("session+/="));
 }
 
 @test
-fn test_s3_signatures() {
-    assert_eq(probe_sigv4_authorization(), 1);
-    assert_eq(probe_sigv4_presign(), 1);
-    assert_eq(probe_sigv4_session(), 1);
-    assert_eq(probe_sigv4_invalid(), 1);
+fn test_sigv4_rejects_invalid_inputs() {
+    let creds = AwsCredentials.new("id", "secret");
+    let empty_headers: Map<Text, Text> = Map.new();
+    let q: List<(Text, Text)> = List.new();
+    let body: List<Byte> = List.new();
+
+    // Missing host header
+    assert(sign_request(&"GET", &"/", &q, &empty_headers, &body, &creds, &"r", &"s", &"20130524T000000Z").is_err());
+    // Malformed ISO-8601 basic timestamp
+    assert(presign(&"GET", &"/", &q, &"host", &creds, &"r", &"s", &"bad", 1).is_err());
+    assert(presign(&"GET", &"/", &q, &"host", &creds, &"r", &"s", &"2013xx24T000000Z", 1).is_err());
+    // Presign expiry exceeding 7-day (604800s) S3 limit or <= 0
+    assert(presign(&"GET", &"/", &q, &"host", &creds, &"r", &"s", &"20130524T000000Z", 604801).is_err());
+    assert(presign(&"GET", &"/", &q, &"host", &creds, &"r", &"s", &"20130524T000000Z", 0).is_err());
 }
