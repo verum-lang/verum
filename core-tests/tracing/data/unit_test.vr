@@ -2,7 +2,10 @@
 // core-tests/tracing/data/unit_test.vr — OpenTelemetry SpanKind & SpanStatus
 // =============================================================================
 
-mount core.tracing.data.{SpanKind, SpanStatusCode, SpanStatus};
+mount core.tracing.data.{
+    SpanKind, SpanStatusCode, SpanStatus,
+    ExportErrorKind, ExportError, TraceExportResult,
+};
 
 @test
 fn test_tracing_data_span_status_and_kinds() {
@@ -20,7 +23,81 @@ fn test_tracing_data_span_status_and_kinds() {
     assert(ok.code() is SpanStatusCode.Ok);
     assert(ok.description().is_none());
 
-    let err = SpanStatus.error("upstream timeout");
+    let err = SpanStatus.error("upstream timeout".to_text());
     assert(err.code() is SpanStatusCode.Error);
-    assert_eq(err.description(), Maybe.Some("upstream timeout"));
+    assert_eq(err.description(), Maybe.Some("upstream timeout".to_text()));
+
+    let err_copy = err.clone();
+    assert(err_copy.code() is SpanStatusCode.Error);
+    assert_eq(err_copy.description(), Maybe.Some("upstream timeout".to_text()));
+}
+
+@test
+fn test_tracing_export_error_constructors_retryability_and_eq() {
+    let e_to = ExportError.timeout("5s deadline".to_text());
+    let e_tr = ExportError.transport("ECONNREFUSED".to_text());
+    let e_ser = ExportError.serialization("invalid utf8".to_text());
+    let e_qf = ExportError.queue_full();
+    let e_sd = ExportError.shut_down();
+    let e_int = ExportError.internal("invariant broken".to_text());
+    let e_custom = ExportError.new(ExportErrorKind.Timeout, "5s deadline".to_text(), true);
+
+    assert_eq(e_to.kind(), ExportErrorKind.Timeout);
+    assert_eq(e_tr.kind(), ExportErrorKind.Transport);
+    assert_eq(e_ser.kind(), ExportErrorKind.Serialization);
+    assert_eq(e_qf.kind(), ExportErrorKind.QueueFull);
+    assert_eq(e_sd.kind(), ExportErrorKind.ShutDown);
+    assert_eq(e_int.kind(), ExportErrorKind.Internal);
+
+    // Retryability partition: transient vs permanent errors.
+    assert(e_to.is_retryable());
+    assert(e_tr.is_retryable());
+    assert(e_qf.is_retryable());
+    assert(!e_ser.is_retryable());
+    assert(!e_sd.is_retryable());
+    assert(!e_int.is_retryable());
+
+    assert_eq(e_to, e_custom);
+    assert_eq(e_to, e_to.clone());
+    assert(e_to != e_tr);
+    assert_eq(e_to.message(), "5s deadline");
+}
+
+@test
+fn test_tracing_export_result_combine_preserves_first_failure() {
+    let ok1 = TraceExportResult.Success;
+    let ok2 = TraceExportResult.Success;
+    assert(ok1.is_success());
+    assert(!ok1.is_failure());
+    assert(ok1.combine(ok2).is_success());
+
+    let first = TraceExportResult.Failure(ExportError.timeout("first".to_text()));
+    let second = TraceExportResult.Failure(ExportError.transport("second".to_text()));
+    assert(first.is_failure());
+
+    // Success + Failure -> Failure.
+    match TraceExportResult.Success.combine(second.clone()) {
+        TraceExportResult.Failure(e) => {
+            let err: ExportError = e;
+            assert_eq(err.kind(), ExportErrorKind.Transport);
+        },
+        TraceExportResult.Success => panic("expected Failure"),
+    }
+
+    // First Failure wins over later Success or Failure.
+    match first.clone().combine(TraceExportResult.Success) {
+        TraceExportResult.Failure(e) => {
+            let err: ExportError = e;
+            assert_eq(err.message(), "first");
+        },
+        TraceExportResult.Success => panic("expected first Failure"),
+    }
+    match first.combine(second) {
+        TraceExportResult.Failure(e) => {
+            let err: ExportError = e;
+            assert_eq(err.kind(), ExportErrorKind.Timeout);
+            assert_eq(err.message(), "first");
+        },
+        TraceExportResult.Success => panic("expected first Failure"),
+    }
 }

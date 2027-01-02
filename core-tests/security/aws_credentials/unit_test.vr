@@ -24,4 +24,24 @@ fn test_aws_credentials_builders_eq_clone_and_debug_redaction() {
     let dbg = f"{sts:?}";
     assert_eq(dbg, "AwsCredentials([redacted])");
     assert(!dbg.contains("wJalrXUtnFEMI"));
+    assert(!dbg.contains("IQoJb3JpZ2luX2Vj"));
+}
+
+@test
+fn test_aws_credentials_equality_and_token_replacement() {
+    let a = AwsCredentials.new("AKIA111".to_text(), "secret-A".to_text());
+    let b = AwsCredentials.new("AKIA111".to_text(), "secret-B".to_text());
+    let c = AwsCredentials.new("AKIA222".to_text(), "secret-A".to_text());
+    assert(a != b);
+    assert(a != c);
+    assert(b != c);
+
+    // Replacing a session token updates equality while preserving access_key_id and redaction.
+    let t1 = a.clone().with_session_token("tok-1".to_text());
+    let t2 = t1.clone().with_session_token("tok-2".to_text());
+    let t2_direct = a.with_session_token("tok-2".to_text());
+    assert(t1 != t2);
+    assert_eq(t2, t2_direct);
+    assert_eq(*t2.access_key_id(), "AKIA111");
+    assert_eq(f"{t2:?}", "AwsCredentials([redacted])");
 }

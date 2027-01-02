@@ -3,8 +3,19 @@
 // =============================================================================
 
 mount core.net.tls13.handshake.sni_resolver.{
-    SniResolveError, ExactMatchResolver, ServerNameResolver,
+    SniResolveError, ExactMatchResolver, ServerIdentity, ServerNameResolver,
 };
+
+type StrictRejectResolver is ();
+
+implement ServerNameResolver for StrictRejectResolver {
+    fn resolve(&self, sni_hostname: Maybe<&Text>) -> Result<ServerIdentity, SniResolveError> {
+        match sni_hostname {
+            Maybe.None => Result.Err(SniResolveError.NoSniProvided),
+            Maybe.Some(h) => Result.Err(SniResolveError.NoMatch(h.clone())),
+        }
+    }
+}
 
 @test
 fn test_tls13_sni_resolver_errors_and_empty_resolution() {
@@ -23,5 +34,34 @@ fn test_tls13_sni_resolver_errors_and_empty_resolution() {
     match resolver.resolve(Maybe.Some(&host)) {
         Result.Err(SniResolveError.NoMatch(name)) => assert_eq(name, "unknown.example"),
         _ => panic("expected NoMatch on empty resolver"),
+    }
+}
+
+@test
+fn test_tls13_sni_resolver_edge_hostnames_and_custom_impl() {
+    let empty = ExactMatchResolver.new();
+    let single_label = "localhost";
+    let multi_label = "a.b.c.example.com";
+    let blank = "";
+
+    match empty.resolve(Maybe.Some(&single_label)) {
+        Result.Err(SniResolveError.NoMatch(n)) => assert_eq(n, "localhost"),
+        _ => panic("expected NoMatch for single-label host"),
+    }
+    match empty.resolve(Maybe.Some(&multi_label)) {
+        Result.Err(SniResolveError.NoMatch(n)) => assert_eq(n, "a.b.c.example.com"),
+        _ => panic("expected NoMatch for multi-label host"),
+    }
+    match empty.resolve(Maybe.Some(&blank)) {
+        Result.Err(SniResolveError.NoMatch(n)) => assert_eq(n, ""),
+        _ => panic("expected NoMatch for empty hostname"),
+    }
+
+    // Custom ServerNameResolver protocol implementation.
+    let custom = StrictRejectResolver();
+    assert(custom.resolve(Maybe.None) is Result.Err(SniResolveError.NoSniProvided));
+    match custom.resolve(Maybe.Some(&multi_label)) {
+        Result.Err(SniResolveError.NoMatch(h)) => assert_eq(h, "a.b.c.example.com"),
+        _ => panic("expected NoMatch from custom resolver"),
     }
 }

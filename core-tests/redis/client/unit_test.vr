@@ -6,22 +6,58 @@ mount core.redis.client.{RedisConfig, RedisError, redis_config_default};
 
 @test
 fn test_redis_client_config_and_errors() {
-    let _cfg: RedisConfig = redis_config_default()
-        .with_address("127.0.0.1:6379")
-        .with_username("default")
-        .with_password("secret")
-        .with_db(2)
-        .with_pool_size(16);
+    let def = redis_config_default();
+    assert_eq(*def.address(), "127.0.0.1:6379");
 
-    let e1 = RedisError.NotFound("session:1");
-    let e2 = RedisError.Network("connection refused");
-    let e3 = RedisError.Auth("NOAUTH");
-    let e4 = RedisError.TypeMismatch { expected: "integer", found: "bulk" };
-    let e5 = RedisError.RedirectLoop { hops: 6 };
+    let cfg: RedisConfig = def
+        .with_address("10.0.0.5:6380".to_text())
+        .with_username("default".to_text())
+        .with_password("secret".to_text())
+        .with_db(2)
+        .with_pool_size(32)
+        .with_command_timeout_ms(2500)
+        .with_connect_timeout_ms(1500)
+        .with_tls(true)
+        .with_cluster_mode(true)
+        .with_client_name("verum-worker".to_text());
+    assert_eq(*cfg.address(), "10.0.0.5:6380");
+
+    let cloned_cfg = cfg.clone();
+    assert_eq(*cloned_cfg.address(), "10.0.0.5:6380");
+}
+
+@test
+fn test_redis_error_all_variants_clone_and_formatting() {
+    let e1 = RedisError.NotFound("session:1".to_text());
+    let e2 = RedisError.Network("connection refused".to_text());
+    let e3 = RedisError.Auth("NOAUTH".to_text());
+    let e4 = RedisError.InvalidReply("unexpected CRLF".to_text());
+    let e5 = RedisError.TypeMismatch { expected: "integer".to_text(), found: "bulk".to_text() };
+    let e6 = RedisError.RedirectLoop { hops: 6 };
+    let e7 = RedisError.Backend("LOADING".to_text());
+
+    assert(e1.clone() is RedisError.NotFound(_));
+    assert(e2.clone() is RedisError.Network(_));
+    assert(e3.clone() is RedisError.Auth(_));
+    assert(e4.clone() is RedisError.InvalidReply(_));
+    match e5.clone() {
+        RedisError.TypeMismatch { expected, found } => {
+            assert_eq(expected, "integer");
+            assert_eq(found, "bulk");
+        },
+        _ => panic("expected TypeMismatch"),
+    }
+    match e6.clone() {
+        RedisError.RedirectLoop { hops } => assert_eq(hops, 6),
+        _ => panic("expected RedirectLoop"),
+    }
+    assert(e7.clone() is RedisError.Backend(_));
 
     assert(f"{e1}".contains("session:1"));
-    assert(!f"{e2}".is_empty());
-    assert(!f"{e3}".is_empty());
-    assert(!f"{e4}".is_empty());
-    assert(!f"{e5}".is_empty());
+    assert(f"{e2}".contains("connection refused"));
+    assert(f"{e3}".contains("NOAUTH"));
+    assert(f"{e4}".contains("unexpected CRLF"));
+    assert(f"{e5}".contains("integer"));
+    assert(f"{e6}".contains("6"));
+    assert(f"{e7}".contains("LOADING"));
 }

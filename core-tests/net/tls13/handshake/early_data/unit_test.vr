@@ -9,7 +9,7 @@
 mount core.prelude.*;
 mount core.net.tls13.cipher_suite.CipherSuite;
 mount core.net.tls13.handshake.early_data.{
-    EarlyDataBudget, early_secret_from_psk,
+    EarlyDataBudget, early_secret_from_psk, derive, to_traffic_keys,
 };
 
 @test
@@ -24,6 +24,49 @@ fn test_early_data_budget_and_psk_early_secret() {
     assert(!budget.exceeded());
 
     let psk: [Byte; 32] = [0x33_u8; 32];
-    let es = early_secret_from_psk(&CipherSuite.TlsAes128GcmSha256, &psk[..]);
+    let es = early_secret_from_psk(CipherSuite.TlsAes128GcmSha256, &psk[..]);
     assert(es.is_ok());
+}
+
+@test
+fn test_early_data_budget_truncation_exhaustion_and_zero_limit() {
+    let mut budget = EarlyDataBudget.new(500_u32);
+    assert_eq(budget.try_consume(300_u32), 300_u32);
+    assert_eq(budget.remaining(), 200_u32);
+
+    // Oversized request is truncated to exact remaining allowance.
+    assert_eq(budget.try_consume(900_u32), 200_u32);
+    assert_eq(budget.remaining(), 0_u32);
+    assert(!budget.exceeded());
+
+    // Further consumption after exhaustion grants 0.
+    assert_eq(budget.try_consume(1_u32), 0_u32);
+    assert_eq(budget.remaining(), 0_u32);
+
+    // Zero-budget configuration never grants early data.
+    let mut zero = EarlyDataBudget.new(0_u32);
+    assert_eq(zero.remaining(), 0_u32);
+    assert_eq(zero.try_consume(16_u32), 0_u32);
+    assert(!zero.exceeded());
+}
+
+@test
+fn test_early_data_derive_and_to_traffic_keys_across_suites() {
+    let psk256: [Byte; 32] = [0x5A_u8; 32];
+    let ch_hash256: [Byte; 32] = [0xA5_u8; 32];
+
+    let es128 = early_secret_from_psk(CipherSuite.TlsAes128GcmSha256, &psk256[..]).unwrap();
+    let ek128 = derive(&es128, CipherSuite.TlsAes128GcmSha256, &ch_hash256[..]).unwrap();
+    assert(to_traffic_keys(&ek128).is_ok());
+
+    let es_chacha = early_secret_from_psk(CipherSuite.TlsChaCha20Poly1305Sha256, &psk256[..]).unwrap();
+    let ek_chacha = derive(&es_chacha, CipherSuite.TlsChaCha20Poly1305Sha256, &ch_hash256[..]).unwrap();
+    assert(to_traffic_keys(&ek_chacha).is_ok());
+
+    // SHA-384 suite (48-byte PSK and 48-byte ClientHello transcript hash).
+    let psk384: [Byte; 48] = [0x77_u8; 48];
+    let ch_hash384: [Byte; 48] = [0x88_u8; 48];
+    let es256 = early_secret_from_psk(CipherSuite.TlsAes256GcmSha384, &psk384[..]).unwrap();
+    let ek256 = derive(&es256, CipherSuite.TlsAes256GcmSha384, &ch_hash384[..]).unwrap();
+    assert(to_traffic_keys(&ek256).is_ok());
 }
