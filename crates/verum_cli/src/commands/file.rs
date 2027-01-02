@@ -23,7 +23,7 @@ use verum_compiler::{
     options::{BuildProfile, CompilerOptions, OutputFormat, VerifyMode, VerifyStrategy},
     pipeline::CompilationPipeline,
     repl::Repl,
-    session::{ProjectLocation, ScriptProjectInputs, Session},
+    session::{JitReport, ProjectLocation, ScriptProjectInputs, Session},
 };
 #[cfg(feature = "embedded-verify")]
 use verum_compiler::verify_cmd::VerifyCommand;
@@ -1028,6 +1028,7 @@ fn run_script_interpreted(
     }
 
     let mut session = Session::new(options);
+    session.set_jit_reporting(observation.timings);
     // Both compilation and CBGR source locations use the snapshot that determined
     // the permissions and cache identity, including when running cached bytecode.
     let check_entry = project.requires_entry_check();
@@ -1048,10 +1049,10 @@ fn run_script_interpreted(
         if !quiet_script_banner || ui::is_verbose() {
             ui::status("Running", &format!("{} (cached VBC)", input.display()));
         }
-        let exit_code = execute_cached_vbc(
+        let (exit_code, jit) = execute_cached_vbc(
             session, args, module, project_file, observation.timings, runtime_report,
         )?;
-        clock.finish(RunRoute::CachedVbc)?;
+        finish_vm_observation(clock, RunRoute::CachedVbc, jit)?;
         mark("cached_return");
         drop(_source_snapshots);
         if let Some(code) = exit_code {
@@ -1068,16 +1069,8 @@ fn run_script_interpreted(
         let mut pipeline = CompilationPipeline::new(&mut session);
         pipeline.run_interpreter(args)
     };
-    let reported = runtime_report
-        .as_mut()
-        .map(|report| report.finish(&session))
-        .transpose();
-    if let Err(error) = &reported {
-        ui::warn(&format!("Runtime report: {error}"));
-    }
-    result.map_err(|e| CliError::interpreter_failure(&session, e))?;
-    reported?;
-    clock.finish(RunRoute::Interpreter)?;
+    let jit = finish_vm_result(&session, result, runtime_report.as_mut())?;
+    finish_vm_observation(clock, RunRoute::Interpreter, jit)?;
     mark("compiled_return");
 
     if observation.timings {
@@ -1162,6 +1155,49 @@ pub(super) fn validated_cached_image(
     }
 }
 
+/// Drain the two independent observations before an execution error can
+/// discard the session. Successful runs print after the existing route timer.
+pub(super) fn finish_vm_result(
+    session: &Session,
+    result: Result<()>,
+    runtime_report: Option<&mut crate::runtime_diagnostics::ReportFile>,
+) -> Result<Option<JitReport>, CliError> {
+    let reported = runtime_report
+        .map(|report| report.finish(session))
+        .transpose();
+    if let Err(error) = &reported {
+        ui::warn(&format!("Runtime report: {error}"));
+    }
+    let jit = session.take_jit_report();
+    if result.is_err() || reported.is_err() {
+        print_jit_timing(jit);
+    }
+    result.map_err(|e| CliError::interpreter_failure(session, e))?;
+    reported?;
+    Ok(jit)
+}
+
+/// Keep the route timer ahead of serialization. A failed receipt write is a
+/// CLI error and must not discard or reclassify the completed VM observation.
+pub(super) fn finish_vm_observation(
+    clock: crate::tier::RunClock<'_>,
+    route: RunRoute,
+    jit: Option<JitReport>,
+) -> Result<(), CliError> {
+    let receipt = clock.finish(route);
+    print_jit_timing(jit);
+    receipt
+}
+
+fn print_jit_timing(snapshot: Option<JitReport>) {
+    use std::io::Write;
+    if let Some(report) = snapshot
+        && let Ok(json) = serde_json::to_string(&report)
+    {
+        let _ = writeln!(std::io::stderr().lock(), "  Baseline JIT {json}");
+    }
+}
+
 pub(super) fn execute_cached_vbc(
     mut session: Session,
     args: List<Text>,
@@ -1169,26 +1205,18 @@ pub(super) fn execute_cached_vbc(
     project_file: Option<verum_ast::FileId>,
     timings: bool,
     mut runtime_report: Option<crate::runtime_diagnostics::ReportFile>,
-) -> Result<Option<i32>, CliError> {
+) -> Result<(Option<i32>, Option<JitReport>), CliError> {
     // Deserialization already resolves external bands. Recreate the
     // remaining derived dispatch tables only after validation (T0737).
     verum_compiler::compilation_metrics::invocation::mark("dispatch_begin");
     image.prepare_dispatch();
     verum_compiler::compilation_metrics::invocation::mark("dispatch_ready");
     let result = session.run_compiled_vbc(image, args, project_file);
-    let reported = runtime_report
-        .as_mut()
-        .map(|report| report.finish(&session))
-        .transpose();
-    if let Err(error) = &reported {
-        ui::warn(&format!("Runtime report: {error}"));
-    }
-    result.map_err(|e| CliError::interpreter_failure(&session, e))?;
-    reported?;
+    let jit = finish_vm_result(&session, result, runtime_report.as_mut())?;
     if timings {
         print_phase_timings(&session);
     }
-    Ok(session.take_exit_code())
+    Ok((session.take_exit_code(), jit))
 }
 
 /// Resolve a script's frontmatter dependencies into a populated

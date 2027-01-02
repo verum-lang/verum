@@ -98,7 +98,8 @@ pub fn execute(
     match compilation_tier {
         CompilationTier::Interpreter => {
             run_vbc_interpreted(
-                &manifest_dir, &manifest_path, &manifest, &manifest_source, selected, &args, clock,
+                &manifest_dir, &manifest_path, &manifest, &manifest_source, selected, &args,
+                clock, observation.timings,
             )
         }
         CompilationTier::Aot => {
@@ -154,6 +155,7 @@ fn run_vbc_interpreted(
     selected: verum_compiler::options::BuildProfile,
     args: &[Text],
     clock: RunClock<'_>,
+    timings: bool,
 ) -> Result<()> {
     use verum_compiler::options::{CompilerOptions, VerifyMode};
     use verum_compiler::pipeline::CompilationPipeline;
@@ -195,6 +197,7 @@ fn run_vbc_interpreted(
     };
     manifest.apply_profile(selected, &mut options);
     let mut session = Session::new(options);
+    session.set_jit_reporting(timings);
     let installed_sources =
         crate::registry::installed::register(&mut session, manifest_dir, manifest)?;
 
@@ -211,17 +214,16 @@ fn run_vbc_interpreted(
     let cached = cache.as_ref().map(|cache| cache.load(&mut session)).transpose()?.flatten();
     let exit = if let Some((file, module)) = cached {
         // Never retry after admission to the VM. User code may have run.
-        let exit = super::file::execute_cached_vbc(
+        let (exit, jit) = super::file::execute_cached_vbc(
             session, args_list, module, Some(file), false, None,
         )?;
-        clock.finish(RunRoute::ProjectCachedVbc)?;
+        super::file::finish_vm_observation(clock, RunRoute::ProjectCachedVbc, jit)?;
         exit
     } else {
         crate::error::ensure_runtime_prepared()?;
-        CompilationPipeline::new_interpreter(&mut session)
-            .run_interpreter(args_list)
-            .map_err(|error| CliError::interpreter_failure(&session, error))?;
-        clock.finish(RunRoute::ProjectInterpreter)?;
+        let result = CompilationPipeline::new_interpreter(&mut session).run_interpreter(args_list);
+        let jit = super::file::finish_vm_result(&session, result, None)?;
+        super::file::finish_vm_observation(clock, RunRoute::ProjectInterpreter, jit)?;
         if let Some(cache) = cache {
             cache.publish(&session);
         }
