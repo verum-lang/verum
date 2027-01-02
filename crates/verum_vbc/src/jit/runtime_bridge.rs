@@ -29,7 +29,7 @@ use super::{InterpreterError, InterpreterState, JitArrayView};
 use super::verify::{ScalarSlotKind, VerifiedArrayViewParam};
 use crate::instruction::{Opcode, Reg};
 use crate::interpreter::dispatch_table::handlers::{
-    cbgr, exceptions, jit_views, list_storage, map_probe, method_dispatch, text_storage,
+    cbgr, exceptions, jit_views, list_storage, map_probe, text_storage,
 };
 use crate::module::{ConstId, FunctionId};
 use crate::types::TypeId;
@@ -1215,103 +1215,55 @@ pub(crate) unsafe extern "C" fn jit_rt_direct_method(
     let spec = unsafe { *ctx.direct_methods.add(spec_idx_raw as usize) };
     state.call_stack.set_pc(spec.call_pc);
     match spec.kind {
-        map_probe::DirectMethodKind::MapGet { map_tid, maybe_tid } => {
-            let map_val = Value::from_bits(arg0_raw as u64);
-            let key_val = Value::from_bits(arg1_raw as u64);
-            match map_probe::try_direct_map_get_text_scalar(state, map_val, key_val, map_tid) {
-                Ok(None) => {
+        map_probe::DirectMethodKind::MapGet { map_tid, maybe_tid }
+        | map_probe::DirectMethodKind::MapInsert { map_tid, maybe_tid } => {
+            use map_probe::{DirectMethodKind, MapAccess, try_direct_map_text_scalar};
+            let (map, key, access) = if matches!(spec.kind, DirectMethodKind::MapInsert { .. }) {
+                if ctx.regs_ptr.is_null() || usize::from(spec.recv_reg) >= ctx.regs_len {
                     ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
-                    BRIDGE_DEOPT_AT_PC
+                    return BRIDGE_DEOPT_AT_PC;
                 }
-                Ok(Some((found, key_freed))) => {
-                    if key_freed {
-                        cbgr::retire_register(&mut state.registers, ctx.reg_base, Reg(spec.arg0_reg));
-                        if !ctx.regs_ptr.is_null() && usize::from(spec.arg0_reg) < ctx.regs_len {
-                            // SAFETY: `spec.arg0_reg < ctx.regs_len` inside live native register window.
-                            unsafe {
-                                *ctx.regs_ptr.add(usize::from(spec.arg0_reg)) =
-                                    Value::unit().to_bits() as i64;
-                            }
-                        }
-                        ctx.text_cache[0] = CachedTextSlice::default();
-                    }
-                    let allocated = match found {
-                        Some(v) => method_dispatch::alloc_variant_with_payload(
-                            state,
-                            maybe_tid,
-                            verum_common::well_known_types::maybe_success_tag(),
-                            v,
-                        ),
-                        None => method_dispatch::alloc_unit_variant(
-                            state,
-                            maybe_tid,
-                            verum_common::well_known_types::maybe_none_tag(),
-                        ),
-                    };
-                    match allocated {
-                        Ok(result) => {
-                            ctx.out_value = result.to_bits() as i64;
-                            ctx.stats.runtime_calls = ctx.stats.runtime_calls.saturating_add(1);
-                            ctx.stats.native_continuations =
-                                ctx.stats.native_continuations.saturating_add(1);
-                            BRIDGE_OK
-                        }
-                        Err(err) => bridge_err(ctx, spec.call_pc, Opcode::CallM, err),
-                    }
-                }
-                Err(err) => bridge_err(ctx, spec.call_pc, Opcode::CallM, err),
-            }
-        }
-        map_probe::DirectMethodKind::MapInsert { map_tid, maybe_tid } => {
-            if ctx.regs_ptr.is_null() || usize::from(spec.recv_reg) >= ctx.regs_len {
-                ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
-                return BRIDGE_DEOPT_AT_PC;
-            }
-            let Some(new_val) = box_small_scalar(arg1_raw, spec.val_kind) else {
-                ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
-                return BRIDGE_DEOPT_AT_PC;
+                let Some(value) = box_small_scalar(arg1_raw, spec.val_kind) else {
+                    ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
+                    return BRIDGE_DEOPT_AT_PC;
+                };
+                // SAFETY: the live register window covers the owner of the mutable receiver.
+                let bits = unsafe { *ctx.regs_ptr.add(usize::from(spec.recv_reg)) };
+                (bits, arg0_raw, MapAccess::Replace(value))
+            } else {
+                (arg0_raw, arg1_raw, MapAccess::Get)
             };
-            // SAFETY: `spec.recv_reg < ctx.regs_len` inside live native register window.
-            let map_bits = unsafe { *ctx.regs_ptr.add(usize::from(spec.recv_reg)) } as u64;
-            let map_val = Value::from_bits(map_bits);
-            let key_val = Value::from_bits(arg0_raw as u64);
-            match map_probe::try_direct_map_insert_text_scalar_hit(
-                state, map_val, key_val, new_val, map_tid,
-            ) {
+            let result = try_direct_map_text_scalar(
+                state,
+                Value::from_bits(map as u64),
+                Value::from_bits(key as u64),
+                map_tid,
+                maybe_tid,
+                access,
+            );
+            let done = match result {
+                Ok(Some(done)) => done,
                 Ok(None) => {
                     ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
-                    BRIDGE_DEOPT_AT_PC
+                    return BRIDGE_DEOPT_AT_PC;
                 }
-                Ok(Some((old_val, key_freed))) => {
-                    if key_freed {
-                        cbgr::retire_register(&mut state.registers, ctx.reg_base, Reg(spec.arg0_reg));
-                        if usize::from(spec.arg0_reg) < ctx.regs_len {
-                            // SAFETY: `spec.arg0_reg < ctx.regs_len` inside live native register window.
-                            unsafe {
-                                *ctx.regs_ptr.add(usize::from(spec.arg0_reg)) =
-                                    Value::unit().to_bits() as i64;
-                            }
-                        }
-                        ctx.text_cache[0] = CachedTextSlice::default();
-                    }
-                    match method_dispatch::alloc_variant_with_payload(
-                        state,
-                        maybe_tid,
-                        verum_common::well_known_types::maybe_success_tag(),
-                        old_val,
-                    ) {
-                        Ok(result) => {
-                            ctx.out_value = result.to_bits() as i64;
-                            ctx.stats.runtime_calls = ctx.stats.runtime_calls.saturating_add(1);
-                            ctx.stats.native_continuations =
-                                ctx.stats.native_continuations.saturating_add(1);
-                            BRIDGE_OK
-                        }
-                        Err(err) => bridge_err(ctx, spec.call_pc, Opcode::CallM, err),
+                Err(err) => return bridge_err(ctx, spec.call_pc, Opcode::CallM, err),
+            };
+            if done.key_freed {
+                cbgr::retire_register(&mut state.registers, ctx.reg_base, Reg(spec.arg0_reg));
+                if !ctx.regs_ptr.is_null() && usize::from(spec.arg0_reg) < ctx.regs_len {
+                    // SAFETY: the live register window covers the key.
+                    unsafe {
+                        *ctx.regs_ptr.add(usize::from(spec.arg0_reg)) =
+                            Value::unit().to_bits() as i64;
                     }
                 }
-                Err(err) => bridge_err(ctx, spec.call_pc, Opcode::CallM, err),
+                ctx.text_cache[0] = CachedTextSlice::default();
             }
+            ctx.out_value = done.result.to_bits() as i64;
+            ctx.stats.runtime_calls = ctx.stats.runtime_calls.saturating_add(1);
+            ctx.stats.native_continuations = ctx.stats.native_continuations.saturating_add(1);
+            BRIDGE_OK
         }
         map_probe::DirectMethodKind::MaybeUnwrapOr { maybe_tid }
         | map_probe::DirectMethodKind::MaybeUnwrap { maybe_tid } => {

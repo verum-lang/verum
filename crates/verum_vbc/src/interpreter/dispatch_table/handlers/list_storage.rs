@@ -993,7 +993,7 @@ pub(super) fn try_fast_drop_canonical_list_root(
         super::ffi_extended::cbgr_user_deallocate(state, backing_addr as i64);
     }
     for ts in staged {
-        ts.destroy_validated(state)?;
+        ts.destroy_validated(state);
     }
     // SAFETY: all elements and backing have been detached and released.
     unsafe { state.heap.free(owner_obj) };

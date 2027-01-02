@@ -308,3 +308,186 @@ fn an_interrupted_payload_writer_never_exposes_a_partial_slot() {
         unsafe { heap.free(next) };
     }
 }
+
+#[test]
+fn direct_map_result_allocation_precedes_key_retirement_and_replacement() {
+    use crate::instruction::{Opcode, Reg};
+    use crate::interpreter::InterpreterState;
+    use crate::interpreter::dispatch_table::handlers::map_probe::{
+        DirectMethodKind, consume_scalar_maybe,
+    };
+    use crate::jit::runtime_bridge::{
+        BRIDGE_DEOPT_AT_PC, BRIDGE_ERROR, BRIDGE_OK, DirectMethodEntry, JitRuntimeContext,
+        jit_rt_direct_method,
+    };
+    use crate::jit::verify::ScalarSlotKind;
+    use crate::value::Capabilities;
+    use crate::{FunctionId, VbcModule};
+    use std::sync::Arc;
+
+    for (insert, hit) in [(false, true), (false, false), (true, true), (true, false)] {
+        let mut module = VbcModule::new("map.bridge".into());
+        module.header.version_minor = crate::format::MAP_DIRECT_OPS_VERSION;
+        let mut state = InterpreterState::new(Arc::new(module));
+        state.config.max_instructions = 0;
+        state.canonical_map_layout = Some((TypeId::MAP, true));
+        state
+            .call_stack
+            .push_frame(FunctionId(0), 2, 0, Reg(0))
+            .unwrap();
+        state.registers.push_frame(2);
+        let initial = state.heap.allocated();
+        let stored = state.heap.alloc_text(b"").unwrap();
+        let query = state.heap.alloc_text(if hit { b"" } else { b"x" }).unwrap();
+        let key = Value::from_ptr(query.as_ptr());
+        let slots = state
+            .heap
+            .alloc(TypeId::U8, size_of::<[Value; 4]>())
+            .unwrap();
+        let owner = state
+            .heap
+            .alloc(TypeId::MAP, size_of::<[Value; 4]>())
+            .unwrap();
+        let map = Value::from_ptr(owner.as_ptr());
+        // Empty Text hashes to zero and Map reserves hash 1 for this case.
+        let one = Value::from_i64(1);
+        let zero = Value::from_i64(0);
+        let old = [
+            Value::from_ptr(stored.as_ptr()),
+            Value::from_i64(17),
+            one,
+            zero,
+        ];
+        // SAFETY: both freshly allocated records contain four aligned words.
+        unsafe {
+            slots.data_ptr().cast::<[Value; 4]>().write(old);
+            owner.data_ptr().cast::<[Value; 4]>().write([
+                one,
+                one,
+                Value::from_ptr(slots.data_ptr()),
+                zero,
+            ]);
+        }
+        let loan = state
+            .heap
+            .project_object_field(
+                slots.as_ptr().addr(),
+                size_of::<Value>(),
+                Capabilities::READ_ONLY,
+            )
+            .unwrap();
+        state.heap.thin_ref(loan).unwrap();
+        state.set_reg(Reg(0), map);
+        state.set_reg(Reg(1), key);
+        let generation = state.registers.get_generation(1);
+        let mut regs = [map.to_bits() as i64, key.to_bits() as i64];
+        let methods = [DirectMethodEntry {
+            kind: if insert {
+                DirectMethodKind::MapInsert {
+                    map_tid: TypeId::MAP,
+                    maybe_tid: TypeId::MAYBE,
+                }
+            } else {
+                DirectMethodKind::MapGet {
+                    map_tid: TypeId::MAP,
+                    maybe_tid: TypeId::MAYBE,
+                }
+            },
+            val_kind: ScalarSlotKind::Int,
+            recv_reg: 0,
+            arg0_reg: 1,
+            resume_pc: 3,
+            call_pc: 17,
+            step_count: if insert { 3 } else { 2 },
+        }];
+        let (a, b) = if insert {
+            (regs[1], 23)
+        } else {
+            (regs[0], regs[1])
+        };
+        let count = state.heap.object_count();
+        for deny in [true, false] {
+            let mut ctx = JitRuntimeContext::new(
+                &mut state,
+                0,
+                &[],
+                &methods,
+                &mut [],
+                &[],
+                0,
+                0,
+                false,
+                None,
+            );
+            ctx.regs_ptr = regs.as_mut_ptr();
+            ctx.regs_len = regs.len();
+            ctx.out_value = -42;
+            let bytes = state.heap.allocated();
+            if deny {
+                // Exercise checked_add without reserving memory or exhausting the host.
+                state.heap.allocated = usize::MAX;
+            }
+            // SAFETY: the frame, method table and both register windows remain live.
+            let status = unsafe { jit_rt_direct_method(&mut ctx, 0, a, b) };
+            if deny {
+                state.heap.allocated = bytes;
+            }
+            let miss = insert && !hit;
+            let committed = !deny && !miss;
+            assert_eq!(state.heap.thin_ref(loan).is_ok(), !(committed && insert));
+            let mut expected = old;
+            if committed && insert {
+                expected[1] = Value::from_i64(23);
+            }
+            // SAFETY: the table is still owned and no direct call can resize it.
+            let actual = unsafe { slots.data_ptr().cast::<[Value; 4]>().read() };
+            assert_eq!(actual.map(|v| v.to_bits()), expected.map(|v| v.to_bits()));
+            assert_eq!(state.get_reg(Reg(0)).to_bits(), map.to_bits());
+            assert!(state.heap.contains(stored.as_ptr()));
+            if !committed {
+                assert_eq!(ctx.out_value, -42);
+                assert_eq!(state.heap.object_count(), count);
+                assert!(state.heap.contains(query.as_ptr()));
+                assert_eq!(state.get_reg(Reg(1)).to_bits(), key.to_bits());
+                assert_eq!(state.registers.get_generation(1), generation);
+                assert_eq!(regs[1] as u64, key.to_bits());
+                if miss {
+                    assert_eq!(status, BRIDGE_DEOPT_AT_PC);
+                    assert!(ctx.pending_error.is_none());
+                } else {
+                    assert_eq!(status, BRIDGE_ERROR);
+                    assert_eq!(ctx.pending_error_pc, methods[0].call_pc);
+                    assert_eq!(ctx.pending_error_opcode, Opcode::CallM as u8);
+                    assert!(matches!(
+                        ctx.pending_error,
+                        Some(InterpreterError::OutOfMemory { .. })
+                    ));
+                }
+            } else {
+                assert_eq!(status, BRIDGE_OK);
+                assert!(ctx.pending_error.is_none());
+                assert!(state.get_reg(Reg(1)).is_unit());
+                assert_ne!(state.registers.get_generation(1), generation);
+                assert_eq!(regs[1] as u64, Value::unit().to_bits());
+                let result = Value::from_bits(ctx.out_value as u64);
+                assert_eq!(
+                    consume_scalar_maybe(&mut state, result, Some(-1), TypeId::MAYBE, |v| v
+                        .try_as_i64()),
+                    Some(if hit { 17 } else { -1 })
+                );
+                assert!(!state.heap.contains(query.as_ptr()));
+            }
+        }
+        // SAFETY: only a declined insert leaves the query owned by the caller.
+        // The map, its backing and its original key are still exclusively held.
+        unsafe {
+            if insert && !hit {
+                state.heap.free(query);
+            }
+            state.heap.free(owner);
+            state.heap.free(slots);
+            state.heap.free(stored);
+        }
+        assert_eq!(state.heap.allocated(), initial);
+    }
+}

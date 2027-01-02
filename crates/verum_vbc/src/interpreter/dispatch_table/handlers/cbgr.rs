@@ -1748,7 +1748,7 @@ pub(crate) fn drop_typed_text(
     let storage = super::text_storage::TextStorage::checked(state, value)?;
     storage.validate_release(state)?;
     retire_typed_slot(state, src);
-    storage.destroy_validated(state)?;
+    storage.destroy_validated(state);
     if state.current_exception.is_some() {
         let original = state.current_exception.take();
         super::exceptions::discard_unread_panic(state)?;

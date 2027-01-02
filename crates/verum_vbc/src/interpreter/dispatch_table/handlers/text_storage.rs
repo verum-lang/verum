@@ -1027,7 +1027,7 @@ pub(super) fn try_join_text_list(
 
     // Consume owned `separator: Text` argument identically to `List.join`.
     if let Some(storage) = sep_owned_storage {
-        storage.destroy_validated(state)?;
+        storage.destroy_validated(state);
     }
     Ok(Some(result))
 }
@@ -1359,16 +1359,17 @@ impl TextStorage {
 
     pub fn destroy(self, state: &mut InterpreterState) -> InterpreterResult<()> {
         self.validate_release(state)?;
-        self.destroy_validated(state)
+        self.destroy_validated(state);
+        Ok(())
     }
 
     /// Release a Text whose `validate_release` check just succeeded with no
     /// intervening guest code. Preserves `MODULE_LITERAL` immutability and
     /// owned CBGR buffer deallocation.
-    pub fn destroy_validated(self, state: &mut InterpreterState) -> InterpreterResult<()> {
+    pub fn destroy_validated(self, state: &mut InterpreterState) {
         let flags = self.object.header().flags;
         if flags.contains(heap::ObjectFlags::MODULE_LITERAL) {
-            return Ok(());
+            return;
         }
         if flags.contains(heap::ObjectFlags::TEXT_OWNED_BUFFER) && !self.data.is_null() {
             super::ffi_extended::cbgr_user_deallocate(state, self.data as i64);
@@ -1377,6 +1378,5 @@ impl TextStorage {
         // any separate owned buffer. `Heap::free` revokes projections and
         // allocation membership immediately.
         unsafe { state.heap.free(self.object); }
-        Ok(())
     }
 }

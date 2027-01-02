@@ -962,154 +962,108 @@ fn probe_canonical_text_slot(
     .text(query_val, query_bytes)
 }
 
-/// Checked synchronous lookup for `core.collections.map.Map.get<Text, Scalar>`.
-///
-/// Returns:
-/// - `Ok(None)`: declined (metered/traced/non-canonical/aliased key) — caller
-///   executes the ordinary VBC body with zero state mutated.
-/// - `Ok(Some((found, key_freed)))`: completed lookup (`Some(val)` or `None`),
-///   with owned heap `key_val` released identically to `Map.get`'s `DropTyped(key)`.
-pub(crate) fn try_direct_map_get_text_scalar(
+/// Direct replacement only covers an existing key. Growth and insertion
+/// into a vacant slot require the declaration's ordinary body.
+#[derive(Clone, Copy)]
+pub(crate) enum MapAccess {
+    Get,
+    Replace(Value),
+}
+
+pub(crate) struct MapOutcome {
+    pub result: Value,
+    pub key_freed: bool,
+}
+
+/// The interpreter and the native bridge share this commit boundary.
+/// A decline leaves all operands live for the ordinary call. Reserve the
+/// result before invalidating any loan, writing a slot or consuming a key.
+pub(crate) fn try_direct_map_text_scalar(
     state: &mut InterpreterState,
     map_val: Value,
     key_val: Value,
     map_tid: TypeId,
-) -> InterpreterResult<Option<(Option<Value>, bool)>> {
+    maybe_tid: TypeId,
+    access: MapAccess,
+) -> InterpreterResult<Option<MapOutcome>> {
     if !pre_check_direct_map_state(state) {
         return Ok(None);
     }
-    let Some((cap, entries_val)) = read_canonical_map_header(state, map_val, map_tid) else {
+    let (writable, operation) = match access {
+        MapAccess::Get => (false, "Map.get"),
+        MapAccess::Replace(v) if v.is_cbgr_regref() => return Ok(None),
+        MapAccess::Replace(_) => (true, "Map.insert"),
+    };
+    let Some((cap, entries)) = read_canonical_map_header(state, map_val, map_tid) else {
         return Ok(None);
     };
-    let Some((key_view, key_owned)) = validate_owned_text_key(state, key_val)? else {
+    if writable && cap == 0 {
         return Ok(None);
-    };
-    if cap == 0 {
-        let key_freed = if let Some(storage) = key_owned {
-            storage.destroy_validated(state)?;
-            true
-        } else {
-            false
-        };
-        return Ok(Some((None, key_freed)));
     }
-    let Some(total_bytes) = cap
-        .checked_mul(CANONICAL_SLOT_SIZE)
-        .filter(|&n| n <= verum_common::layout::MAX_ALLOCATION_SIZE as usize)
-    else {
+    let Some((view, key_owned)) = validate_owned_text_key(state, key_val)? else {
         return Ok(None);
     };
-    let (entries_ptr, _) = validate_map_entries(state, entries_val, total_bytes, false, "Map.get")?;
-    let query_bytes = key_view.as_slice();
-    let raw_hash = super::method_dispatch::fxhash_bytes(0, query_bytes) & i64::MAX;
-    let target_hash = if raw_hash == 0 { 1 } else { raw_hash };
-    let found = probe_canonical_text_slot(
-        state,
-        entries_ptr,
-        cap,
-        target_hash,
-        key_val,
-        query_bytes,
-        "Map.get",
-    )?;
-    if let Some((idx, slot_key)) = found {
-        if key_owned.is_some() && slot_key.to_bits() == key_val.to_bits() {
-            // Guard against a forged aliased owned key matching the map's own slot.
+    let hit = if cap == 0 {
+        None
+    } else {
+        let Some(size) = cap
+            .checked_mul(CANONICAL_SLOT_SIZE)
+            .filter(|&n| n <= verum_common::layout::MAX_ALLOCATION_SIZE as usize)
+        else {
             return Ok(None);
+        };
+        let (table, owner) = validate_map_entries(state, entries, size, writable, operation)?;
+        let bytes = view.as_slice();
+        let hash = (super::method_dispatch::fxhash_bytes(0, bytes) & i64::MAX).max(1);
+        match probe_canonical_text_slot(state, table, cap, hash, key_val, bytes, operation)? {
+            Some((_, stored)) if key_owned.is_some() && stored.to_bits() == key_val.to_bits() => {
+                return Ok(None);
+            }
+            Some((idx, _)) => {
+                // SAFETY: the full aligned table is live and idx is below cap.
+                let slot = unsafe {
+                    table
+                        .add(idx * CANONICAL_SLOT_SIZE + CANONICAL_SLOT_VALUE_OFF)
+                        .cast::<Value>()
+                };
+                Some((slot, owner))
+            }
+            None => None,
         }
-        // SAFETY: `idx < cap` and `entries_ptr` covers the validated table.
-        let value = unsafe {
-            entries_ptr
-                .add(idx * CANONICAL_SLOT_SIZE + CANONICAL_SLOT_VALUE_OFF)
-                .cast::<Value>()
-                .read()
-        };
-        let key_freed = if let Some(storage) = key_owned {
-            storage.destroy_validated(state)?;
-            true
-        } else {
-            false
-        };
-        return Ok(Some((Some(value), key_freed)));
-    }
-    let key_freed = if let Some(storage) = key_owned {
-        storage.destroy_validated(state)?;
-        true
-    } else {
-        false
     };
-    Ok(Some((None, key_freed)))
-}
 
-/// Checked synchronous existing-key replacement for `core.collections.map.Map.insert<Text, Scalar>`.
-///
-/// Handles the common existing-key update path in place without pushing a VBC
-/// frame; declines (`Ok(None)`, zero mutations) on empty map, key miss,
-/// aliasing, or metered/traced execution so canonical `Map.insert` performs
-/// capacity growth and vacant insertion.
-pub(crate) fn try_direct_map_insert_text_scalar_hit(
-    state: &mut InterpreterState,
-    map_val: Value,
-    key_val: Value,
-    new_val: Value,
-    map_tid: TypeId,
-) -> InterpreterResult<Option<(Value, bool)>> {
-    if !pre_check_direct_map_state(state) || new_val.is_cbgr_regref() {
-        return Ok(None);
+    let result = match hit {
+        Some((slot, owner)) => {
+            // SAFETY: the validated slot points to one complete scalar.
+            let previous = unsafe { slot.read() };
+            let result = super::method_dispatch::alloc_variant_with_payload(
+                state,
+                maybe_tid,
+                verum_common::well_known_types::maybe_success_tag(),
+                previous,
+            )?;
+            if let MapAccess::Replace(value) = access {
+                if let Some(owner) = owner {
+                    state.heap.revoke_projections(owner);
+                }
+                // SAFETY: replacement required writable backing. Variant
+                // allocation cannot relocate live slots or execute guest code.
+                unsafe { slot.write(value) };
+            }
+            result
+        }
+        None if writable => return Ok(None),
+        None => super::method_dispatch::alloc_unit_variant(
+            state,
+            maybe_tid,
+            verum_common::well_known_types::maybe_none_tag(),
+        )?,
+    };
+    let key_freed = key_owned.is_some();
+    if let Some(storage) = key_owned {
+        storage.destroy_validated(state);
     }
-    let Some((cap, entries_val)) = read_canonical_map_header(state, map_val, map_tid) else {
-        return Ok(None);
-    };
-    if cap == 0 {
-        return Ok(None);
-    }
-    let Some((key_view, key_owned)) = validate_owned_text_key(state, key_val)? else {
-        return Ok(None);
-    };
-    let Some(total_bytes) = cap
-        .checked_mul(CANONICAL_SLOT_SIZE)
-        .filter(|&n| n <= verum_common::layout::MAX_ALLOCATION_SIZE as usize)
-    else {
-        return Ok(None);
-    };
-    let (entries_ptr, revoke_owner) =
-        validate_map_entries(state, entries_val, total_bytes, true, "Map.insert")?;
-    let query_bytes = key_view.as_slice();
-    let raw_hash = super::method_dispatch::fxhash_bytes(0, query_bytes) & i64::MAX;
-    let target_hash = if raw_hash == 0 { 1 } else { raw_hash };
-    let Some((idx, slot_key)) = probe_canonical_text_slot(
-        state,
-        entries_ptr,
-        cap,
-        target_hash,
-        key_val,
-        query_bytes,
-        "Map.insert",
-    )?
-    else {
-        // Key miss: decline cleanly before any mutation so `Map.insert` grows/inserts.
-        return Ok(None);
-    };
-    if key_owned.is_some() && slot_key.to_bits() == key_val.to_bits() {
-        return Ok(None);
-    }
-    if let Some(owner) = revoke_owner {
-        state.heap.revoke_projections(owner);
-    }
-    // SAFETY: `idx < cap` and `entries_ptr` was validated live and writable above.
-    let slot_ptr = unsafe {
-        entries_ptr
-            .add(idx * CANONICAL_SLOT_SIZE + CANONICAL_SLOT_VALUE_OFF)
-            .cast::<Value>()
-    };
-    let previous = unsafe { std::ptr::replace(slot_ptr, new_val) };
-    let key_freed = if let Some(storage) = key_owned {
-        storage.destroy_validated(state)?;
-        true
-    } else {
-        false
-    };
-    Ok(Some((previous, key_freed)))
+    Ok(Some(MapOutcome { result, key_freed }))
 }
 
 /// Project a scalar payload into the caller's representation before consuming

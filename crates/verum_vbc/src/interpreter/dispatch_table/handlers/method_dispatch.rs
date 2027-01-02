@@ -1293,9 +1293,13 @@ fn enter_method_frame(
                     }
                 }
             }
-            super::map_probe::DirectMethodKind::MapGet { map_tid, maybe_tid } => {
-                if shape == Receiver::Shared
-                    && args.count == 1
+            super::map_probe::DirectMethodKind::MapGet { map_tid, maybe_tid }
+            | super::map_probe::DirectMethodKind::MapInsert { map_tid, maybe_tid } => {
+                use super::map_probe::{DirectMethodKind, MapAccess, try_direct_map_text_scalar};
+                let replace = matches!(kind, DirectMethodKind::MapInsert { .. });
+                let (receiver_kind, argc) = if replace { (Receiver::Mutable, 2) } else { (Receiver::Shared, 1) };
+                if shape == receiver_kind
+                    && args.count == argc
                     && let Some([
                         crate::types::TypeRef::Concrete(TypeId::TEXT),
                         crate::types::TypeRef::Concrete(val_tid),
@@ -1304,69 +1308,20 @@ fn enter_method_frame(
                 {
                     let place = resolve_receiver_place(state, receiver)?;
                     let base = state.reg_base();
-                    let key_val = state.registers.get(base, args.start);
-                    if let Some((found, key_freed)) =
-                        super::map_probe::try_direct_map_get_text_scalar(
-                            state,
-                            place.value,
-                            key_val,
-                            map_tid,
-                        )?
-                    {
-                        if key_freed {
+                    let access = if replace {
+                        place.require_write()?;
+                        MapAccess::Replace(state.registers.get(base, Reg(args.start.0 + 1)))
+                    } else {
+                        MapAccess::Get
+                    };
+                    let key = state.registers.get(base, args.start);
+                    if let Some(done) = try_direct_map_text_scalar(
+                        state, place.value, key, map_tid, maybe_tid, access,
+                    )? {
+                        if done.key_freed {
                             super::cbgr::retire_register(&mut state.registers, base, args.start);
                         }
-                        let result = match found {
-                            Some(v) => alloc_variant_with_payload(
-                                state,
-                                maybe_tid,
-                                verum_common::well_known_types::maybe_success_tag(),
-                                v,
-                            )?,
-                            None => alloc_unit_variant(
-                                state,
-                                maybe_tid,
-                                verum_common::well_known_types::maybe_none_tag(),
-                            )?,
-                        };
-                        state.set_reg(dst, result);
-                        return Ok(DispatchResult::Continue);
-                    }
-                }
-            }
-            super::map_probe::DirectMethodKind::MapInsert { map_tid, maybe_tid } => {
-                if shape == Receiver::Mutable
-                    && args.count == 2
-                    && let Some([
-                        crate::types::TypeRef::Concrete(TypeId::TEXT),
-                        crate::types::TypeRef::Concrete(val_tid),
-                    ]) = witnesses.as_deref()
-                    && super::map_probe::is_scalar_value_type(*val_tid)
-                {
-                    let place = resolve_receiver_place(state, receiver)?;
-                    place.require_write()?;
-                    let base = state.reg_base();
-                    let key_val = state.registers.get(base, args.start);
-                    let new_val = state.registers.get(base, Reg(args.start.0 + 1));
-                    if let Some((old_val, key_freed)) =
-                        super::map_probe::try_direct_map_insert_text_scalar_hit(
-                            state,
-                            place.value,
-                            key_val,
-                            new_val,
-                            map_tid,
-                        )?
-                    {
-                        if key_freed {
-                            super::cbgr::retire_register(&mut state.registers, base, args.start);
-                        }
-                        let result = alloc_variant_with_payload(
-                            state,
-                            maybe_tid,
-                            verum_common::well_known_types::maybe_success_tag(),
-                            old_val,
-                        )?;
-                        state.set_reg(dst, result);
+                        state.set_reg(dst, done.result);
                         return Ok(DispatchResult::Continue);
                     }
                 }

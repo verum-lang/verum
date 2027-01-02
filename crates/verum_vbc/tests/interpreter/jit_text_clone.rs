@@ -1,5 +1,6 @@
 //! Direct runtime ABI, before enabling any new verifier or emitter path.
 use super::*;
+use crate::interpreter::dispatch_table::handlers::method_dispatch;
 use crate::{FunctionId, VbcModule, copy_plan::CopyFailure};
 use std::sync::Arc;
 
