@@ -8,6 +8,10 @@
 mount core.prelude.*;
 mount core.term.layout.rect.Rect;
 mount core.term.render.buffer.Buffer;
+mount core.term.style.color.Color;
+mount core.term.style.style.Style;
+mount core.term.widget.block.{Block, Borders};
+mount core.term.widget.paragraph.{Line, TextSpan};
 mount core.term.widget.protocol.Widget;
 mount core.term.widget.tabs.Tabs;
 
@@ -23,4 +27,48 @@ fn test_tabs_selection_divider_and_render() {
     assert(rows[0].contains("Overview"));
     assert(rows[0].contains("Logs"));
     assert(rows[0].contains("Metrics"));
+    assert(rows[0].contains(" | "));
+}
+
+@test
+fn test_tabs_from_lines_block_and_highlight_style() {
+    let base_st = Style.new().fg(Color.White);
+    let hi_st = Style.new().fg(Color.Yellow).bold();
+    let tabs = Tabs.from_lines(List.from([Line.raw("Home"), Line.raw("Settings")]))
+        .select(1)
+        .block(Block.new().borders(Borders.ALL))
+        .style(base_st)
+        .highlight_style(hi_st)
+        .divider_span(TextSpan.raw(" / "))
+        .padding(1, 1);
+
+    let mut buf = Buffer.new(30, 3);
+    tabs.render(Rect.new(0, 0, 30, 3), &mut buf);
+    let rows = buf.to_lines();
+    // Row 1 is inside the bordered Block.
+    assert(rows[1].contains("Home"));
+    assert(rows[1].contains("Settings"));
+    assert(rows[1].contains(" / "));
+    // First tab 'H' at (2, 1) uses base style; selected tab 'S' uses highlight_style.
+    assert_eq(buf.get(2, 1).grapheme(), "H");
+    assert_eq(buf.get(2, 1).style(), base_st);
+    assert_eq(buf.get(11, 1).grapheme(), "S");
+    assert_eq(buf.get(11, 1).style(), hi_st);
+}
+
+@test
+fn test_tabs_empty_narrow_and_zero_area_edges() {
+    let empty_tabs = Tabs.new(List.new());
+    let mut buf = Buffer.new(10, 1);
+    empty_tabs.render(Rect.new(0, 0, 10, 1), &mut buf);
+    assert_eq(buf.get(0, 0).grapheme(), " ");
+
+    // Narrow area truncates cleanly without panicking.
+    let wide_tabs = Tabs.new(List.from(["AlphaLongTab".to_text(), "BetaLongTab".to_text()]));
+    let mut narrow = Buffer.new(6, 1);
+    wide_tabs.render(Rect.new(0, 0, 6, 1), &mut narrow);
+    assert_eq(narrow.width(), 6);
+
+    // Zero-height area is a safe no-op.
+    wide_tabs.render(Rect.new(0, 0, 6, 0), &mut narrow);
 }

@@ -6,6 +6,7 @@
 // =============================================================================
 
 mount core.prelude.*;
+mount core.net.quic.connection_sm.aead.{seal, open};
 mount core.net.quic.crypto.initial.{derive_initial_secrets, derive_initial_keys};
 
 @test
@@ -24,4 +25,49 @@ fn test_quic_initial_secrets_and_packet_keys() {
     let raw_secret: [Byte; 32] = [0x42_u8; 32];
     let derived = derive_initial_keys(&raw_secret[..]);
     assert(derived.is_ok());
+}
+
+@test
+fn test_quic_initial_aead_roundtrip_and_direction_isolation() {
+    let dcid: [Byte; 8] = [
+        0x83_u8, 0x94_u8, 0xc8_u8, 0xf0_u8,
+        0x3e_u8, 0x51_u8, 0x57_u8, 0x08_u8,
+    ];
+    let secrets = derive_initial_secrets(&dcid[..]).unwrap();
+    let client_keys = secrets.client_packet_keys().unwrap();
+    let server_keys = secrets.server_packet_keys().unwrap();
+
+    let aad = b"quic-initial-header";
+    let payload = b"client-hello-crypto-frame";
+    let ct = seal(&client_keys, 2_u64, aad, payload).unwrap();
+    assert_eq(ct.len(), payload.len() + 16);
+
+    // Same direction + PN + AAD recovers exact plaintext.
+    let pt = open(&client_keys, 2_u64, aad, ct.as_slice()).unwrap();
+    assert_eq(pt.len(), payload.len());
+    assert_eq(pt[0], payload[0]);
+    assert_eq(pt[pt.len() - 1], payload[payload.len() - 1]);
+
+    // Direction isolation: server keys must NOT open client-sealed Initial packets.
+    assert(open(&server_keys, 2_u64, aad, ct.as_slice()).is_err());
+
+    // Wrong packet number or modified AAD fails authentication.
+    assert(open(&client_keys, 3_u64, aad, ct.as_slice()).is_err());
+    assert(open(&client_keys, 2_u64, b"tampered-header", ct.as_slice()).is_err());
+}
+
+@test
+fn test_quic_initial_distinct_dcids_and_short_secret_rejection() {
+    let dcid_a: [Byte; 8] = [1_u8, 2_u8, 3_u8, 4_u8, 5_u8, 6_u8, 7_u8, 8_u8];
+    let dcid_b: [Byte; 8] = [1_u8, 2_u8, 3_u8, 4_u8, 5_u8, 6_u8, 7_u8, 9_u8];
+    let keys_a = derive_initial_secrets(&dcid_a[..]).unwrap().client_packet_keys().unwrap();
+    let keys_b = derive_initial_secrets(&dcid_b[..]).unwrap().client_packet_keys().unwrap();
+
+    let ct = seal(&keys_a, 0_u64, b"hdr", b"data").unwrap();
+    assert(open(&keys_a, 0_u64, b"hdr", ct.as_slice()).is_ok());
+    assert(open(&keys_b, 0_u64, b"hdr", ct.as_slice()).is_err());
+
+    // Short (<32 bytes) role secret must be rejected by HKDF-Expand-Label.
+    let short_secret: [Byte; 8] = [0x11_u8; 8];
+    assert(derive_initial_keys(&short_secret[..]).is_err());
 }

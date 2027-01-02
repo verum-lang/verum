@@ -27,3 +27,49 @@ fn test_quic_retry_integrity_tag_and_tamper_rejection() {
     tampered[0] = tampered[0] ^ 0x01_u8;
     assert(!verify_retry_integrity_tag(&pseudo[..], &tampered));
 }
+
+@test
+fn test_quic_retry_rfc9001_appendix_a4_exact_vector() {
+    // RFC 9001 Appendix A.4 Retry Pseudo-Packet:
+    //   ODCID len (0x08) || ODCID (8394c8f03e515708)
+    //   || Retry packet without tag (ff000000010008f067a5502a4262b5746f6b656e)
+    let pseudo: [Byte; 29] = [
+        0x08_u8, 0x83_u8, 0x94_u8, 0xc8_u8, 0xf0_u8, 0x3e_u8, 0x51_u8, 0x57_u8, 0x08_u8,
+        0xff_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x01_u8, 0x00_u8, 0x08_u8, 0xf0_u8, 0x67_u8,
+        0xa5_u8, 0x50_u8, 0x2a_u8, 0x42_u8, 0x62_u8, 0xb5_u8, 0x74_u8, 0x6f_u8, 0x6b_u8,
+        0x65_u8, 0x6e_u8,
+    ];
+    let expected: [Byte; 16] = [
+        0x04_u8, 0xa2_u8, 0x65_u8, 0xba_u8, 0x2e_u8, 0xff_u8, 0x4d_u8, 0x82_u8,
+        0x90_u8, 0x58_u8, 0xfb_u8, 0x3f_u8, 0x0f_u8, 0x24_u8, 0x96_u8, 0xba_u8,
+    ];
+
+    let tag = compute_retry_integrity_tag(&pseudo[..]);
+    let mut i: Int = 0;
+    while i < 16 {
+        assert_eq(tag[i], expected[i]);
+        i = i + 1;
+    }
+    assert(verify_retry_integrity_tag(&pseudo[..], &expected));
+}
+
+@test
+fn test_quic_retry_rejects_modified_pseudo_and_handles_empty() {
+    let mut pseudo: [Byte; 10] = [
+        0x00_u8, 0xff_u8, 0x00_u8, 0x00_u8, 0x00_u8,
+        0x01_u8, 0x00_u8, 0x00_u8, 0x74_u8, 0x6f_u8,
+    ];
+    let tag = compute_retry_integrity_tag(&pseudo[..]);
+    assert(verify_retry_integrity_tag(&pseudo[..], &tag));
+
+    // Flipping a byte in the Retry pseudo-packet (AAD) must fail verification.
+    pseudo[9] = pseudo[9] ^ 0x80_u8;
+    assert(!verify_retry_integrity_tag(&pseudo[..], &tag));
+
+    // Empty pseudo-packet is deterministic and self-verifies.
+    let t1 = compute_retry_integrity_tag(&[]);
+    let t2 = compute_retry_integrity_tag(&[]);
+    assert(verify_retry_integrity_tag(&[], &t1));
+    assert_eq(t1[0], t2[0]);
+    assert_eq(t1[15], t2[15]);
+}

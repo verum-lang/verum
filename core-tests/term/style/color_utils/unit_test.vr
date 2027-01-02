@@ -23,3 +23,34 @@ fn test_color_utils_hex_rgb_gray_and_gradient() {
     let grad = hex_gradient("#000000".to_text(), "#ffffff".to_text(), 3);
     assert_eq(grad.len(), 3);
 }
+
+@test
+fn test_color_utils_hex_variants_fallback_and_gray_clamp() {
+    // Uppercase and bare (no leading '#') hex strings.
+    assert_eq(hex("00FF10".to_text()), Color.TrueColor(Rgb.new(0_u8, 255_u8, 16_u8)));
+    assert_eq(hex("#ABCDEF".to_text()), Color.TrueColor(Rgb.new(171_u8, 205_u8, 239_u8)));
+
+    // Malformed hex falls back to Color.White.
+    assert_eq(hex("not-a-color".to_text()), Color.White);
+    assert_eq(hex("".to_text()), Color.White);
+
+    // Gray clamps out-of-range brightness into [0, 255].
+    assert_eq(gray(-42), Color.TrueColor(Rgb.new(0_u8, 0_u8, 0_u8)));
+    assert_eq(gray(0), Color.TrueColor(Rgb.new(0_u8, 0_u8, 0_u8)));
+    assert_eq(gray(255), Color.TrueColor(Rgb.new(255_u8, 255_u8, 255_u8)));
+    assert_eq(gray(999), Color.TrueColor(Rgb.new(255_u8, 255_u8, 255_u8)));
+}
+
+@test
+fn test_color_utils_hex_gradient_endpoints_and_fallback() {
+    let grad = hex_gradient("#000000".to_text(), "#ffffff".to_text(), 5);
+    assert_eq(grad.len(), 5);
+    assert_eq(grad[0], Color.TrueColor(Rgb.new(0_u8, 0_u8, 0_u8)));
+    assert_eq(grad[4], Color.TrueColor(Rgb.new(255_u8, 255_u8, 255_u8)));
+
+    // Invalid hex falls back to white (255, 255, 255) on both ends.
+    let fallback = hex_gradient("bad".to_text(), "worse".to_text(), 2);
+    assert_eq(fallback.len(), 2);
+    assert_eq(fallback[0], Color.TrueColor(Rgb.new(255_u8, 255_u8, 255_u8)));
+    assert_eq(fallback[1], Color.TrueColor(Rgb.new(255_u8, 255_u8, 255_u8)));
+}

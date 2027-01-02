@@ -3,8 +3,13 @@
 // =============================================================================
 
 mount core.action.monads.state.{
-    state_unit, state_get, state_put, state_strength, state_run,
+    state_unit, state_get, state_put, state_modify,
+    state_strength, state_run, state_eval, state_exec,
 };
+
+fn inc_state(s: Int) -> Int { s + 1 }
+fn double_state(s: Int) -> Int { s * 2 }
+fn neg_state(s: Int) -> Int { 0 - s }
 
 @test
 fn test_action_state_unit_get_put_strength() {
@@ -23,4 +28,24 @@ fn test_action_state_unit_get_put_strength() {
     assert_eq(tag, "cur");
     assert_eq(cur, 77);
     assert_eq(s4, 77);
+}
+
+@test
+fn test_action_state_modify_eval_and_exec() {
+    assert_eq(state_exec(state_modify<Int>(inc_state), 41), 42);
+    assert_eq(state_exec(state_modify<Int>(double_state), 21), 42);
+    assert_eq(state_exec(state_modify<Int>(neg_state), 17), -17);
+
+    assert_eq(state_eval(state_unit<Int, Int>(99), 10), 99);
+    assert_eq(state_eval(state_get<Int>(), 55), 55);
+    assert_eq(state_exec(state_put<Int>(123), 0), 123);
+    assert_eq(state_exec(state_unit<Int, Text>("keep"), 77), 77);
+
+    // Strength preserves threaded state mutation from inner put/modify.
+    let ((label, _u), final_s) = state_run(
+        state_strength<Int, Text, ()>("mut", state_modify<Int>(double_state)),
+        15,
+    );
+    assert_eq(label, "mut");
+    assert_eq(final_s, 30);
 }

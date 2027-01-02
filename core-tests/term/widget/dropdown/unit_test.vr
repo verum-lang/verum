@@ -7,20 +7,90 @@
 // =============================================================================
 
 mount core.prelude.*;
+mount core.term.event.{KeyCode, KeyEvent};
+mount core.term.layout.rect.Rect;
+mount core.term.render.buffer.Buffer;
 mount core.term.widget.dropdown.{Dropdown, DropdownState};
+mount core.term.widget.protocol.StatefulWidget;
+
+fn label_text(item: &Text) -> Text { item.clone() }
 
 @test
 fn test_dropdown_state_and_builder() {
     let s0 = DropdownState.new();
+    assert(s0.selected_index().is_none());
     let s1 = DropdownState.with_selected(1);
-    let _ = (s0, s1);
+    assert_eq(s1.selected_index(), Maybe.Some(1));
 
     let dd = Dropdown.new(
         List.from(["alpha".to_text(), "beta".to_text()]),
-        |item: &Text| item.clone(),
+        label_text,
     )
         .placeholder("Choose...".to_text())
         .max_visible(5)
         .searchable(true);
     let _ = dd;
+}
+
+@test
+fn test_dropdown_keyboard_navigation_and_searchable_filter() {
+    let dd = Dropdown.new(
+        List.from(["alpha".to_text(), "beta".to_text(), "gamma".to_text()]),
+        label_text,
+    )
+        .max_visible(2)
+        .searchable(true);
+
+    let mut st = DropdownState.new();
+    // Closed: unrelated key is ignored; Enter opens dropdown.
+    assert(!st.handle_key(&dd, KeyEvent.press(KeyCode.Escape)));
+    assert(st.handle_key(&dd, KeyEvent.press(KeyCode.Enter)));
+
+    // Open: navigate Down, End, Home, Down -> index 1 ("beta"), confirm with Enter.
+    assert(st.handle_key(&dd, KeyEvent.press(KeyCode.End)));
+    assert(st.handle_key(&dd, KeyEvent.press(KeyCode.Home)));
+    assert(st.handle_key(&dd, KeyEvent.press(KeyCode.Down)));
+    assert(st.handle_key(&dd, KeyEvent.press(KeyCode.Enter)));
+    assert_eq(st.selected_index(), Maybe.Some(1));
+
+    // Reopen, filter with 'g' -> narrows to "gamma" (index 2), confirm with Enter.
+    assert(st.handle_key(&dd, KeyEvent.press(KeyCode.Down)));
+    assert(st.handle_key(&dd, KeyEvent.press(KeyCode.Char('g'))));
+    assert(st.handle_key(&dd, KeyEvent.press(KeyCode.Enter)));
+    assert_eq(st.selected_index(), Maybe.Some(2));
+
+    // Open and cancel with Escape keeps selection unchanged.
+    st.open_it();
+    assert(st.handle_key(&dd, KeyEvent.press(KeyCode.Home)));
+    assert(st.handle_key(&dd, KeyEvent.press(KeyCode.Escape)));
+    assert_eq(st.selected_index(), Maybe.Some(2));
+}
+
+@test
+fn test_dropdown_render_closed_placeholder_and_open_popup() {
+    let mut state = DropdownState.new();
+    let mut buf = Buffer.new(24, 6);
+
+    // Closed with no selection renders placeholder + down chevron.
+    let dd_closed = Dropdown.new(
+        List.from(["alpha".to_text(), "beta".to_text()]),
+        label_text,
+    ).placeholder("Pick one".to_text());
+    dd_closed.render(Rect.new(0, 0, 24, 6), &mut buf, &mut state);
+    let closed_lines = buf.to_lines();
+    assert(closed_lines[0].contains("Pick one"));
+    assert(closed_lines[0].contains("▾"));
+
+    // Open popup renders up chevron and item labels inside popup rows.
+    state.open_it();
+    let mut buf_open = Buffer.new(24, 6);
+    let dd_open = Dropdown.new(
+        List.from(["alpha".to_text(), "beta".to_text()]),
+        label_text,
+    ).placeholder("Pick one".to_text());
+    dd_open.render(Rect.new(0, 0, 24, 6), &mut buf_open, &mut state);
+    let open_text = buf_open.to_lines().join("\n");
+    assert(open_text.contains("▴"));
+    assert(open_text.contains("alpha"));
+    assert(open_text.contains("beta"));
 }
