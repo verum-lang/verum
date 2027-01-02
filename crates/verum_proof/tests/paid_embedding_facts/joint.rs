@@ -85,6 +85,93 @@ fn equal_mentions_cannot_be_spent_twice_or_swapped() {
 }
 
 #[test]
+fn reindexing_cannot_hide_lost_or_reordered_contacts_on_either_side() {
+    use super::{A, F, Image, L, Witness, anchor, count};
+
+    const WORDS: &[super::Count<'static>] = &[count("red", 2, 2), count("lid", 1, 1)];
+    const RED: &[Image] = &[
+        Image { left: s(0, 3), right: s(0, 3) },
+        Image { left: s(4, 7), right: s(4, 7) },
+    ];
+    const PIVOT: &[anchor::Binding] = &[anchor::Binding {
+        positions: [1, 1],
+        mask_ranks: [1, 1],
+        image: RED[1],
+    }];
+    let (mut prior, mut selection, mut ext, mut item) = fixture();
+    item.plan.left.text = "red red?";
+    item.plan.right.text = "red red lid?";
+    item.plan.relation = &[A, A, F, A, A, F];
+    item.plan_bytes = b"red red?\nred red lid?\n";
+    item.scope_bytes = b"0 1\n0 1 2\n";
+    ext.slot.ppin = blake3::hash(item.plan_bytes).into();
+    ext.slot.spin = blake3::hash(item.scope_bytes).into();
+    ext.slot.root = item.plan.pin().unwrap();
+    ext.slot.masks = [&[0, 1], &[0, 1, 2]];
+    for (side, scope) in item.scopes.iter_mut().enumerate() {
+        scope.mask = ext.slot.masks[side];
+        scope.counts = &WORDS[..=side];
+    }
+    ext.embedding = &[0, 1];
+    ext.projected = &[0, 1];
+    ext.pattern = &[L("red"), L("red")];
+    ext.expanded = &[L("red"), L("red"), L("lid")];
+    selection.slots = &[1];
+    selection.extension_pin = ext.pin().unwrap();
+    prior.anchor_pin = selection.pin().unwrap();
+    prior.sources[0].facts = "RED red.";
+    prior.sources[1].facts = "RED red lid.";
+    let pin = joint::pin(prior.pin().unwrap());
+    item.evidence.pin = ext.slot.root;
+    item.evidence.earliest = Witness::Full(RED);
+    item.evidence.latest = Witness::Full(RED);
+
+    // Both sides have identical row, query, and mention offsets for red.
+    let mut all = [ALL[0]; 9];
+    for (i, c) in all[..8].iter_mut().enumerate() {
+        let q = (i / 2) % 2;
+        *c = hit(i / 4, q, RED[q].left, 0, RED[i % 2].right);
+    }
+    all[8] = hit(1, 2, s(8, 11), 0, s(8, 11));
+    let check = |records: &[facts::Contact], picks: [usize; 5]| {
+        // Reindex by the complete tuple, preserving each selected physical contact.
+        let indices = picks.map(|old| records.iter().position(|c| *c == all[old]).unwrap());
+        let rows = [
+            Row { event: s(0, 7), indices: &indices[..2], ..LEFT },
+            Row { event: s(0, 11), indices: &indices[2..], ..RIGHT },
+        ];
+        let mut facts = proof(prior, records);
+        facts.anchor.bindings = PIVOT;
+        joint::verify(pin, prior, selection, ext, item, joint::Evidence {
+            pin, closed: true, facts, rows: &rows,
+        })
+    };
+    let picks = [0, 3, 4, 7, 8];
+    let got = check(&all, picks).unwrap();
+    assert_eq!(got.coverage, [Covered(1); 2]);
+    assert_eq!(got.facts.contacts, [4, 5]);
+    assert_eq!(got.facts.pivot_mentions, [2; 2]);
+    for i in 0..8 {
+        for j in i + 1..8 {
+            let mut changed = all;
+            changed.swap(i, j);
+            assert_eq!(check(&changed, picks), Err(Error::Facts(facts::Error::Mismatch(i))));
+        }
+    }
+    for i in [1, 2, 5, 6] {
+        let mut changed = all;
+        changed.copy_within(i + 1.., i);
+        assert_eq!(check(&changed[..8], picks), Err(Error::Facts(facts::Error::Mismatch(i))));
+    }
+    // An identical address on the other side cannot witness this row.
+    for i in 0..4 {
+        let mut wrong = picks;
+        wrong[i] ^= 4;
+        assert_eq!(check(&all, wrong), Err(Error::Address { index: i / 2, rank: i % 2 }));
+    }
+}
+
+#[test]
 fn equal_full_rows_have_separate_obligations() {
     let (mut prior, _, _, _) = fixture();
     prior.sources[1].facts = "B tags RED red lid. B tags RED red lid!";
