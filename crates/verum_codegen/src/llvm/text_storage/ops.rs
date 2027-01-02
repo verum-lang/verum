@@ -487,6 +487,10 @@ pub(in crate::llvm) fn define_trim<'ctx>(
         .get_nth_param(1)
         .or_internal("Text trim operand 1")?
         .into_int_value();
+    // Every path through the trim loops reuses the same three words, even at O0.
+    let start_slot = b.build_alloca(word, "trim_start").or_llvm_err()?;
+    let end_slot = b.build_alloca(word, "trim_end").or_llvm_err()?;
+    let scan_slot = b.build_alloca(word, "utf8_scan").or_llvm_err()?;
     let span = append::read(context, module, &b, text_val)?;
 
     let valid_mode = b
@@ -494,8 +498,6 @@ pub(in crate::llvm) fn define_trim<'ctx>(
         .or_llvm_err()?;
     require(context, &b, module, valid_mode, "trim_mode_accepted")?;
 
-    let start_slot = b.build_alloca(word, "trim_start").or_llvm_err()?;
-    let end_slot = b.build_alloca(word, "trim_end").or_llvm_err()?;
     b.build_store(start_slot, word.const_zero()).or_llvm_err()?;
     b.build_store(end_slot, span.len).or_llvm_err()?;
 
@@ -631,7 +633,6 @@ pub(in crate::llvm) fn define_trim<'ctx>(
 
     // Walk backward from `e_prev` to find UTF-8 lead byte.
     b.position_at_end(trail_utf8);
-    let scan_slot = b.build_alloca(word, "utf8_scan").or_llvm_err()?;
     b.build_store(scan_slot, e_prev).or_llvm_err()?;
     b.build_unconditional_branch(trail_back_hdr).or_llvm_err()?;
 
