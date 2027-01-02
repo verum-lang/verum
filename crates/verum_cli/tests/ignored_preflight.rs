@@ -25,7 +25,6 @@ fn explicitly_selected_bad_body_is_checked_and_never_contaminates_its_sibling() 
             command
                 .current_dir(app.path())
                 .args(["test", tier, "--test-threads", "1", "--format", "json"])
-                .env_remove("VERUM_TEST_INTERP_CHILD")
                 .env_remove("VERUM_TEST_NO_ISOLATE");
             if selected {
                 command.arg("--ignored");

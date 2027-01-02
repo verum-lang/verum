@@ -441,6 +441,8 @@ enum Commands {
     /// Run tests
     #[command(display_order = 103)]
     Test {
+        #[clap(flatten)]
+        child: commands::test::worker::Child,
  /// Substring match on test name (use `--exact` for equality).
         #[clap(long)]
         filter: Option<Text>,
@@ -449,8 +451,8 @@ enum Commands {
  /// Don't capture stdout/stderr of test binaries.
         #[clap(long)]
         nocapture: bool,
- /// Max parallel test workers (default: num CPUs when
- /// [test].parallel = true).
+ /// Upper bound on parallel test jobs. Suites sharing a state directory
+ /// share two slots. Use 1 to run serially.
         #[clap(long)]
         test_threads: Option<usize>,
  /// Enable code coverage instrumentation and report generation.
@@ -2917,7 +2919,7 @@ fn command_may_use_llvm(
     }
     match command {
         None => false,
-        Some(Commands::Test { .. }) if native_worker::native_test_child() => true,
+        Some(Commands::Test { child, .. }) if child.native() => true,
         Some(Commands::Build { .. })
         | Some(Commands::Test { interp: false, .. })
         | Some(Commands::Watch { .. })
@@ -3066,6 +3068,11 @@ fn main_inner() {
     // SAFETY: Setting environment variable at program startup before any threads are spawned
     unsafe {
         std::env::set_var("VERUM_VERBOSE", verbose_level.to_string());
+        if matches!(&cli.command, Some(Commands::Test { .. })) {
+            // Test dispatch owns parallelism. Bound global Rayon before
+            // archive admission, including single-test and direct file runs.
+            std::env::set_var("RAYON_NUM_THREADS", "1");
+        }
     }
 
     // A separate Studio admits the same SDK before opening its server.
@@ -3615,6 +3622,7 @@ fn run_command(
             }
         }
         Commands::Test {
+            child,
             filter,
             release,
             nocapture,
@@ -3648,7 +3656,7 @@ fn run_command(
                 exact,
                 skip,
             };
-            commands::test::execute(opts)
+            commands::test::execute_dispatched(opts, child)
         }
         Commands::Bench {
             filter,

@@ -51,7 +51,8 @@ impl Request {
                 *aot || matches!(command.as_str(), "build" | "test")
             }
             Some(Commands::Test { list: true, .. }) => false,
-            Some(Commands::Test { .. }) if native_test_child() => true,
+            // Differential --interp retains its public tier in the worker.
+            Some(Commands::Test { child, .. }) if child.native() => true,
             Some(Commands::Test {
                 interp,
                 aot,
@@ -156,10 +157,4 @@ impl Request {
             std::process::exit(status.code().unwrap_or(1))
         }
     }
-}
-
-// Differential testing uses a native worker even with --interp. The tier
-// flag still denotes the tier requested by the parent.
-pub(crate) fn native_test_child() -> bool {
-    crate::commands::test::worker::Child::read(|key| std::env::var_os(key)).native
 }

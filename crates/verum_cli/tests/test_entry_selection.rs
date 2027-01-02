@@ -31,7 +31,6 @@ fn run_tier(dir: &TempDir, tier: &str, extra: &[&str], success: bool) -> List<Va
             "json",
         ])
         .args(extra)
-        .env_remove("VERUM_TEST_INTERP_CHILD")
         .env_remove("VERUM_TEST_NO_ISOLATE")
         .output()
         .unwrap();
@@ -791,7 +790,6 @@ fn conflicting_callable_declarations_report_both_physical_locations_in_both_tier
                 "conflict_test",
             ])
             .env("NO_COLOR", "1")
-            .env_remove("VERUM_TEST_INTERP_CHILD")
             .env_remove("VERUM_TEST_NO_ISOLATE")
             .output()
             .unwrap();

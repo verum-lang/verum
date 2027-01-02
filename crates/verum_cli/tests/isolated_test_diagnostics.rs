@@ -127,16 +127,20 @@ fn failed_native_pair(
                 "--filter",
                 name,
             ])
-            .env_remove("VERUM_TEST_AOT_CHILD")
-            .env_remove("VERUM_TEST_INTERP_CHILD")
-            .env_remove("VERUM_TEST_CHILD_FILE")
-            .env_remove("VERUM_TEST_CHILD_VERIFY")
             .env_remove("VERUM_PASSES_OVERRIDE");
         if let Some(passes) = passes {
             command.env("VERUM_PASSES_OVERRIDE", passes);
         }
         if direct {
-            command.env("VERUM_TEST_AOT_CHILD", "1");
+            // Match the path discovered from the subprocess's getcwd,
+            // including macOS temporary directories reached through symlinks.
+            #[cfg(unix)]
+            let project = dir.path().canonicalize().unwrap();
+            #[cfg(not(unix))]
+            let project = dir.path();
+            command
+                .arg("--verum-test-native-file")
+                .arg(project.join("tests").join("report.vr"));
         }
         let out = command.output().unwrap();
         assert!(

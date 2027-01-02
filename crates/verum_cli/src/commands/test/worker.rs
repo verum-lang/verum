@@ -2,44 +2,56 @@
 //! a native worker (including the native leg of differential testing).
 use super::{IgnoreMode, TestOptions, Tier};
 use crate::feature_overrides::LanguageFeatureOverrides;
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use verum_common::Text;
+use verum_compiler::options::VerifyMode;
 
-const NATIVE: &str = "VERUM_TEST_AOT_CHILD";
-const INTERP: &str = "VERUM_TEST_INTERP_CHILD";
-const FILE: &str = "VERUM_TEST_CHILD_FILE";
-const VERIFY: &str = "VERUM_TEST_CHILD_VERIFY";
-
-#[derive(Default)]
+// A file argument narrows discovery only. The child acquires a live
+// execution lock just like any other process that compiles a test.
+#[derive(Default, clap::Args)]
 pub(crate) struct Child {
-    pub native: bool,
-    pub interp: bool,
-    file: Option<PathBuf>,
-    pub verify: Option<Text>,
+    #[arg(
+        long = "verum-test-native-file",
+        hide = true,
+        group = "test_worker",
+        conflicts_with = "list",
+        requires_all = ["exact", "filter"]
+    )]
+    native_file: Option<PathBuf>,
+    #[arg(
+        long = "verum-test-interp-file",
+        hide = true,
+        group = "test_worker",
+        conflicts_with = "list",
+        requires = "interp"
+    )]
+    interp_file: Option<PathBuf>,
+    #[arg(
+        long = "verum-test-verify",
+        hide = true,
+        requires = "test_worker",
+        value_parser = parse_worker_verify
+    )]
+    pub verify: Option<VerifyMode>,
+}
+
+fn parse_worker_verify(value: &str) -> Result<VerifyMode, &'static str> {
+    super::parse_verify(value).ok_or("invalid test worker verification mode")
 }
 
 impl Child {
-    pub(crate) fn read(get: impl Fn(&str) -> Option<OsString>) -> Self {
-        let native = get(NATIVE).is_some();
-        let interp = get(INTERP).is_some();
-        if !native && !interp {
-            return Self::default();
-        }
-        Self {
-            native,
-            interp,
-            file: get(FILE).map(PathBuf::from),
-            verify: get(VERIFY)
-                .and_then(|value| value.into_string().ok())
-                .map(Text::from),
-        }
+    pub(crate) fn native(&self) -> bool {
+        self.native_file.is_some()
     }
+
+    pub(crate) fn file(&self) -> Option<&Path> {
+        self.native_file.as_deref().or(self.interp_file.as_deref())
+    }
+
     // Child input can narrow the parent's discovery rules, never add a file.
     pub(crate) fn selects(&self, path: &Path) -> bool {
-        self.file
-            .as_deref()
+        self.file()
             .is_none_or(|selected| selected.as_os_str() == path.as_os_str())
     }
 }
@@ -66,21 +78,32 @@ impl<'a> Workers<'a> {
         }
     }
 
+    /// Count independent jobs. A file worker acquires one execution slot
+    /// even when its single file contains many tests.
+    pub(crate) fn parallelism(&self, child: &Child, parallel: bool, jobs: usize) -> usize {
+        if !parallel || child.file().is_some() || jobs <= 1 {
+            return 1;
+        }
+        // The lease may still grant fewer slots when a peer is active.
+        let available = jobs.min(super::shared_budget::SLOTS);
+        self.opts
+            .test_threads
+            .unwrap_or(available)
+            .clamp(1, available)
+    }
+
     pub(crate) fn command(&self, exe: &Path, file: &Path, name: Option<&str>) -> Command {
         let opts = self.opts;
         let mut cmd = Command::new(exe);
-        // The marker selects the isolation boundary. The tier flag must
-        // still reflect what the parent resolved, even for --interp plus
-        // -Z test.differential=true.
-        let (marker, other) = if self.native {
-            (NATIVE, INTERP)
+        // A differential --interp run also needs native isolation.
+        let file_arg = if self.native {
+            "--verum-test-native-file"
         } else {
-            (INTERP, NATIVE)
+            "--verum-test-interp-file"
         };
         cmd.current_dir(self.project)
-            .env(marker, "1")
-            .env_remove(other)
-            .env(FILE, file)
+            // Archive loading can reach global Rayon before test dispatch.
+            .env("RAYON_NUM_THREADS", "1")
             .args([
                 "test",
                 match opts.tier {
@@ -90,14 +113,14 @@ impl<'a> Workers<'a> {
                 "--format",
                 "json",
             ])
+            .arg(file_arg)
+            .arg(file)
             .args(IgnoreMode::from_opts(opts).child_args());
 
         // TestOptions.verify is internal. There is no public verum test
         // --verify option. Never inherit an unrelated private override.
         if let Some(mode) = &opts.verify {
-            cmd.env(VERIFY, mode.as_str());
-        } else {
-            cmd.env_remove(VERIFY);
+            cmd.arg("--verum-test-verify").arg(mode.as_str());
         }
         if let Some(filter) = name.or_else(|| opts.filter.as_ref().map(Text::as_str)) {
             cmd.arg(format!("--filter={filter}"));
@@ -105,14 +128,8 @@ impl<'a> Workers<'a> {
         if name.is_some() || opts.exact {
             cmd.arg("--exact");
         }
-        let threads = if name.is_some() {
-            Some(1)
-        } else {
-            opts.test_threads
-        };
-        if let Some(n) = threads {
-            cmd.arg("--test-threads").arg(n.to_string());
-        }
+        // File batches, native tests and retries each own one slot.
+        cmd.args(["--test-threads", "1"]);
         for skip in &opts.skip {
             cmd.arg(format!("--skip={skip}"));
         }

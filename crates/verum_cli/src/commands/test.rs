@@ -27,8 +27,8 @@
 //! * `--ignored` — run **only** `@ignore`d tests (useful to promote them)
 //! * `--list` — print discovered tests and exit
 //! * `--nocapture` — don't capture stdout/stderr
-//! * `--test-threads N` — parallel workers; wired to rayon here (was
-//!  accepted-but-ignored previously)
+//! * `--test-threads N` — at most N workers. Concurrent suites share two
+//!   slots under `$VERUM_STATE_DIR/test-workers` (default `~/.verum/state/test-workers`).
 //! * `--format pretty | terse | json` — presentation; `json` emits one
 //!  newline-delimited JSON event per test for CI ingest
 
@@ -42,7 +42,11 @@ use verum_common::{List, Map, Text};
 use verum_vbc::module::VbcModule;
 
 mod event;
+mod shared_budget;
 pub(crate) mod worker;
+#[cfg(test)]
+#[path = "../../tests/commands/test_batches.rs"]
+mod test_batches;
 
 use event::{
     ProcessDiagnostics, TestEvent, TestResult, process_signal, reported_tests, single_worker_result,
@@ -100,19 +104,24 @@ impl Default for TestOptions {
     }
 }
 
-/// Effective default worker count for a test run (ONE authority for
-/// the banner and the pool). Interp tests are cheap in-process jobs —
-/// the CPU count is the right default. AOT tests each spawn an
-/// ISOLATED CHILD that performs a full native compile+link (an LLVM
-/// instance measured in GBs of RSS): a CPU-count default fans out
-/// 8-16 concurrent compilers and has OOM-rebooted a 16-core laptop
-/// (T0203). AOT defaults to 2 workers; `--test-threads` and
-/// `[test].parallel=false` override exactly as before.
-fn default_test_threads(tier: Tier) -> usize {
-    match tier {
-        Tier::Aot => 2,
-        _ => num_cpus::get(),
+/// Plan file isolation before sizing the pool. Keep both file order and
+/// within-file order stable. A single file can run in the root process.
+fn file_batches<'a>(tests: &[&'a Test]) -> Option<List<List<&'a Test>>> {
+    let first = tests.first()?;
+    if tests.iter().all(|test| test.file == first.file) {
+        return None;
     }
+
+    let mut batches: List<List<&Test>> = List::new();
+    let mut indexes: Map<&Path, usize> = Map::new();
+    for &test in tests {
+        let index = *indexes.entry(test.file.as_path()).or_insert_with(|| {
+            batches.push(List::new());
+            batches.len() - 1
+        });
+        batches[index].push(test);
+    }
+    Some(batches)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -209,7 +218,21 @@ fn parse_verify(mode: &str) -> Option<VerifyMode> {
     }
 }
 
+// An isolated native compiler stays on its ordinary CLI thread (LLVM pass
+// registration). Even a single local interpreter job must bound nested Rayon.
+fn dispatch_pool(threads: usize, local_interp: bool) -> Result<Option<rayon::ThreadPool>> {
+    if threads > 1 || local_interp {
+        Ok(Some(super::source_worker_pool(Some(threads))?))
+    } else {
+        Ok(None)
+    }
+}
+
 pub fn execute(opts: TestOptions) -> Result<()> {
+    execute_dispatched(opts, worker::Child::default())
+}
+
+pub(crate) fn execute_dispatched(opts: TestOptions, child: worker::Child) -> Result<()> {
     let start = Instant::now();
     // SCRIPT-HOOK-TEST-RUNNER-1: the in-process interpret tier below drives
     // `verum_vbc::interpreter::Interpreter` directly (compiled_test_module +
@@ -250,9 +273,19 @@ pub fn execute(opts: TestOptions) -> Result<()> {
     let mut test_files = find_test_files(&manifest_dir)?;
     // A file worker must apply the original filter, not every test whose
     // name happens to share a prefix. Narrow the existing roster only.
-    let child = worker::Child::read(|key| std::env::var_os(key));
-    if child.native || child.interp {
+    if let Some(file) = child.file() {
+        if opts.test_threads != Some(1) || opts.format != TestFormat::Json {
+            return Err(CliError::InvalidArgument(
+                "test workers require --test-threads 1 --format json".into(),
+            ));
+        }
         test_files.retain(|path| child.selects(path));
+        if test_files.len() != 1 {
+            return Err(CliError::InvalidArgument(format!(
+                "expected one discovered test file matching {}",
+                file.display()
+            )));
+        }
     }
     if test_files.is_empty() && !matches!(opts.format, TestFormat::Json) {
         if !quiet {
@@ -264,6 +297,9 @@ pub fn execute(opts: TestOptions) -> Result<()> {
     // Discovery, interpreter and native codegen must select the same declarations.
     let compiler_options = CompilerOptions {
         test_mode: true,
+        // The test scheduler owns parallelism. A compiler per active
+        // test must not independently request the entire host.
+        num_threads: 1,
         cfg_features: manifest
             .features
             .get(&Text::from("default"))
@@ -336,7 +372,18 @@ pub fn execute(opts: TestOptions) -> Result<()> {
         crate::feature_overrides::global(),
         manifest.test.differential,
     );
-    let verify = opts.verify.as_ref().or(child.verify.as_ref());
+    if child.file().is_some() {
+        if workers.native != child.native() {
+            return Err(CliError::InvalidArgument(
+                "test worker isolation disagrees with the resolved tier".into(),
+            ));
+        }
+        if active.is_empty() || (child.native() && active.len() != 1) {
+            return Err(CliError::InvalidArgument(
+                "test worker selection no longer matches the assigned job".into(),
+            ));
+        }
+    }
     let cfg = TestRunCfg {
         // AOT-BUDGET-1 (META-AOT-PARITY-1 stopgap): every per-test AOT
         // subprocess currently recompiles the mounted stdlib's NATIVE
@@ -360,12 +407,17 @@ pub fn execute(opts: TestOptions) -> Result<()> {
         modules: Default::default(),
         case_plan: Arc::new(selected_case_plan(&active)),
         tier: opts.tier,
-        verify_mode_override: verify.map(Text::as_str).and_then(parse_verify),
+        verify_mode_override: opts
+            .verify
+            .as_ref()
+            .map(Text::as_str)
+            .and_then(parse_verify)
+            .or(child.verify),
         property_testing: manifest.test.property_testing,
         proptest_cases: manifest.test.proptest_cases,
         differential: manifest.test.differential,
         // Suite-level orchestration belongs to the parent, once per invocation.
-        fuzzing: manifest.test.fuzzing && !child.native && !child.interp,
+        fuzzing: manifest.test.fuzzing && child.file().is_none(),
         // T0373: `-Z test.property_seed=<hex>` — the replay mechanism
         // the failure report advertises. Validated at the flag
         // (feature_overrides::parse_seed_hex), so an unparseable value
@@ -399,15 +451,46 @@ pub fn execute(opts: TestOptions) -> Result<()> {
     // printed `parallel=true`, which mis-attributed set-only crashes to
     // parallelism during triage (task #40). Computed once: the human
     // banner and the machine `suite` event must report the same number.
-    let worker_tier = if workers.native { Tier::Aot } else { Tier::Interpret };
-    let effective_threads = if manifest.test.parallel && !child.native {
-        opts
-            .test_threads
-            .unwrap_or_else(|| default_test_threads(worker_tier))
-            .max(1)
+    let batches = if workers.native
+        || child.file().is_some()
+        || std::env::var_os("VERUM_TEST_NO_ISOLATE").is_some()
+    {
+        None
     } else {
-        1
+        file_batches(&active)
     };
+    let jobs = batches.as_ref().map_or(active.len(), |groups| groups.len());
+    let requested_threads = workers.parallelism(&child, manifest.test.parallel, jobs);
+    let budget = if jobs == 0 {
+        None
+    } else {
+        use shared_budget::Role;
+        let role = if child.file().is_some() {
+            Role::Worker
+        } else if workers.native || batches.is_some() {
+            Role::Dispatcher
+        } else {
+            Role::Local
+        };
+        let state_dir = std::env::var_os("VERUM_STATE_DIR")
+            .map(PathBuf::from)
+            .or_else(|| dirs::home_dir().map(|home| home.join(".verum").join("state")))
+            .filter(|dir| dir.is_absolute())
+            .ok_or_else(|| {
+                CliError::InvalidArgument(
+                    "test workers require an absolute VERUM_STATE_DIR or home directory".into(),
+                )
+            })?;
+        Some(shared_budget::Admission::acquire(
+            &state_dir.join("test-workers"),
+            requested_threads,
+            Duration::from_secs(120),
+            role,
+        )?)
+    };
+    let effective_threads = budget
+        .as_ref()
+        .map_or(requested_threads, shared_budget::Admission::workers);
 
     if !quiet {
         ui::output(&format!(
@@ -471,42 +554,15 @@ pub fn execute(opts: TestOptions) -> Result<()> {
     let test_target_dir = manifest_dir.join("target").join("test");
     std::fs::create_dir_all(&test_target_dir).ok();
 
-    // Thread pool: wire --test-threads so it actually takes effect.
-    //
-
-    // T0.5.1 — rayon worker threads default to a small stack (512 KiB
-    // on macOS, ~2 MiB on Linux). Each test invokes the full compiler
-    // pipeline (type checker + VBC codegen + AOT) which recursively
-    // walks AST / Type / CoreTerm structures; the recursion-guard
-    // bounds (parser MAX_RECURSION_DEPTH=128, types MAX_AST_TO_TYPE_
-    // DEPTH=64) are sized for typical program ASTs but stdlib
-    // bootstrap can blow them on debug builds at deeper modules.
-    //
-
-    // Match the main thread's 16 MiB stack so workers don't SIGBUS
-    // mid-stdlib-load.
-    // GENERATE-NATIVE-WORKER-RACE-1 (task #49): a 1-thread pool is NOT
-    // "no parallelism" — `p.install(run_one)` moves the whole compiler
-    // pipeline onto a rayon WORKER thread, and LLVM's lazily
-    // cxa-guard-registered pass statics then race the pool's park/wake
-    // path (the exact §23 semaphore corruption the eager
-    // `Target::initialize_native` + pipeline rayon-fence were built
-    // against — both assume codegen runs on the MAIN thread). With
-    // `--test-threads 1` skip the pool entirely so the single test
-    // executes on the main thread — the same stable configuration as
-    // `verum build`.
-    let pool: Option<rayon::ThreadPool> = if effective_threads > 1 {
-        Some(super::source_worker_pool(Some(effective_threads))?)
-    } else {
-        None
-    };
+    let local_interp = jobs != 0 && !workers.native && batches.is_none();
+    let pool = dispatch_pool(effective_threads, local_interp)?;
 
     // GENERATE-NATIVE-WORKER-RACE-1: LLVM's pass registration is
     // process-global. Whether sequential or parallel, isolate each test
     // that may drive native codegen, including differential --interp.
     // Only the native child runs that test in-process on its main thread.
     let run_one = |t: &&Test| {
-        let result = if workers.native && !child.native {
+        let result = if workers.native && !child.native() {
             run_single_subprocess(t, &workers)
         } else {
             run_single_test(t, &test_target_dir, &cfg)
@@ -518,8 +574,7 @@ pub fn execute(opts: TestOptions) -> Result<()> {
     // interp tier (see `run_interp_file_subprocess`).  Applied when
     // the run spans MORE THAN ONE file — a single-file run has nothing
     // downstream to protect, and it is also exactly the shape the
-    // child re-invocation produces (a second recursion terminator on
-    // top of the env marker).
+    // child re-invocation produces. The worker role enforces one file.
     //
     // T0394/T0220: isolation covers EVERY format now. The old
     // JSON-family carve-out feared double emission, but the child's
@@ -532,44 +587,27 @@ pub fn execute(opts: TestOptions) -> Result<()> {
     // ONE crashing test (SIGSEGV class T0394) killed the whole run
     // and, json being assembled at end, took every completed
     // result with it (measured: 292s of suite → 0 bytes).
-    let interp_isolate = !workers.native
-        && !child.interp
-        && std::env::var_os("VERUM_TEST_NO_ISOLATE").is_none()
-        && {
-            let mut files: Vec<&Path> = active.iter().map(|t| t.file.as_path()).collect();
-            files.sort_unstable();
-            files.dedup();
-            files.len() > 1
+    let results: Vec<(Text, TestResult)> = if let Some(groups) = batches {
+        let run_batch = |tests: &List<&Test>| {
+            run_interp_file_subprocess(tests.as_slice(), &workers)
         };
-
-    let results: Vec<(Text, TestResult)> = if interp_isolate {
-        // Group by file, preserving discovery order; fan the file
-        // batches out on the pool when one exists.
-        let mut file_order: Vec<&Path> = Vec::new();
-        let mut by_file: std::collections::HashMap<&Path, Vec<&Test>> =
-            std::collections::HashMap::new();
-        for t in &active {
-            let entry = by_file.entry(t.file.as_path()).or_default();
-            if entry.is_empty() {
-                file_order.push(t.file.as_path());
-            }
-            entry.push(t);
+        match &pool {
+            Some(p) => p.install(|| {
+                groups.as_slice().par_iter().flat_map_iter(run_batch).collect()
+            }),
+            None => groups.iter().flat_map(run_batch).collect(),
         }
-        let run_batch = |file: &&Path| -> Vec<(Text, TestResult)> {
-            let tests = &by_file[*file];
-            run_interp_file_subprocess(tests, &workers)
-        };
-        let batches: Vec<Vec<(Text, TestResult)>> = match &pool {
-            Some(p) => p.install(|| file_order.par_iter().map(run_batch).collect()),
-            None => file_order.iter().map(run_batch).collect(),
-        };
-        batches.into_iter().flatten().collect()
     } else {
         match &pool {
             Some(p) => p.install(|| active.par_iter().map(run_one).collect()),
             None => active.iter().map(run_one).collect(),
         }
     };
+
+    // All synchronous jobs (including any subprocess retries) have joined.
+    // Presentation, output pipes and post-suite fuzzing need no test slots.
+    drop(pool);
+    drop(budget);
 
     // T0365: a deliberately-executed `@ignore`'d test that FAILS must
     // surface its pin reason — the reason names the tracking class the
@@ -1148,8 +1186,8 @@ fn run_single_subprocess(test: &Test, workers: &worker::Workers<'_>) -> TestResu
 /// file, not per test.
 ///
 /// The child retains the user's selection and narrows discovery to one
-/// source path. VERUM_TEST_INTERP_CHILD=1 remains the recursion
-/// terminator, mirroring `VERUM_TEST_AOT_CHILD`).  Per-test outcomes
+/// source path. The child's file argument terminates recursive dispatch
+/// without affecting unrelated commands run by the tests. Per-test outcomes
 /// are read from the child's `{"event":"test",...}` stream; tests the
 /// child never reported (it died mid-batch) are marked failed with the
 /// child's exit/signal attribution — the REST OF THE SUITE CONTINUES.
@@ -1182,6 +1220,15 @@ fn run_interp_file_subprocess(
                 .collect();
         }
     };
+    interp_batch_results(expected, &out, start, |test| run_single_subprocess(test, workers))
+}
+
+fn interp_batch_results(
+    expected: &[&Test],
+    out: &std::process::Output,
+    start: Instant,
+    mut retry: impl FnMut(&Test) -> TestResult,
+) -> Vec<(Text, TestResult)> {
     let mut reported = std::collections::HashMap::new();
     let selected: verum_common::Set<&str> =
         expected.iter().map(|test| test.name.as_str()).collect();
@@ -1192,14 +1239,14 @@ fn run_interp_file_subprocess(
         }
         let result = if reported.contains_key(&name) {
             event::worker_failure(
-                &out,
+                out,
                 start.elapsed(),
                 format!("duplicate worker result for `{name}`"),
             )
         } else {
             result.unwrap_or_else(|err| {
                 event::worker_failure(
-                    &out,
+                    out,
                     start.elapsed(),
                     format!("invalid worker result for `{name}`: {err}"),
                 )
@@ -1250,15 +1297,17 @@ fn run_interp_file_subprocess(
     // crash path.
     let mut solo_results: std::collections::HashMap<String, TestResult> =
         std::collections::HashMap::new();
-    if crash_note.is_some() {
+    // The child emits its JSON suite event after admission and before
+    // running any test. Ordinary setup errors (including a slot timeout)
+    // exit 1 with no output. Keep the diagnostic on every row without
+    // waiting for admission again per test. Signals retain crash isolation.
+    let setup_failed = out.status.code() == Some(1) && out.stdout.is_empty();
+    if crash_note.is_some() && !setup_failed {
         for t in expected.iter() {
             if reported.contains_key(t.name.as_str()) {
                 continue;
             }
-            solo_results.insert(
-                t.name.as_str().to_string(),
-                run_single_subprocess(t, workers),
-            );
+            solo_results.insert(t.name.as_str().to_string(), retry(t));
         }
     }
     expected
