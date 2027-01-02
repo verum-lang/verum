@@ -1066,12 +1066,31 @@ public fn exercise_routes_osr_unwrap_none_panics(rows: List<Text>) -> Int {{
         let original = compiled.find_function_by_name(name).unwrap();
         let mut second = compiled.get_function(original).unwrap().clone();
         second.id = FunctionId(ambiguous.functions.len() as u32);
-        ambiguous.add_function(second);
+        let duplicate = ambiguous.add_function(second);
         ambiguous.typed_facts = TypedExecutionFacts::derive_for_module(&ambiguous);
         assert_eq!(ambiguous.find_function_by_name(name), Some(original));
         let error = ambiguous.witnessed_source_method(selector, argc, &[]).unwrap_err();
         assert!(error.contains("competing instance declarations"), "{error}");
         assert!(!direct(&verify_main(&ambiguous)), "OSR bypassed ambiguity for {name}");
+
+        // An additional body can compete without being a witness candidate.
+        // Removing just the executable part leaves an inert declaration.
+        use verum_vbc::types::TypeRef;
+        let actual = [TypeRef::Concrete(TypeId::TEXT), TypeRef::Concrete(TypeId::INT)];
+        let witness = if selector == unwrap_or_sid { &actual[1..] } else { &actual[..] };
+        ambiguous.get_function_mut(duplicate).unwrap().source_signature = None;
+        let (chosen, _) = ambiguous.witnessed_source_method(selector, argc, witness).unwrap().unwrap();
+        assert_eq!(chosen, original);
+        ambiguous.typed_facts = TypedExecutionFacts::derive_for_module(&ambiguous);
+        assert!(!direct(&verify_main(&ambiguous)), "ignored executable competitor for {name}");
+
+        let stub = ambiguous.get_function_mut(duplicate).unwrap();
+        stub.bytecode_length = 0;
+        stub.instructions = None;
+        stub.has_source_body = false;
+        stub.source_definition = None;
+        ambiguous.typed_facts = TypedExecutionFacts::derive_for_module(&ambiguous);
+        assert!(direct(&verify_main(&ambiguous)), "rejected inert stub for {name}");
     }
 
     // 3. Cross-architecture emission check (AArch64 + x86_64 SysV & Win64).

@@ -2374,10 +2374,32 @@ impl VbcModule {
         method: StringId,
         argc: u8,
     ) -> Result<verum_common::Maybe<(FunctionId, &FunctionDescriptor)>, Text> {
-        let Some(name) = self.get_string(method).filter(|name| name.contains('.')) else {
+        let Some(name) = self.get_string(method) else { return Ok(None) };
+        self.select_witnessed_declaration::<false>(name, argc)
+    }
+
+    /// Direct execution needs both an unambiguous declaration and a unique
+    /// executable body. The caller supplies the exact qualified selector.
+    pub(crate) fn direct_witnessed_method(
+        &self,
+        name: &str,
+        argc: u8,
+        witness: &[TypeRef],
+    ) -> verum_common::Maybe<(FunctionId, &FunctionDescriptor)> {
+        let (id, function) = self.select_witnessed_declaration::<true>(name, argc).ok()??;
+        let args = crate::mono::canonical_argument_view(function, witness)?;
+        (args.as_ref() == witness).then_some((id, function))
+    }
+
+    fn select_witnessed_declaration<const DIRECT: bool>(
+        &self,
+        name: &str,
+        argc: u8,
+    ) -> Result<verum_common::Maybe<(FunctionId, &FunctionDescriptor)>, Text> {
+        if !name.contains('.') {
             return Ok(None);
-        };
-        let mut declarations = self.functions_named(name).filter(|(_, function)| {
+        }
+        let eligible = |function: &FunctionDescriptor| {
             if !function.has_source_body || function.source_receiver.is_none()
                 || function.source_signature.is_none()
             {
@@ -2399,14 +2421,29 @@ impl VbcModule {
                 }
             }
             function.params.len() == usize::from(argc) + usize::from(takes_self)
-        });
-        let Some((id, function)) = declarations.next() else { return Ok(None) };
-        if let Some((_, other)) = declarations.next() {
-            let instance = |f: &FunctionDescriptor| f.params.first().and_then(|p| self.get_string(p.name)) == Some("self");
-            let kind = if instance(function) && instance(other) { "instance" } else { "source method" };
-            return Err(format!("call witness for `{name}` has competing {kind} declarations").into());
+        };
+        let mut selected = None;
+        for (id, function) in self.functions_named(name) {
+            if !eligible(function) {
+                // Even a body lacking source metadata can win instance
+                // dispatch. Decline before bypassing ordinary selection.
+                if DIRECT && function.has_definition() {
+                    return Ok(None);
+                }
+                continue;
+            }
+            if let Some((_, previous)) = selected {
+                if DIRECT {
+                    return Ok(None);
+                }
+                let instance = |f: &FunctionDescriptor| f.params.first().and_then(|p| self.get_string(p.name)) == Some("self");
+                let kind = if instance(previous) && instance(function) { "instance" } else { "source method" };
+                return Err(format!("call witness for `{name}` has competing {kind} declarations").into());
+            }
+            selected = Some((id, function));
         }
-        if function.type_params.is_empty() {
+        let Some((id, function)) = selected else { return Ok(None) };
+        if function.type_params.is_empty() || (DIRECT && !function.has_definition()) {
             return Ok(None);
         }
         Ok(Some((id, function)))
