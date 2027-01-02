@@ -4591,13 +4591,25 @@ fn classify_osr_direct_method(
     ) {
         return None;
     }
-    let target = module.find_function_by_name(method_name)?;
-    let func = module.get_function(target)?;
-    let kind = map_probe::classify_direct_method(module, target);
-    let shape = Receiver::classify(module, func);
     let Instruction::SetCallWitness { type_args } = &decoded[idx - 1].2 else {
         return None;
     };
+    // Resolve the witnessed declaration before classifying the body. An
+    // ambiguous selector must enter ordinary dispatch for its diagnostic.
+    let (target, func) = module
+        .witnessed_source_declaration(crate::StringId(*method_id), args.count)
+        .ok()??;
+    // An unannotated body can still win instance dispatch. Only bypass
+    // selection when the witness and the executable target agree.
+    if crate::mono::canonical_argument_view(func, type_args)?.as_ref() != type_args.as_slice()
+        || module
+            .functions_named(method_name)
+            .any(|(id, other)| id != target && other.has_definition())
+    {
+        return None;
+    }
+    let kind = map_probe::classify_direct_method(module, target);
+    let shape = Receiver::classify(module, func);
     match (kind, shape) {
         (DirectMethodKind::MapGet { .. }, Receiver::Shared) => {
             if args.count != 1 {

@@ -972,11 +972,8 @@ public fn exercise_routes_osr_unwrap_none_panics(rows: List<Text>) -> Int {{
 
     // 2. Verify `exercise_routes_main_osr` discovers & verifies its hot OSR loop with
     //    `DirectMethodEntry`s + bridged `route` call + non-escaping `Ref->ChkRef->Deref`!
-    let loops = verify_osr_loop_regions_with_callees(
-        &compiled,
-        main_id,
-        &compiled.typed_facts,
-        &mut |cid| {
+    let verify_main = |module: &VbcModule| {
+        verify_osr_loop_regions_with_callees(module, main_id, &module.typed_facts, &mut |cid| {
             if cid == route_id {
                 CalleeResolution::Native(VerifiedNativeCall {
                     entry_ptr: 0x1000,
@@ -993,8 +990,9 @@ public fn exercise_routes_osr_unwrap_none_panics(rows: List<Text>) -> Int {{
             } else {
                 CalleeResolution::Unavailable
             }
-        },
-    );
+        })
+    };
+    let loops = verify_main(&compiled);
     if loops.is_empty() {
         let f = compiled.get_function(main_id).unwrap();
         let body = &compiled.bytecode[f.bytecode_offset as usize..(f.bytecode_offset + f.bytecode_length) as usize];
@@ -1027,6 +1025,54 @@ public fn exercise_routes_osr_unwrap_none_panics(rows: List<Text>) -> Int {{
         main_loop.region.has_calls,
         "routes.main OSR loop must link native bridged route() call"
     );
+
+    // T7032: duplicating a witnessed instance keeps the first body and
+    // its projection intact. Tier-0 must still reject the ambiguous call.
+    for (selector, argc) in [
+        (unwrap_or_sid, 1),
+        (compiled.get_function(find_fn(&compiled, "Map.insert")).unwrap().name, 2),
+    ] {
+        let direct = |regions: &[verum_vbc::jit::verify::VerifiedOsrLoop]| {
+            regions.iter().any(|region| {
+                region.region.instructions.iter().any(|op| {
+                    op.direct_method_idx.is_some()
+                        && matches!(&op.instr, I::CallM { method_id, .. } if *method_id == selector.0)
+                })
+            })
+        };
+        assert!(direct(&loops), "missing direct control for {selector:?}");
+        if selector == unwrap_or_sid {
+            // Keep the call and the checked projection unchanged. A second,
+            // sparse declaration slot makes its lone Int witness incomplete.
+            use verum_vbc::types::{TypeParamDescriptor, TypeParamId, TypeRef};
+            let mut partial = compiled.clone();
+            let id = partial.find_function_by_name("core.base.maybe.Maybe.unwrap_or").unwrap();
+            let params = &mut partial.functions[id.0 as usize].type_params;
+            assert_eq!(params.len(), 1);
+            let shadow = TypeParamDescriptor {
+                id: TypeParamId(0x8000),
+                ..params[0].clone()
+            };
+            params.push(shadow);
+            let full = [TypeRef::Concrete(TypeId::INT), TypeRef::Concrete(TypeId::BOOL)];
+            let resolve = |w: &[TypeRef]| partial.witnessed_source_method(selector, argc, w).unwrap();
+            assert_eq!(resolve(&full).unwrap().0, id);
+            assert!(resolve(&full[..1]).is_none());
+            partial.typed_facts = TypedExecutionFacts::derive_for_module(&partial);
+            assert!(!direct(&verify_main(&partial)), "OSR admitted an incomplete witness");
+        }
+        let mut ambiguous = compiled.clone();
+        let name = compiled.get_string(selector).unwrap();
+        let original = compiled.find_function_by_name(name).unwrap();
+        let mut second = compiled.get_function(original).unwrap().clone();
+        second.id = FunctionId(ambiguous.functions.len() as u32);
+        ambiguous.add_function(second);
+        ambiguous.typed_facts = TypedExecutionFacts::derive_for_module(&ambiguous);
+        assert_eq!(ambiguous.find_function_by_name(name), Some(original));
+        let error = ambiguous.witnessed_source_method(selector, argc, &[]).unwrap_err();
+        assert!(error.contains("competing instance declarations"), "{error}");
+        assert!(!direct(&verify_main(&ambiguous)), "OSR bypassed ambiguity for {name}");
+    }
 
     // 3. Cross-architecture emission check (AArch64 + x86_64 SysV & Win64).
     //    Regions with `has_calls` emit unmetered native code (`metered = false`).
