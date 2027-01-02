@@ -1157,6 +1157,31 @@ impl Value {
         Some(Value(nanbox::NAN_SMALL_STRING_HEADER | payload))
     }
 
+    /// Creates a small string directly from raw bytes (at most 6 non-NUL UTF-8 bytes).
+    ///
+    /// Uses a single-pass ASCII check so ASCII slices avoid `std::str::from_utf8`,
+    /// while non-ASCII slices still validate complete UTF-8 identically to
+    /// `std::str::from_utf8(bytes).ok().and_then(Value::from_small_string)`.
+    #[inline]
+    pub fn from_small_bytes(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() > 6 {
+            return None;
+        }
+        let mut payload = 0u64;
+        let mut non_ascii = 0u8;
+        for &byte in bytes.iter().rev() {
+            if byte == 0 {
+                return None;
+            }
+            non_ascii |= byte & 0x80;
+            payload = (payload << 8) | u64::from(byte);
+        }
+        if non_ascii != 0 && std::str::from_utf8(bytes).is_err() {
+            return None;
+        }
+        Some(Value(nanbox::NAN_SMALL_STRING_HEADER | payload))
+    }
+
     /// Creates a type reference value.
     #[inline]
     pub fn from_type(type_id: TypeId) -> Self {
@@ -1874,8 +1899,17 @@ impl Value {
 
     /// Project the low word like `as_i64`, but reject missing side-table
     /// entries instead of reporting them as a genuine integer zero.
-    #[inline]
+    #[inline(always)]
     pub fn try_as_i64(&self) -> Option<i64> {
+        if self.is_inline_int() {
+            let raw = self.0 & PAYLOAD_MASK;
+            return Some(((raw << 16) as i64) >> 16);
+        }
+        self.try_as_i64_slow()
+    }
+
+    #[cold]
+    fn try_as_i64_slow(self) -> Option<i64> {
         self.try_as_u128_bits().map(|bits| bits as i64)
     }
 

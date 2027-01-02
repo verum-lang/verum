@@ -42,6 +42,42 @@ fn current_operand(state: &InterpreterState, value: Value) -> bool {
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Site(FunctionId, Reg, u32);
 
+#[derive(Default)]
+struct PlanCache {
+    fast: crate::interpreter::AddrTable<u64, Maybe<ListPlan>>,
+    overflow: Map<Site, Maybe<ListPlan>>,
+}
+
+impl PlanCache {
+    #[inline]
+    fn pack(site: Site) -> Option<u64> {
+        let f = u16::try_from(site.0.0).ok()?;
+        Some((u64::from(f) << 48) | (u64::from(site.1.0) << 32) | u64::from(site.2))
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.fast.len() + self.overflow.len()
+    }
+
+    #[inline]
+    fn get(&self, site: &Site) -> Option<&Maybe<ListPlan>> {
+        if let Some(key) = Self::pack(*site) {
+            self.fast.get(&key)
+        } else {
+            self.overflow.get(site)
+        }
+    }
+
+    fn insert(&mut self, site: Site, plan: Maybe<ListPlan>) {
+        if let Some(key) = Self::pack(site) {
+            self.fast.insert(key, plan);
+        } else {
+            self.overflow.insert(site, plan);
+        }
+    }
+}
+
 // Single-use evidence for the immediate NewList store. The previous
 // receiver loan was fully checked, destroyed and its slot invalidated.
 pub(in crate::interpreter) struct RetiredLoan {
@@ -107,7 +143,7 @@ pub(in crate::interpreter) struct Locals {
     records: records::Records,
     transfers: transfer::Cache,
     returned: returns::Returns,
-    cache: Map<Site, Maybe<ListPlan>>,
+    cache: PlanCache,
     depth: usize,
     active: List<Local>,
     // One outer borrow can survive a call into a frame with its own

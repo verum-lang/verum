@@ -115,3 +115,17 @@ pub(crate) fn dispatch_trace_mask() -> u8 {
         mask
     })
 }
+
+static ORDINARY_EXECUTION_FLAGS_CLEAR: OnceLock<bool> = OnceLock::new();
+
+/// Single cached predicate for `growth::ordinary_execution`: true iff none of
+/// `VERUM_TRACE_DEREF`, `VERUM_TRACE_PC`, `VERUM_TRAP_SELFREF`, or
+/// `VERUM_TRACE_LISTREPR` are set in the process environment.
+#[inline(always)]
+pub(crate) fn ordinary_execution_flags_clear() -> bool {
+    *ORDINARY_EXECUTION_FLAGS_CLEAR.get_or_init(|| {
+        dispatch_trace_mask() == 0
+            && !is_set(Flag::TrapSelfref)
+            && !is_set(Flag::TraceListrepr)
+    })
+}

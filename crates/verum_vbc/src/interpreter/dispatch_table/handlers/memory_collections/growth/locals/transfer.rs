@@ -3,7 +3,7 @@
 //! guards precede every field write and the first change to an allocation.
 //! The cache holds only declaration and wire facts, never an object or slot.
 use super::{
-    ArrayAccess, FunctionId, InterpreterState, Locals, Map, Maybe, Object, Reg, Value, eligible,
+    ArrayAccess, FunctionId, InterpreterState, Locals, Maybe, Object, Reg, Value, eligible,
 };
 use crate::{
     bytecode::decode_instruction,
@@ -50,7 +50,47 @@ struct Plan {
 }
 
 #[derive(Default)]
-pub(super) struct Cache(Map<Site, Maybe<Plan>>);
+pub(super) struct Cache {
+    index: crate::interpreter::AddrTable<u64, u16>,
+    entries: verum_common::List<(Site, Maybe<Plan>)>,
+}
+
+impl Cache {
+    #[inline]
+    fn key(site: &Site) -> u64 {
+        (u64::from(site.function.0) << 32)
+            ^ (u64::from(site.pc) << 16)
+            ^ (u64::from(site.owner.0) << 8)
+            ^ u64::from(site.kind.0)
+            ^ u64::from(site.count)
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    fn get(&self, site: &Site) -> Option<&Maybe<Plan>> {
+        if let Some(&idx) = self.index.get(&Self::key(site)) {
+            let entry = &self.entries[usize::from(idx)];
+            if entry.0 == *site {
+                return Some(&entry.1);
+            }
+        }
+        self.entries.iter().find(|(s, _)| s == site).map(|(_, p)| p)
+    }
+
+    fn insert(&mut self, site: Site, plan: Maybe<Plan>) {
+        if let Some(existing) = self.entries.iter_mut().find(|(s, _)| *s == site) {
+            existing.1 = plan;
+            return;
+        }
+        let idx = self.entries.len() as u16;
+        self.entries.push((site, plan));
+        self.index.insert(Self::key(&site), idx);
+    }
+}
 
 impl Plan {
     #[inline]
@@ -248,12 +288,12 @@ impl Locals {
             kind: record.type_id(),
             count: count as u8,
         };
-        let cache = &locals.transfers.0;
+        let cache = &locals.transfers;
         let plan = match cache.get(&site) {
             Some(plan) => (*plan)?,
             None if cache.len() < SITES => {
                 let plan = Plan::lower(state, site);
-                state.transient.local_lists.transfers.0.insert(site, plan);
+                state.transient.local_lists.transfers.insert(site, plan);
                 plan?
             }
             None => return None,

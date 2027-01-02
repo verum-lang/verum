@@ -249,8 +249,18 @@ impl CheckedTextBytes {
     /// A canonical Text renders directly from its bytes. Interior slots,
     /// byte views and legacy records keep their own formatter.
     pub(super) fn direct(state: &InterpreterState, v: Value) -> InterpreterResult<Maybe<Self>> {
+        Self::direct_with_storage(state, v).map(|opt| opt.map(|(bytes, _)| bytes))
+    }
+
+    /// Single-lookup variant of [`Self::direct`] that also returns the validated
+    /// [`TextStorage`] for heap `Text` values so callers that need release
+    /// authority avoid a second heap header lookup.
+    pub(super) fn direct_with_storage(
+        state: &InterpreterState,
+        v: Value,
+    ) -> InterpreterResult<Maybe<(Self, Option<TextStorage>)>> {
         if v.is_small_string() {
-            return Ok(Some(CheckedTextBytes::Small(v.as_small_string())));
+            return Ok(Some((CheckedTextBytes::Small(v.as_small_string()), None)));
         }
         if !v.is_regular_ptr() {
             return Ok(None);
@@ -271,7 +281,13 @@ impl CheckedTextBytes {
             super::byte_span::require(header.capabilities, Capabilities::READ)?;
             return Ok(None);
         }
-        Self::from_storage(state, TextStorage::from_record(record)?).map(Some)
+        let storage = TextStorage::from_record(record)?;
+        storage.read_extent(state)?;
+        let bytes = Self::Heap {
+            ptr: storage.data,
+            len: storage.len,
+        };
+        Ok(Some((bytes, Some(storage))))
     }
 }
 
@@ -403,11 +419,15 @@ pub(super) fn concat_direct(
     let Some((a, b)) = direct_pair(state, left, right)? else {
         return Ok(None);
     };
+    let (a_bytes, b_bytes) = (a.as_slice(), b.as_slice());
     // Validate separately. Two malformed inputs can form valid UTF-8 together.
-    let (Ok(a), Ok(b)) = (std::str::from_utf8(a.as_slice()), std::str::from_utf8(b.as_slice())) else {
+    // ASCII inputs skip full UTF-8 decoding in O(n/8) word checks.
+    if (!a_bytes.is_ascii() && std::str::from_utf8(a_bytes).is_err())
+        || (!b_bytes.is_ascii() && std::str::from_utf8(b_bytes).is_err())
+    {
         return Ok(None);
-    };
-    concat_strings(state, a, b).map(Some)
+    }
+    concat_utf8_bytes(state, a_bytes, b_bytes).map(Some)
 }
 
 /// Use the same canonical result for direct Text and formatted operands.
@@ -416,12 +436,19 @@ pub(super) fn concat_strings(
     left: &str,
     right: &str,
 ) -> InterpreterResult<Value> {
-    let (a, b) = (left.as_bytes(), right.as_bytes());
+    concat_utf8_bytes(state, left.as_bytes(), right.as_bytes())
+}
+
+fn concat_utf8_bytes(
+    state: &mut InterpreterState,
+    a: &[u8],
+    b: &[u8],
+) -> InterpreterResult<Value> {
     if let Some(len) = a.len().checked_add(b.len()).filter(|&n| n <= 6) {
         let mut bytes = [0u8; 6];
         bytes[..a.len()].copy_from_slice(a);
         bytes[a.len()..len].copy_from_slice(b);
-        if let Some(small) = std::str::from_utf8(&bytes[..len]).ok().and_then(Value::from_small_string) {
+        if let Some(small) = Value::from_small_bytes(&bytes[..len]) {
             return Ok(small);
         }
     }
@@ -449,10 +476,7 @@ fn materialize_text_subslice(
 
 #[inline]
 pub(super) fn small_subslice(bytes: &[u8]) -> Maybe<Value> {
-    if bytes.len() > 6 {
-        return None;
-    }
-    Value::from_small_string(std::str::from_utf8(bytes).ok()?)
+    Value::from_small_bytes(bytes)
 }
 
 #[inline]
@@ -887,14 +911,11 @@ pub(super) fn try_join_text_list(
     };
     let len = len_u64 as usize;
 
-    // Validate `separator: Text` read + release authority before any allocation.
-    let Some(sep_view) = CheckedTextBytes::direct(state, sep_val)? else {
+    // Validate `separator: Text` read + release authority in a single heap lookup.
+    let Some((sep_view, sep_storage)) = CheckedTextBytes::direct_with_storage(state, sep_val)? else {
         return Ok(None);
     };
-    let sep_owned_storage = if sep_val.is_small_string() {
-        None
-    } else {
-        let storage = TextStorage::checked(state, sep_val)?;
+    let sep_owned_storage = if let Some(storage) = sep_storage {
         storage.validate_release(state)?;
         if storage
             .object
@@ -906,6 +927,8 @@ pub(super) fn try_join_text_list(
         } else {
             Some(storage)
         }
+    } else {
+        None
     };
     let sep_bytes = sep_view.as_slice();
     if std::str::from_utf8(sep_bytes).is_err() {

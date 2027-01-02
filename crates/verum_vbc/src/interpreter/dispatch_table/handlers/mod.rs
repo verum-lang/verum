@@ -216,7 +216,7 @@ pub(crate) mod list_storage;
 #[path = "../portable/mod.rs"]
 pub(in crate::interpreter) mod portable;
 mod deque_storage;
-mod map_probe;
+pub(crate) mod map_probe;
 pub(super) mod time_extended;
 pub(super) mod sys_extended;
 pub(super) mod mach_extended;

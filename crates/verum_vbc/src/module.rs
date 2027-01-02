@@ -364,12 +364,45 @@ pub(crate) type BoundMethodResult = Result<Option<(FunctionId, Vec<TypeRef>)>, S
 pub(crate) type ProtocolOwnerResult = Result<Option<(ProtocolId, bool)>, String>;
 type ProtocolOwnerLookup<'a> = dyn FnMut(TypeId, Option<&str>, &str, bool) -> ProtocolOwnerResult + 'a;
 
+const TYPE_DENSE_LIMIT: usize = 8192;
+
 #[derive(Debug, Clone, Default)]
 struct TypePositions {
+    dense: List<u32>,
     by_id: Map<TypeId, usize>,
     // Keep the dispatch cache inside the ID snapshot. A concurrent clone
     // can never observe a dispatch index without its matching positions.
     dispatch: std::sync::OnceLock<TypeLookupIndex>,
+}
+
+impl TypePositions {
+    #[inline]
+    fn get(&self, id: TypeId) -> Option<usize> {
+        let idx = id.0 as usize;
+        if idx < self.dense.len() {
+            let pos = self.dense[idx];
+            return (pos != u32::MAX).then_some(pos as usize);
+        }
+        if self.by_id.is_empty() {
+            return None;
+        }
+        self.by_id.get(&id).copied()
+    }
+
+    fn insert_first(&mut self, id: TypeId, position: usize) -> usize {
+        let idx = id.0 as usize;
+        if idx < TYPE_DENSE_LIMIT && let Ok(pos_u32) = u32::try_from(position) && pos_u32 != u32::MAX {
+            if idx >= self.dense.len() {
+                self.dense.resize(idx + 1, u32::MAX);
+            }
+            if self.dense[idx] == u32::MAX {
+                self.dense[idx] = pos_u32;
+                return position;
+            }
+            return self.dense[idx] as usize;
+        }
+        *self.by_id.entry(id).or_insert(position)
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -418,11 +451,11 @@ impl TypeLookupIndex {
 impl TypeTable {
     fn positions(&self) -> &TypePositions {
         self.index.get_or_init(|| {
-            let mut by_id = Map::with_capacity(self.entries.len());
+            let mut positions = TypePositions::default();
             for (position, descriptor) in self.entries.iter().enumerate() {
-                by_id.entry(descriptor.id).or_insert(position);
+                positions.insert_first(descriptor.id, position);
             }
-            TypePositions { by_id, dispatch: Default::default() }
+            positions
         })
     }
 
@@ -431,7 +464,7 @@ impl TypeTable {
         positions.dispatch.get_or_init(|| {
             let mut index = TypeLookupIndex::default();
             for (position, descriptor) in self.entries.iter().enumerate() {
-                index.insert(position, descriptor, positions.by_id.get(&descriptor.id) == Some(&position));
+                index.insert(position, descriptor, positions.get(descriptor.id) == Some(position));
             }
             index
         })
@@ -441,7 +474,7 @@ impl TypeTable {
     pub fn push(&mut self, descriptor: TypeDescriptor) {
         if let Some(index) = self.index.get_mut() {
             let position = self.entries.len();
-            let first_id = *index.by_id.entry(descriptor.id).or_insert(position) == position;
+            let first_id = index.insert_first(descriptor.id, position) == position;
             if let Some(dispatch) = index.dispatch.get_mut() {
                 dispatch.insert(position, &descriptor, first_id);
             }
@@ -1278,7 +1311,7 @@ impl VbcModule {
     /// The first descriptor declaring this ID. Descriptor IDs may be sparse,
     /// duplicated, or in the builtin range, and are never vector positions.
     pub fn type_index_by_id(&self, id: TypeId) -> Option<usize> {
-        self.types.positions().by_id.get(&id).copied()
+        self.types.positions().get(id)
     }
 
     /// The decoded tables are complete. ID-only checks should not allocate
@@ -1307,7 +1340,7 @@ impl VbcModule {
     /// Gets the first descriptor by ID, including IDs in the builtin range.
     pub fn get_type(&self, id: TypeId) -> Option<&TypeDescriptor> {
         if let Some(index) = self.types.index.get() {
-            return index.by_id.get(&id).map(|&position| &self.types[position]);
+            return index.get(id).map(|position| &self.types[position]);
         }
         self.types.iter().find(|desc| desc.id == id)
     }
@@ -4337,17 +4370,22 @@ pub fn is_abstract_operator_method(bare: &str) -> bool {
 // String Table
 // ============================================================================
 
+const STRING_PAGE_DENSE_LIMIT: usize = 65_536;
+
 /// Every spelling starts with a four-byte length, so two starts can never
 /// share a four-byte interval. Keep only occupied pages of 32 intervals.
 /// Even a very large spelling costs one bit on its starting page.
-#[derive(Debug, Clone)]
+#[derive(Debug, Default, Clone, Copy)]
 struct StringPage {
     first: u32,
     starts: u32,
 }
 
 #[derive(Debug, Default, Clone)]
-struct StringPositions(Map<u32, StringPage>);
+struct StringPositions {
+    dense: List<StringPage>,
+    overflow: Map<u32, StringPage>,
+}
 
 impl StringPositions {
     #[inline]
@@ -4359,11 +4397,23 @@ impl StringPositions {
     /// The table is append-only in strictly increasing serialized order.
     fn append(&mut self, id: StringId, position: usize) {
         let (page, bit) = Self::address(id);
-        let row = self.0.entry(page).or_insert(StringPage {
-            // Each preceding length prefix takes four bytes of the u32 extent.
-            first: position as u32,
-            starts: 0,
-        });
+        let idx = page as usize;
+        let row = if idx < STRING_PAGE_DENSE_LIMIT {
+            if idx >= self.dense.len() {
+                self.dense.resize(idx + 1, StringPage::default());
+            }
+            let slot = &mut self.dense[idx];
+            if slot.starts == 0 {
+                slot.first = position as u32;
+            }
+            slot
+        } else {
+            self.overflow.entry(page).or_insert(StringPage {
+                // Each preceding length prefix takes four bytes of the u32 extent.
+                first: position as u32,
+                starts: 0,
+            })
+        };
         debug_assert_eq!(row.starts & bit, 0);
         debug_assert_eq!((row.first + row.starts.count_ones()) as usize, position);
         row.starts |= bit;
@@ -4374,7 +4424,13 @@ impl StringPositions {
     #[inline]
     fn candidate(&self, id: StringId) -> Option<usize> {
         let (page, bit) = Self::address(id);
-        let row = self.0.get(&page)?;
+        let row = if let Some(slot) = self.dense.get(page as usize) {
+            slot
+        } else if !self.overflow.is_empty() {
+            self.overflow.get(&page)?
+        } else {
+            return None;
+        };
         if row.starts & bit == 0 {
             return None;
         }

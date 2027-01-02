@@ -111,14 +111,13 @@ fn eligible(state: &InterpreterState, function: FunctionId) -> bool {
     transient::verified_entry(state, function) && ordinary_execution(state)
 }
 
+#[inline]
 fn ordinary_execution(state: &InterpreterState) -> bool {
     !state.task_may_suspend
         && !state.turn_yielded
         && !state.config.trace_enabled
         && state.hessian_input.is_none()
-        && env_flags::dispatch_trace_mask() == 0
-        && !env_flags::is_set(env_flags::Flag::TrapSelfref)
-        && !env_flags::is_set(env_flags::Flag::TraceListrepr)
+        && env_flags::ordinary_execution_flags_clear()
 }
 
 // Frame offsets are logical. CBGR generations belong to the active

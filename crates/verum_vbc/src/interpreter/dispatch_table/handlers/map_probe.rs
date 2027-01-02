@@ -702,6 +702,114 @@ pub(crate) fn is_canonical_maybe_sum(module: &crate::module::VbcModule, tid: Typ
     has_none && has_some
 }
 
+/// Cached immutable module-level classification for synchronous stdlib method
+/// fast-paths at `method_dispatch::enter_method_frame`.
+///
+/// Keyed by `FunctionId` per active linked image (reset whenever module bindings
+/// change), eliminating repeated `StringTable` / `TypeTable` / `WellKnownType`
+/// metadata validation on hot `Map.{get,insert}`, `Maybe.{unwrap_or,unwrap}`,
+/// and `List.join` calls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DirectMethodKind {
+    None,
+    ListJoin,
+    MapGet { map_tid: TypeId, maybe_tid: TypeId },
+    MapInsert { map_tid: TypeId, maybe_tid: TypeId },
+    MaybeUnwrapOr { maybe_tid: TypeId },
+    MaybeUnwrap { maybe_tid: TypeId },
+}
+
+/// Classify `target` strictly from its module declarations (immutable for the
+/// lifetime of the linked image).
+#[cold]
+pub(crate) fn classify_direct_method(
+    module: &crate::module::VbcModule,
+    target: crate::module::FunctionId,
+) -> DirectMethodKind {
+    use verum_common::well_known_types::WellKnownType as WKT;
+
+    let Some(f) = module.get_function(target) else {
+        return DirectMethodKind::None;
+    };
+    if !f.has_definition() {
+        return DirectMethodKind::None;
+    }
+    let Some(name) = module.get_string(f.name) else {
+        return DirectMethodKind::None;
+    };
+    match name {
+        "core.collections.list.List.join" => {
+            if f.parent_type
+                .and_then(|id| module.declared_runtime_carrier(id))
+                == Some(WKT::List)
+            {
+                DirectMethodKind::ListJoin
+            } else {
+                DirectMethodKind::None
+            }
+        }
+        "core.collections.map.Map.get" => {
+            let Some(map_tid) = f
+                .parent_type
+                .filter(|id| module.declared_runtime_carrier(*id) == Some(WKT::Map))
+            else {
+                return DirectMethodKind::None;
+            };
+            match &f.return_type {
+                TypeRef::Instantiated { base, .. } | TypeRef::Concrete(base)
+                    if is_canonical_maybe_sum(module, *base) =>
+                {
+                    DirectMethodKind::MapGet {
+                        map_tid,
+                        maybe_tid: *base,
+                    }
+                }
+                _ => DirectMethodKind::None,
+            }
+        }
+        "core.collections.map.Map.insert" => {
+            let Some(map_tid) = f
+                .parent_type
+                .filter(|id| module.declared_runtime_carrier(*id) == Some(WKT::Map))
+            else {
+                return DirectMethodKind::None;
+            };
+            match &f.return_type {
+                TypeRef::Instantiated { base, .. } | TypeRef::Concrete(base)
+                    if is_canonical_maybe_sum(module, *base) =>
+                {
+                    DirectMethodKind::MapInsert {
+                        map_tid,
+                        maybe_tid: *base,
+                    }
+                }
+                _ => DirectMethodKind::None,
+            }
+        }
+        "core.base.maybe.Maybe.unwrap_or" => {
+            if let Some(maybe_tid) = f
+                .parent_type
+                .filter(|id| is_canonical_maybe_sum(module, *id))
+            {
+                DirectMethodKind::MaybeUnwrapOr { maybe_tid }
+            } else {
+                DirectMethodKind::None
+            }
+        }
+        "core.base.maybe.Maybe.unwrap" => {
+            if let Some(maybe_tid) = f
+                .parent_type
+                .filter(|id| is_canonical_maybe_sum(module, *id))
+            {
+                DirectMethodKind::MaybeUnwrap { maybe_tid }
+            } else {
+                DirectMethodKind::None
+            }
+        }
+        _ => DirectMethodKind::None,
+    }
+}
+
 #[inline]
 fn pre_check_direct_map_state(state: &InterpreterState) -> bool {
     !(state.config.count_instructions
@@ -837,13 +945,12 @@ fn validate_owned_text_key(
     if key_val.is_cbgr_regref() {
         return Ok(None);
     }
-    let Some(view) = text_storage::CheckedTextBytes::direct(state, key_val)? else {
+    let Some((view, heap_storage)) = text_storage::CheckedTextBytes::direct_with_storage(state, key_val)? else {
         return Ok(None);
     };
-    if key_val.is_small_string() {
+    let Some(storage) = heap_storage else {
         return Ok(Some((view, None)));
-    }
-    let storage = text_storage::TextStorage::checked(state, key_val)?;
+    };
     storage.validate_release(state)?;
     let owned = if storage
         .object

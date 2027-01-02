@@ -565,6 +565,11 @@ pub struct InterpreterState {
     /// Cached verification of canonical `core.collections.map.Map` + `Slot`
     /// 4-word record layouts for the active linked image.
     pub(super) canonical_map_layout: Option<(crate::types::TypeId, bool)>,
+    /// Cached immutable method classification for synchronous stdlib fast-paths
+    /// (`List.join`, `Map.{get,insert}`, `Maybe.{unwrap_or,unwrap}`), keyed by
+    /// `FunctionId` and cleared on every image rebind.
+    pub(super) direct_method_cache:
+        super::AddrTable<FunctionId, super::dispatch_table::handlers::map_probe::DirectMethodKind>,
     /// Bounded monomorphic typed closure plans. No value or heap authority.
     pub(super) typed_call: Option<Box<super::dispatch_table::handlers::typed_calls::Plan>>,
     /// Single-use ownership evidence for locally consumed scalar sums.
@@ -3115,6 +3120,7 @@ impl InterpreterState {
             conventions: Default::default(),
             drop_plans: None,
             canonical_map_layout: None,
+            direct_method_cache: super::AddrTable::new(),
             typed_call: None,
             direct_calls: Default::default(),
             transient: Default::default(),
@@ -3363,6 +3369,7 @@ impl InterpreterState {
         self.conventions = Default::default();
         self.drop_plans = None;
         self.canonical_map_layout = None;
+        self.direct_method_cache.clear();
         self.typed_call = None;
         self.clear_resolution();
         self.clear_literal_cache();
