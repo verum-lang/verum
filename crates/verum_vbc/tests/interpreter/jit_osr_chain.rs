@@ -516,6 +516,33 @@ fn check_three_loops(case: Case, after: i64) {
 }
 
 #[test]
+fn a_probed_loop_ordinal_never_authorizes_a_different_pc_or_a_revoked_group() {
+    if !host_supports_native_jit() {
+        return;
+    }
+    let m = image(Case::Straight);
+    let loops = verify::verify_osr_loop_regions(&m, ENTRY, &m.typed_facts);
+    let mut cache = JitCache::new(&m, 1);
+    cache.select_metering(false);
+    assert!(cache.get_or_compile(&m, ENTRY).is_none());
+    let pc = loops[1].entry_pc;
+    let pending = cache.osr_site(&m, ENTRY, pc).unwrap();
+    assert!(matches!(pending, OsrSite::Prepare));
+    cache.prepare_osr_site(&m, ENTRY, pending);
+    let site = cache.osr_site(&m, ENTRY, pc).unwrap();
+    assert!(matches!(site, OsrSite::Installed(_)));
+    let entry = cache.installed_osr_loop(ENTRY, pc, site).unwrap();
+    assert_eq!(entry.entry_pc, pc);
+    assert!(cache.installed_osr_loop(ENTRY, loops[0].entry_pc, site).is_none());
+    assert!(cache.installed_osr_loop(ENTRY, pc + 64, site).is_none());
+    assert!(cache.installed_osr_loop(ENTRY, pc, OsrSite::Installed(usize::MAX)).is_none());
+    assert!(cache.osr_site(&image(Case::Straight), ENTRY, pc).is_none());
+    cache.select_metering(true);
+    assert!(cache.installed_osr_loop(ENTRY, pc, site).is_none());
+    assert!(cache.osr_site(&m, ENTRY, pc).is_none());
+}
+
+#[test]
 fn each_backedge_retains_its_own_fuel_resume_pc_and_live_state() {
     if !host_supports_native_jit() {
         return;

@@ -1109,6 +1109,14 @@ struct OsrGroup {
     entries: List<CompiledOsrLoop>,
 }
 
+// A hint lives only across the handoff from the shared cache probe to
+// exclusive execution. Never carry a code pointer, frame or live view.
+#[derive(Clone, Copy)]
+enum OsrSite {
+    Prepare,
+    Installed(usize),
+}
+
 impl OsrGroup {
     fn new(entries: List<CompiledOsrLoop>) -> Self {
         debug_assert!(entries.windows(2).all(|pair| pair[0].entry_pc < pair[1].entry_pc));
@@ -1117,13 +1125,11 @@ impl OsrGroup {
     }
 
     #[inline]
-    fn find(&self, pc: u32) -> Option<&CompiledOsrLoop> {
+    fn locate(&self, pc: u32) -> Option<usize> {
         if self.occupied & 1u64.wrapping_shl(pc) == 0 {
             return None;
         }
-        let entries = self.entries.as_slice();
-        let index = entries.binary_search_by_key(&pc, |e| e.entry_pc).ok()?;
-        Some(&entries[index])
+        self.entries.binary_search_by_key(&pc, |e| e.entry_pc).ok()
     }
 }
 
@@ -1356,13 +1362,18 @@ impl JitCache {
         func_id: FunctionId,
         pc: u32,
     ) -> bool {
+        self.osr_site(module, func_id, pc).is_some()
+    }
+
+    #[inline]
+    fn osr_site(&self, module: &Arc<VbcModule>, id: FunctionId, pc: u32) -> Option<OsrSite> {
         if !self.is_bound_to(module) {
-            return false;
+            return None;
         }
-        match self.slots.get(func_id.0 as usize) {
-            Some(JitSlot::CheckLoops(_)) => true,
-            Some(JitSlot::Loops(group)) => self.loop_groups[*group].find(pc).is_some(),
-            _ => false,
+        match self.slots.get(id.0 as usize)? {
+            JitSlot::CheckLoops(_) => Some(OsrSite::Prepare),
+            JitSlot::Loops(group) => self.loop_groups[*group].locate(pc).map(OsrSite::Installed),
+            _ => None,
         }
     }
 
@@ -1374,17 +1385,34 @@ impl JitCache {
         func_id: FunctionId,
         entry_pc: u32,
     ) -> Option<&CompiledOsrLoop> {
-        if !self.is_bound_to(module) {
+        let site = self.osr_site(module, func_id, entry_pc)?;
+        self.prepare_osr_site(module, func_id, site);
+        self.installed_osr_loop(func_id, entry_pc, site)
+    }
+
+    #[inline]
+    fn prepare_osr_site(&mut self, module: &VbcModule, id: FunctionId, site: OsrSite) {
+        let idx = id.0 as usize;
+        if let OsrSite::Prepare = site
+            && let Some(JitSlot::CheckLoops(candidate)) = self.slots.get(idx)
+        {
+            self.compile_osr_slot(module, idx, *candidate);
+        }
+    }
+
+    // Metering changes can revoke all installations between probe and use.
+    // Select the current function's table again and require the exact PC.
+    #[inline]
+    fn installed_osr_loop(&self, id: FunctionId, pc: u32, site: OsrSite) -> Option<&CompiledOsrLoop> {
+        let JitSlot::Loops(group) = self.slots.get(id.0 as usize)? else {
             return None;
-        }
-        let idx = func_id.0 as usize;
-        if let JitSlot::CheckLoops(candidate) = self.slots.get(idx)? {
-            self.compile_osr_slot(module.as_ref(), idx, *candidate);
-        }
-        match self.slots[idx] {
-            JitSlot::Loops(group) => self.loop_groups[group].find(entry_pc),
-            _ => None,
-        }
+        };
+        let group = &self.loop_groups[*group];
+        let index = match site {
+            OsrSite::Prepare => group.locate(pc)?,
+            OsrSite::Installed(index) => index,
+        };
+        group.entries.get(index).filter(|entry| entry.entry_pc == pc)
     }
 
     fn compile_osr_slot(
@@ -2739,8 +2767,26 @@ fn chain_views_disjoint(params: &[VerifiedArrayViewParam], views: &[JitArrayView
 /// Attempt OSR at the charged header of the current frame. A preceding
 /// region can suggest a site, but cannot supply the next site's identity,
 /// registers or live views across a constructor or other VM operation.
+#[inline]
 pub(crate) fn try_execute_live_osr_loop(
     state: &mut InterpreterState,
+    max_instructions: u64,
+    timeout_deadline: Option<Instant>,
+) -> InterpreterResult<LiveJitStep> {
+    // A miss stays outside the native window's stack frame. The same cache
+    // remains in state until take_active_baseline_jit rechecks permission.
+    let Some(site) = state.active_baseline_jit().and_then(|cache| {
+        let frame = state.call_stack.current()?;
+        cache.osr_site(&state.module, frame.function, frame.pc)
+    }) else {
+        return Ok(LiveJitStep::Skipped);
+    };
+    execute_osr_site(state, site, max_instructions, timeout_deadline)
+}
+
+fn execute_osr_site(
+    state: &mut InterpreterState,
+    site: OsrSite,
     max_instructions: u64,
     timeout_deadline: Option<Instant>,
 ) -> InterpreterResult<LiveJitStep> {
@@ -2782,13 +2828,8 @@ pub(crate) fn try_execute_live_osr_loop(
         let allowance = live_allowance(state, max_instructions);
         let metered = allowance.is_some();
         cache.select_metering(metered);
-        let Some(_) = cache.get_or_compile_osr_loop(&state.module, func_id, entry_pc) else {
-            return Ok(LiveJitStep::Skipped);
-        };
-        let JitSlot::Loops(group_idx) = cache.slots[func_id.0 as usize] else {
-            return Ok(LiveJitStep::Skipped);
-        };
-        let Some(loop_entry) = cache.loop_groups[group_idx].find(entry_pc) else {
+        cache.prepare_osr_site(&state.module, func_id, site);
+        let Some(loop_entry) = cache.installed_osr_loop(func_id, entry_pc, site) else {
             return Ok(LiveJitStep::Skipped);
         };
         let jit_slots = cache.slots.as_slice();

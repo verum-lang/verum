@@ -186,7 +186,7 @@ fn a_clean_exit_runs_two_vm_fills_before_borrowing_the_new_owners() {
         let generation = s.registers.get_generation(slot);
         let before = s.baseline_jit().unwrap().live_frame_exits();
         let exits = before.returned;
-        let outcome = advance(s, &module.bytecode, ENTRY, budget, None);
+        let outcome = advance(s, &module.bytecode, budget, None);
         if remaining == 105 {
             // Last push committed. Inc and both retirements are still unpaid.
             assert!(matches!(outcome,
@@ -363,7 +363,7 @@ fn only_a_clean_osr_continuation_can_finish_a_fill_before_a_deadline_poll() {
             let slot = s.reg_base() + u32::from(SEED.0);
             let generation = s.registers.get_generation(slot);
             let outcome = if continuation {
-                advance(s, &module.bytecode, ENTRY, budget, deadline)
+                advance(s, &module.bytecode, budget, deadline)
             } else {
                 // Same warm site, OSR exit, budget and elapsed deadline.
                 // Entering through the ordinary table carries no grant.

@@ -2020,7 +2020,6 @@ fn dispatch_until_return_inner(
                 if regions & START_OSR != 0
                     && !state.task_may_suspend
                     && (entry_depth == 0 || state.call_stack.depth() > entry_depth)
-                    && state.baseline_jit_may_osr(func_id, pc as u32)
                 {
                     match crate::jit::try_execute_live_osr_loop(
                         state,
@@ -2033,7 +2032,7 @@ fn dispatch_until_return_inner(
                                 feature = "heap_census",
                                 feature = "portable_loops",
                             )) && let Some(outcome) = osr_construction::advance(
-                                state, cached_bc, func_id, max_instructions, timeout_deadline,
+                                state, cached_bc, max_instructions, timeout_deadline,
                             )? {
                                 break 'dispatch outcome;
                             }

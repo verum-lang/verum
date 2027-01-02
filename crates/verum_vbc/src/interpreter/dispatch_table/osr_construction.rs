@@ -3,7 +3,7 @@
 //! A miss returns the exact unpaid PC, never a restart of the old loop.
 
 use super::{
-    DispatchResult, FunctionId, InterpreterResult, InterpreterState, NARROW_DISPATCH_TABLE,
+    DispatchResult, InterpreterResult, InterpreterState, NARROW_DISPATCH_TABLE,
     REGION_START, START_OSR, START_READERS, START_SCALAR, charge_step, handlers,
     return_channel::DispatchStatus, take_jit_runtime_error,
 };
@@ -44,7 +44,6 @@ impl PostOsrPoll {
 pub(super) fn advance(
     state: &mut InterpreterState,
     body: &[u8],
-    function: FunctionId,
     max: u64,
     deadline: Option<Instant>,
 ) -> InterpreterResult<Option<Outcome>> {
@@ -79,7 +78,7 @@ pub(super) fn advance(
         if let Some(stop) = charge_step(state, max, deadline) {
             return Err(stop.error::<true>(state, max));
         }
-        if routes & START_OSR != 0 && state.baseline_jit_may_osr(function, pc as u32) {
+        if routes & START_OSR != 0 {
             // The normal entry point reacquires every view from the current
             // frame, including any owner replaced or created by a constructor.
             match crate::jit::try_execute_live_osr_loop(state, max, deadline)? {

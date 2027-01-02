@@ -1817,7 +1817,7 @@ fn fitting_seed_initializes_spare_slots_and_refuses_an_unpaid_poll() {
             s.dispatch_deadline = deadline;
             let image = s.module.clone();
             assert!(
-                osr_construction::advance(s, &image.bytecode, ID, 0, deadline)
+                osr_construction::advance(s, &image.bytecode, 0, deadline)
                     .unwrap()
                     .is_none()
             );
