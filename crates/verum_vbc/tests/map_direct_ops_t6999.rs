@@ -1591,3 +1591,155 @@ public fn exercise_child_oob_unwind(rows: List<Text>) -> Int {
         "bridge must record the child runtime error"
     );
 }
+
+#[test]
+fn osr_map_get_drop_checks_the_entire_typed_work_before_retiring() {
+    use verum_vbc::Value;
+    use verum_vbc::interpreter::{InterpreterConfig, InterpreterError, InterpreterImage};
+    use verum_vbc::jit::{JitPolicy, host_supports_native_jit, verify::verify_osr_loop_regions};
+    use verum_vbc::serialize::serialize_interpreter_cache;
+    use verum_vbc::typed_facts::TypedExecutionFacts;
+    use verum_vbc::types::TypeRef;
+
+    // Keep Map construction and release out of the limited region. Only
+    // the immediate Text copy and destruction of the lookup result remain.
+    let source = [
+        DIRECT_MAP_SOURCE,
+        r#"
+public fn seed_map() -> Map<Text, Int> {
+    let mut table: Map<Text, Int> = Map {
+        len: 0, cap: 0, entries: 0 as *mut Slot<Text, Int>, tombstones: 0,
+    };
+    let _ = table.insert("hit", 17);
+    table
+}
+
+public fn discard_results(table: Map<Text, Int>, key: Text, n: Int) -> Map<Text, Int> {
+    let mut i = 0;
+    while i < n {
+        let _ = table.get(key);
+        i = i + 1;
+    }
+    table
+}
+"#,
+    ]
+    .concat();
+    let mut module = compile("core.collections.map", &source).expect("compile map budget probe");
+    module.typed_facts = TypedExecutionFacts::derive_for_module(&module);
+    let seed = find_fn(&module, "seed_map");
+    let probe = find_fn(&module, "discard_results");
+    let loops = verify_osr_loop_regions(&module, probe, &module.typed_facts);
+    assert!(
+        loops.iter().any(|entry| {
+            let body = &entry.region.instructions;
+            body.iter().any(|op| op.direct_method_idx.is_some())
+                && body.iter().any(|op| {
+                    !op.deopt_to_tier0
+                        && matches!(&op.instr, I::DropTyped {
+                        type_ref: TypeRef::Instantiated { args, .. }, ..
+                    } if args.as_slice() == [TypeRef::Concrete(TypeId::INT)])
+                })
+        }),
+        "the probe must exercise a native CallM and a native Maybe<Int> drop"
+    );
+
+    let bytes = serialize_interpreter_cache(&mut module).unwrap();
+    const TRIPS: i64 = 64;
+    let run = |policy, key: &str, budget, timeout_ms| {
+        let mut image = InterpreterImage::decode_cache(&bytes).unwrap();
+        image.prepare_dispatch();
+        let mut cfg = InterpreterConfig::default();
+        cfg.jit_policy = policy;
+        cfg.max_instructions = 0;
+        // An active deadline also requests metering. The direct CallM
+        // bridge is only admitted to unmetered regions.
+        cfg.timeout_ms = timeout_ms;
+        let mut vm = image.instantiate(cfg).unwrap();
+        let map = vm
+            .execute_function(seed)
+            .expect("seed map before imposing the limit");
+        let counters = |vm: &Interpreter| {
+            vm.state.baseline_jit().map_or((0, 0, 0), |cache| {
+                let exits = cache.live_frame_exits();
+                (
+                    cache.runtime_bridge_stats().native_continuations,
+                    exits.returned,
+                    exits.deoptimized,
+                )
+            })
+        };
+        let (before, returns, deopts) = counters(&vm);
+        let owners = vm.state.heap.object_count();
+        vm.state.config.typed_copy_limits.max_work = budget;
+        let result = vm.execute_function_with_args(
+            probe,
+            &[
+                map,
+                Value::from_small_string(key).unwrap(),
+                Value::from_i64(TRIPS),
+            ],
+        );
+        let denied = match result {
+            Err(InterpreterError::InvalidOperand { message })
+                if message.contains("typed destruction exceeds its runtime work budget") =>
+            {
+                true
+            }
+            Ok(returned) => {
+                assert_eq!(returned.to_bits(), map.to_bits());
+                false
+            }
+            other => panic!("unexpected probe result for {key}/{budget}: {other:?}"),
+        };
+        let (after, returned, deoptimized) = counters(&vm);
+        (
+            denied,
+            vm.state.heap.object_count() - owners,
+            (after - before, returned - returns, deoptimized - deopts),
+        )
+    };
+
+    // Each independent pass charges the root and the final release.
+    // Some also visits its field even when that field has trivial cleanup.
+    for (key, required) in [("miss", 2), ("hit", 3)] {
+        for budget in [required, required - 1] {
+            let (denied, retained, _) = run(JitPolicy::Disabled, key, budget, 0);
+            assert_eq!(denied, budget < required);
+            assert_eq!(
+                retained,
+                usize::from(denied),
+                "refusal must keep the Maybe alive"
+            );
+            if host_supports_native_jit() {
+                let (native_denied, native_retained, native) =
+                    run(JitPolicy::AllowNative, key, budget, 0);
+                assert_eq!(
+                    (native_denied, native_retained),
+                    (denied, retained),
+                    "{key}/{budget}"
+                );
+                let (continued, returned, deoptimized) = native;
+                if denied {
+                    // Map.get succeeded and published the Maybe. DropTyped
+                    // must transfer to its own PC before retiring the owner.
+                    assert!(
+                        continued > 0 && deoptimized > 0,
+                        "{key}/{budget}: {native:?}"
+                    );
+                } else {
+                    // At least Map.get and DropTyped on every iteration.
+                    assert!(
+                        continued >= 2 * TRIPS as u64 && returned > 0,
+                        "{key}/{budget}: {native:?}"
+                    );
+                }
+                // Preserve the observable refusal in a metered run, even
+                // when the direct-method OSR region is unavailable.
+                let (poll_denied, poll_retained, _) =
+                    run(JitPolicy::AllowNative, key, budget, 30_000);
+                assert_eq!((poll_denied, poll_retained), (denied, retained));
+            }
+        }
+    }
+}

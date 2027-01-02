@@ -108,6 +108,13 @@ pub enum DropPlan {
 }
 
 impl DropPlan {
+    /// Each pass visits the owner, every immediate field (even Ignore),
+    /// and the final release. The caller has checked the bounded arity.
+    #[inline]
+    pub(crate) const fn flat_owner_work(arity: usize) -> usize {
+        arity + 2
+    }
+
     /// Element witness for the standard List declaration. A native backing
     /// encoding alone cannot authorize destruction as a List of this type.
     pub fn list_element<'a>(&'a self, module: &VbcModule) -> Result<Option<&'a TypeRef>, Text> {

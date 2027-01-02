@@ -1113,33 +1113,46 @@ pub(crate) fn try_direct_map_insert_text_scalar_hit(
     Ok(Some((previous, key_freed)))
 }
 
-/// Checked synchronous consumer for `core.base.maybe.Maybe.{unwrap_or, unwrap}<Scalar>`.
-///
-/// Validates a live unprojected `Maybe` variant header, frees the consumed
-/// `Maybe` allocation, and returns the payload (`Some`) or `default_val` (`None`).
-/// Declines (`Ok(None)`, zero mutations) on `unwrap()` of `None`, metered/traced
-/// execution, projected/mutable-ref storage, or non-canonical representations.
-pub(crate) fn try_direct_maybe_unwrap_scalar(
+/// Project a scalar payload into the caller's representation before consuming
+/// the owner. A failed projection or an empty `unwrap()` leaves Tier 0 in
+/// possession of the original receiver at the call PC.
+#[inline]
+pub(crate) fn try_direct_maybe_unwrap_scalar<T>(
     state: &mut InterpreterState,
     maybe_val: Value,
-    default_val: Option<Value>,
+    default_val: Option<T>,
     maybe_tid: TypeId,
-) -> InterpreterResult<Option<Value>> {
-    if !pre_check_direct_map_state(state)
-        || !maybe_val.is_regular_ptr()
-        || maybe_val.is_nil()
-        || !state.heap.contains(maybe_val.as_ptr())
-    {
-        return Ok(None);
+    project: impl FnOnce(Value) -> Option<T>,
+) -> Option<T> {
+    if !pre_check_direct_map_state(state) {
+        return None;
     }
-    let ptr = maybe_val.as_ptr::<super::super::super::heap::ObjectHeader>();
+    consume_scalar_maybe(state, maybe_val, default_val, maybe_tid, project)
+}
+
+/// Shared preflight and commit for direct calls and native DropTyped.
+/// The projection may inspect the scalar only. Drop discards it and supplies
+/// an empty result for either variant.
+#[inline]
+pub(crate) fn consume_scalar_maybe<T>(
+    state: &mut InterpreterState,
+    maybe_val: Value,
+    default_val: Option<T>,
+    maybe_tid: TypeId,
+    project: impl FnOnce(Value) -> Option<T>,
+) -> Option<T> {
+    if !maybe_val.is_regular_ptr() || maybe_val.is_nil() {
+        return None;
+    }
+    let backing = state.heap.exact_backing(maybe_val.as_ptr())?;
+    let ptr = backing.owner?.cast::<super::super::super::heap::ObjectHeader>();
     let addr = ptr as usize;
     if (!state.cbgr_mutable_ptrs.is_empty() && state.cbgr_mutable_ptrs.contains(&addr))
         || state.heap.has_projections(addr)
     {
-        return Ok(None);
+        return None;
     }
-    // SAFETY: `state.heap.contains(ptr)` proved a live managed allocation.
+    // SAFETY: exact_backing supplied the live allocation's header.
     let header = unsafe { &*ptr };
     if !header.is_valid()
         || header.generation == 0
@@ -1150,22 +1163,19 @@ pub(crate) fn try_direct_maybe_unwrap_scalar(
             .flags
             .contains(super::super::super::heap::ObjectFlags::MODULE_LITERAL)
         || header.size < 8
+        || backing.payload_size? != header.size as usize
     {
-        return Ok(None);
+        return None;
     }
-    // SAFETY: `header.size >= 8` covers `[tag: u32, field_count: u32]`.
-    let payload_base = unsafe {
-        maybe_val
-            .as_ptr::<u8>()
-            .add(super::super::super::heap::OBJECT_HEADER_SIZE)
+    // SAFETY: both the allocation and declared extent cover the tag and arity.
+    let (tag, field_count) = unsafe {
+        (backing.data.cast::<u32>().read(), backing.data.add(4).cast::<u32>().read())
     };
-    let tag = unsafe { payload_base.cast::<u32>().read() };
-    let field_count = unsafe { payload_base.add(4).cast::<u32>().read() };
     if header.type_id != TypeId::MAYBE
         && header.type_id != maybe_tid
         && header.type_id.0 != 0x8000u32.saturating_add(tag)
     {
-        return Ok(None);
+        return None;
     }
     let some_tag = verum_common::well_known_types::maybe_success_tag();
     let none_tag = verum_common::well_known_types::maybe_none_tag();
@@ -1173,20 +1183,32 @@ pub(crate) fn try_direct_maybe_unwrap_scalar(
         && field_count == 1
         && header.size as usize == 8 + std::mem::size_of::<Value>()
     {
-        // SAFETY: `header.size == 16` covers the single `Value` payload slot at +8.
-        unsafe { payload_base.add(8).cast::<Value>().read() }
-    } else if tag == none_tag && field_count == 0 && header.size == 8 {
-        match default_val {
-            Some(def) => def,
-            None => return Ok(None),
+        // SAFETY: the 16-byte payload includes the complete field at +8.
+        let payload = unsafe { backing.data.add(8).cast::<Value>().read() };
+        if !(payload.is_int()
+            || payload.is_float()
+            || payload.is_nan_float()
+            || payload.is_bool()
+            || payload.is_unit())
+        {
+            return None;
         }
+        project(payload)?
+    } else if tag == none_tag && field_count == 0 && header.size == 8 {
+        default_val?
     } else {
-        return Ok(None);
+        return None;
     };
-    // SAFETY: `ptr` is a live, unprojected, non-literal managed variant allocation
-    // exclusively owned by this by-value `Maybe<Scalar>` method call.
-    let obj = unsafe { super::super::super::heap::Object::from_raw(ptr) }
-        .ok_or_else(|| invalid("missing Maybe variant owner"))?;
-    unsafe { state.heap.free(obj) };
-    Ok(Some(result))
+    if state.config.typed_copy_limits.max_work
+        < crate::drop_plan::DropPlan::flat_owner_work(field_count as usize)
+    {
+        return None;
+    }
+    // SAFETY: this is the unprojected owner of the checked scalar variant.
+    // All refusals precede this point. No guest code ran during validation.
+    unsafe {
+        let owner = super::super::super::heap::Object::from_raw(ptr)?;
+        state.heap.free(owner);
+    }
+    Some(result)
 }

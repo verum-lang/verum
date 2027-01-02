@@ -1384,7 +1384,8 @@ fn enter_method_frame(
                         receiver,
                         Some(default_val),
                         maybe_tid,
-                    )? {
+                        Some,
+                    ) {
                         super::cbgr::retire_register(&mut state.registers, base, receiver_reg);
                         state.set_reg(dst, val);
                         return Ok(DispatchResult::Continue);
@@ -1403,7 +1404,8 @@ fn enter_method_frame(
                         receiver,
                         None,
                         maybe_tid,
-                    )? {
+                        Some,
+                    ) {
                         super::cbgr::retire_register(&mut state.registers, base, receiver_reg);
                         state.set_reg(dst, val);
                         return Ok(DispatchResult::Continue);

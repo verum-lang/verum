@@ -42,7 +42,7 @@ pub(super) fn flat_work(module: &VbcModule, ty: &TypeRef, plan: &DropPlan) -> Ma
                 }
             }
             // Each independent walk charges the root, every field and the free.
-            Some(fields.len() + 2)
+            Some(DropPlan::flat_owner_work(fields.len()))
         }
         DropPlan::Sum { owner, variants } => {
             if *owner == TypeId::TUPLE
@@ -63,7 +63,7 @@ pub(super) fn flat_work(module: &VbcModule, ty: &TypeRef, plan: &DropPlan) -> Ma
             // Conservative upper bound across all variants (root + max_fields + free).
             // Tight budgets below this bound fall back to `validate_typed_drop` so
             // exact per-variant work limits remain preserved.
-            Some(max_fields + 2)
+            Some(DropPlan::flat_owner_work(max_fields))
         }
         _ => None,
     }

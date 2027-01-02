@@ -228,3 +228,156 @@ fn inline_queries_preserve_raw_nul_gaps_and_partial_utf8_bytes() {
     }
     assert!(ctx.text_cache.iter().all(|slot| slot.bits == 0));
 }
+
+#[test]
+fn maybe_drop_underfunded_after_call_keeps_owner_and_generation_for_retry() {
+    use verum_common::well_known_types::{maybe_none_tag, maybe_success_tag};
+
+    let mut state = frame();
+    let initial = state.heap.allocated();
+    for (some, required) in [(false, 2), (true, 3)] {
+        // Allocate exactly as jit_rt_direct_method does after Map.get.
+        let value = if some {
+            method_dispatch::alloc_variant_with_payload(
+                &mut state,
+                TypeId::MAYBE,
+                maybe_success_tag(),
+                Value::from_i64(17),
+            )
+        } else {
+            method_dispatch::alloc_unit_variant(&mut state, TypeId::MAYBE, maybe_none_tag())
+        }
+        .unwrap();
+        state.set_reg(Reg(0), value);
+        let bytes = state.heap.allocated();
+        let generation = state.registers.get_generation(0);
+        for work in 0..=required {
+            state.config.typed_copy_limits.max_work = work;
+            let mut ctx =
+                JitRuntimeContext::new(&mut state, 0, &[], &[], &mut [], &[], 0, 0, false, None);
+            ctx.out_value = SENTINEL;
+            // SAFETY: the context owns the live frame for this call. Every
+            // refused attempt must leave the same variant intact for retry.
+            let code = unsafe {
+                jit_rt_drop_typed_maybe_scalar(
+                    &mut ctx,
+                    pack_pc_meta(0, PC),
+                    value.to_bits() as i64,
+                    i64::from(TypeId::MAYBE.0),
+                )
+            };
+            assert!(ctx.pending_error.is_none());
+            if work < required {
+                assert_eq!(code, BRIDGE_DEOPT_AT_PC, "some={some}, work={work}");
+                assert_eq!(ctx.out_value, SENTINEL);
+                assert_eq!(state.pc(), 3);
+                assert_eq!(state.get_reg(Reg(0)).to_bits(), value.to_bits());
+                assert_eq!(state.registers.get_generation(0), generation);
+                assert_eq!(state.heap.allocated(), bytes);
+                assert!(state.heap.contains(value.as_ptr()));
+            } else {
+                assert_eq!(code, BRIDGE_OK);
+                assert_eq!(ctx.out_value as u64, Value::unit().to_bits());
+                assert!(state.get_reg(Reg(0)).is_unit());
+                assert_ne!(state.registers.get_generation(0), generation);
+                assert_eq!(state.heap.allocated(), initial);
+            }
+        }
+    }
+}
+
+#[test]
+fn direct_unwrap_respects_the_same_budget_as_the_variant_drop() {
+    use verum_common::well_known_types::{maybe_none_tag, maybe_success_tag};
+
+    let mut state = frame();
+    state.config.max_instructions = 0;
+    let before = state.heap.allocated();
+    for (some, work) in [(false, 2), (true, 3)] {
+        let value = if some {
+            method_dispatch::alloc_variant_with_payload(
+                &mut state,
+                TypeId::MAYBE,
+                maybe_success_tag(),
+                Value::from_i64(17),
+            )
+        } else {
+            method_dispatch::alloc_unit_variant(&mut state, TypeId::MAYBE, maybe_none_tag())
+        }
+        .unwrap();
+        let bytes = state.heap.allocated();
+        state.config.typed_copy_limits.max_work = work;
+        // Even with enough work, an incompatible native slot or unwrap
+        // without a default must leave the receiver live for the retry.
+        let refused = map_probe::try_direct_maybe_unwrap_scalar(
+            &mut state,
+            value,
+            None::<Value>,
+            TypeId::MAYBE,
+            |_| None,
+        );
+        assert!(refused.is_none());
+        assert_eq!(state.heap.allocated(), bytes);
+        assert!(state.heap.contains(value.as_ptr()));
+        for budget in 0..=work {
+            state.config.typed_copy_limits.max_work = budget;
+            let result = map_probe::try_direct_maybe_unwrap_scalar(
+                &mut state,
+                value,
+                Some(Value::from_i64(91)),
+                TypeId::MAYBE,
+                Some,
+            );
+            if budget == work {
+                assert_eq!(result.unwrap().try_as_i64(), Some(if some { 17 } else { 91 }));
+                assert_eq!(state.heap.allocated(), before);
+            } else {
+                assert!(result.is_none(), "some={some}, work={budget}");
+                assert!(state.heap.contains(value.as_ptr()));
+                assert_eq!(state.heap.allocated(), bytes);
+            }
+        }
+    }
+}
+
+#[test]
+fn scalar_consumption_distinguishes_tagged_quiet_nan_from_a_live_pointer() {
+    use verum_common::well_known_types::maybe_success_tag;
+    let mut state = frame();
+    let text = Value::from_ptr(state.heap.alloc_text(b"live").unwrap().as_ptr());
+    for payload in [
+        Value::from_f64(f64::from_bits(0x7ff8_0000_0000_0042)),
+        Value::from_f64(f64::from_bits(0xfff8_0000_0000_0042)),
+        text,
+    ] {
+        let before = state.heap.allocated();
+        let owner = method_dispatch::alloc_variant_with_payload(
+            &mut state,
+            TypeId::MAYBE,
+            maybe_success_tag(),
+            payload,
+        )
+        .unwrap();
+        let bytes = state.heap.allocated();
+        for work in [2, 3] {
+            state.config.typed_copy_limits.max_work = work;
+            let result = map_probe::consume_scalar_maybe(
+                &mut state,
+                owner,
+                None,
+                TypeId::MAYBE,
+                |value| Some(value.to_bits()),
+            );
+            if work == 3 && payload.to_bits() != text.to_bits() {
+                assert!(payload.is_nan_float());
+                assert_eq!(result, Some(payload.to_bits()));
+                assert_eq!(state.heap.allocated(), before);
+            } else {
+                assert!(result.is_none());
+                assert!(state.heap.contains(owner.as_ptr()));
+                assert_eq!(state.heap.allocated(), bytes);
+            }
+            assert!(state.heap.contains(text.as_ptr()));
+        }
+    }
+}

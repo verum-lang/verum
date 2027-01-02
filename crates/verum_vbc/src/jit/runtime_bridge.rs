@@ -1320,84 +1320,31 @@ pub(crate) unsafe extern "C" fn jit_rt_direct_method(
                 map_probe::DirectMethodKind::MaybeUnwrapOr { .. }
             );
             let maybe_val = Value::from_bits(arg0_raw as u64);
-            // Pre-validate that any `Some` payload unboxes cleanly into
-            // `spec.val_kind` BEFORE freeing the `Maybe` variant so a mismatched
-            // runtime payload always deopts cleanly with zero mutations.
-            let pre_unboxed = if maybe_val.is_regular_ptr()
-                && !maybe_val.is_nil()
-                && state.heap.contains(maybe_val.as_ptr())
-            {
-                let ptr = maybe_val
-                    .as_ptr::<crate::interpreter::ObjectHeader>();
-                // SAFETY: `state.heap.contains(ptr)` proved a live managed header.
-                let header = unsafe { &*ptr };
-                if header.is_valid()
-                    && header
-                        .flags
-                        .contains(crate::interpreter::ObjectFlags::VARIANT)
-                    && header.size >= 8
-                {
-                    // SAFETY: `header.size >= 8` covers `[tag, field_count]`.
-                    let payload_base = unsafe {
-                        maybe_val
-                            .as_ptr::<u8>()
-                            .add(crate::interpreter::OBJECT_HEADER_SIZE)
-                    };
-                    let tag = unsafe { payload_base.cast::<u32>().read() };
-                    let field_count = unsafe { payload_base.add(4).cast::<u32>().read() };
-                    let some_tag = verum_common::well_known_types::maybe_success_tag();
-                    let none_tag = verum_common::well_known_types::maybe_none_tag();
-                    if tag == some_tag
-                        && field_count == 1
-                        && header.size as usize == 8 + std::mem::size_of::<Value>()
-                    {
-                        // SAFETY: `header.size == 16` covers single payload Value at +8.
-                        let payload = unsafe { payload_base.add(8).cast::<Value>().read() };
-                        super::unbox_slot_kind(payload, spec.val_kind)
-                    } else if tag == none_tag && field_count == 0 && header.size == 8 && has_default
-                    {
-                        Some(arg1_raw)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            let Some(unboxed_raw) = pre_unboxed else {
+            // The verified default already has the native representation.
+            // Project Some through the same checked read used by DropTyped.
+            let Some(unboxed_raw) = map_probe::try_direct_maybe_unwrap_scalar(
+                state,
+                maybe_val,
+                has_default.then_some(arg1_raw),
+                maybe_tid,
+                |payload| super::unbox_slot_kind(payload, spec.val_kind),
+            ) else {
                 ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
                 return BRIDGE_DEOPT_AT_PC;
             };
-            let default_opt = has_default.then_some(Value::unit());
-            match map_probe::try_direct_maybe_unwrap_scalar(
-                state,
-                maybe_val,
-                default_opt,
-                maybe_tid,
-            ) {
-                Ok(None) => {
-                    ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
-                    BRIDGE_DEOPT_AT_PC
+            cbgr::retire_register(&mut state.registers, ctx.reg_base, Reg(spec.recv_reg));
+            if !ctx.regs_ptr.is_null() && usize::from(spec.recv_reg) < ctx.regs_len {
+                // SAFETY: `spec.recv_reg < ctx.regs_len` inside live native register window.
+                unsafe {
+                    *ctx.regs_ptr.add(usize::from(spec.recv_reg)) =
+                        Value::unit().to_bits() as i64;
                 }
-                Ok(Some(_)) => {
-                    cbgr::retire_register(&mut state.registers, ctx.reg_base, Reg(spec.recv_reg));
-                    if !ctx.regs_ptr.is_null() && usize::from(spec.recv_reg) < ctx.regs_len {
-                        // SAFETY: `spec.recv_reg < ctx.regs_len` inside live native register window.
-                        unsafe {
-                            *ctx.regs_ptr.add(usize::from(spec.recv_reg)) =
-                                Value::unit().to_bits() as i64;
-                        }
-                    }
-                    ctx.out_value = unboxed_raw;
-                    ctx.stats.runtime_calls = ctx.stats.runtime_calls.saturating_add(1);
-                    ctx.stats.native_continuations =
-                        ctx.stats.native_continuations.saturating_add(1);
-                    BRIDGE_OK
-                }
-                Err(err) => bridge_err(ctx, spec.call_pc, Opcode::CallM, err),
             }
+            ctx.out_value = unboxed_raw;
+            ctx.stats.runtime_calls = ctx.stats.runtime_calls.saturating_add(1);
+            ctx.stats.native_continuations =
+                ctx.stats.native_continuations.saturating_add(1);
+            BRIDGE_OK
         }
         map_probe::DirectMethodKind::None | map_probe::DirectMethodKind::ListJoin => {
             ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
@@ -1443,74 +1390,11 @@ pub(crate) unsafe extern "C" fn jit_rt_drop_typed_maybe_scalar(
         ctx.stats.native_continuations = ctx.stats.native_continuations.saturating_add(1);
         return BRIDGE_OK;
     }
-    if !maybe_val.is_regular_ptr()
-        || maybe_val.is_nil()
-        || !state.heap.contains(maybe_val.as_ptr())
-    {
+    // A refusal resumes at the drop with the completed call's result live.
+    if map_probe::consume_scalar_maybe(state, maybe_val, Some(()), maybe_tid, |_| Some(())).is_none() {
         ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
         return BRIDGE_DEOPT_AT_PC;
     }
-    let ptr = maybe_val.as_ptr::<crate::interpreter::ObjectHeader>();
-    let addr = ptr as usize;
-    if (!state.cbgr_mutable_ptrs.is_empty() && state.cbgr_mutable_ptrs.contains(&addr))
-        || state.heap.has_projections(addr)
-    {
-        ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
-        return BRIDGE_DEOPT_AT_PC;
-    }
-    // SAFETY: `state.heap.contains(ptr)` proved a live managed allocation.
-    let header = unsafe { &*ptr };
-    if !header.is_valid()
-        || header.generation == 0
-        || !header
-            .flags
-            .contains(crate::interpreter::ObjectFlags::VARIANT)
-        || header
-            .flags
-            .contains(crate::interpreter::ObjectFlags::MODULE_LITERAL)
-        || header.size < 8
-    {
-        ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
-        return BRIDGE_DEOPT_AT_PC;
-    }
-    // SAFETY: `header.size >= 8` covers `[tag, field_count]`.
-    let payload_base = unsafe {
-        maybe_val
-            .as_ptr::<u8>()
-            .add(crate::interpreter::OBJECT_HEADER_SIZE)
-    };
-    let tag = unsafe { payload_base.cast::<u32>().read() };
-    let field_count = unsafe { payload_base.add(4).cast::<u32>().read() };
-    if header.type_id != TypeId::MAYBE
-        && header.type_id != maybe_tid
-        && header.type_id.0 != 0x8000u32.saturating_add(tag)
-    {
-        ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
-        return BRIDGE_DEOPT_AT_PC;
-    }
-    let some_tag = verum_common::well_known_types::maybe_success_tag();
-    let none_tag = verum_common::well_known_types::maybe_none_tag();
-    let valid_shape = if tag == some_tag
-        && field_count == 1
-        && header.size as usize == 8 + std::mem::size_of::<Value>()
-    {
-        // SAFETY: `header.size == 16` covers single payload Value at +8.
-        let payload = unsafe { payload_base.add(8).cast::<Value>().read() };
-        payload.is_int() || payload.is_float() || payload.is_bool() || payload.is_unit()
-    } else {
-        tag == none_tag && field_count == 0 && header.size == 8
-    };
-    if !valid_shape {
-        ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
-        return BRIDGE_DEOPT_AT_PC;
-    }
-    // SAFETY: `ptr` is a live, unprojected, non-literal managed variant
-    // holding only scalar or unit payload.
-    let Some(obj) = (unsafe { crate::interpreter::Object::from_raw(ptr) }) else {
-        ctx.stats.reentries = ctx.stats.reentries.saturating_add(1);
-        return BRIDGE_DEOPT_AT_PC;
-    };
-    unsafe { state.heap.free(obj) };
     cbgr::retire_register(&mut state.registers, ctx.reg_base, src);
     ctx.out_value = Value::unit().to_bits() as i64;
     ctx.stats.runtime_calls = ctx.stats.runtime_calls.saturating_add(1);
